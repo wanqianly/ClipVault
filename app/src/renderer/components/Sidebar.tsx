@@ -281,7 +281,7 @@ export function Sidebar({
             <span>设置与指南</span>
           </span>
           <span className="font-mono-num text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
-            v1.0.1
+            v1.0.2
           </span>
         </button>
       </footer>

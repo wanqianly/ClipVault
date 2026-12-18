@@ -44,10 +44,11 @@ async def launch_browser_with_fallback(playwright_obj, headless: bool = True):
     3. 再次回退系统 Chrome (chrome)
     """
     last_err = None
+    launch_args = ["--disable-blink-features=AutomationControlled"]
     for kwargs in (
-        {"headless": headless},
-        {"headless": headless, "channel": "msedge"},
-        {"headless": headless, "channel": "chrome"},
+        {"headless": headless, "args": launch_args},
+        {"headless": headless, "channel": "msedge", "args": launch_args},
+        {"headless": headless, "channel": "chrome", "args": launch_args},
     ):
         try:
             return await playwright_obj.chromium.launch(**kwargs)
@@ -90,6 +91,12 @@ def extract_aweme_entry(aweme: dict, source_label: str) -> dict | None:
         if urls:
             cover_url = urls[0]
             break
+    if not cover_url:
+        images = aweme.get("images") or []
+        if images and isinstance(images[0], dict):
+            urls = images[0].get("url_list") or []
+            if urls:
+                cover_url = urls[0]
 
     stream_url = ""
     play_urls = (video.get("play_addr") or {}).get("url_list") or []
@@ -176,15 +183,32 @@ async def do_check_auth(auth_file: Path):
 
         page.on("response", on_resp)
         try:
-            await page.goto("https://www.douyin.com/user/self", wait_until="domcontentloaded", timeout=28000)
-            await asyncio.sleep(4.0)
-            body_text = await page.inner_text("body")
-            if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
-                captcha_hit = True
-            elif not auth_ok:
-                # Check if redirected away from login prompt and cookies remain valid
+            await page.goto("https://www.douyin.com/user/self", wait_until="commit", timeout=45000)
+            body_text = ""
+            for step in range(25):
+                await asyncio.sleep(1.0)
+                if auth_ok:
+                    break
+                if step % 3 == 2:
+                    try:
+                        body_text = await page.inner_text("body")
+                    except Exception:
+                        body_text = ""
+                    if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
+                        captcha_hit = True
+                        break
+                    if "抖音号：" in body_text and "登录后即可" not in body_text:
+                        cur_cookies = await context.cookies("https://www.douyin.com")
+                        if has_login_cookie(cur_cookies):
+                            auth_ok = True
+                            break
+            if not auth_ok and not captcha_hit:
+                try:
+                    body_text = await page.inner_text("body")
+                except Exception:
+                    body_text = ""
                 cur_cookies = await context.cookies("https://www.douyin.com")
-                if has_login_cookie(cur_cookies) and "登录后即可" not in body_text:
+                if has_login_cookie(cur_cookies) and "登录后即可" not in body_text and len(body_text.strip()) > 30:
                     auth_ok = True
         except Exception as e:
             await browser.close()
@@ -200,7 +224,35 @@ async def do_check_auth(auth_file: Path):
         emit({"ok": False, "connected": False, "status": "auth_expired", "reason": "抖音登录态已失效，请重新扫码登录"})
 
 
-async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 200, max_scrolls: int = 8):
+async def click_fav_video_subtab(page) -> bool:
+    """当收藏页默认停留在「收藏夹」子标签且未自动拉取视频流时，精准点击与「收藏夹」同行的「视频」子标签。"""
+    try:
+        pos = await page.evaluate(
+            """() => {
+            const els = Array.from(document.querySelectorAll('*'));
+            const folderEl = els.find(el => el.children.length === 0 && (el.innerText || '').trim() === '收藏夹');
+            if (!folderEl) return null;
+            const fRect = folderEl.getBoundingClientRect();
+            const vidEl = els.find(el => {
+                if (el.children.length > 0) return false;
+                if ((el.innerText || '').trim() !== '视频') return false;
+                const r = el.getBoundingClientRect();
+                return Math.abs(r.y - fRect.y) < 35 && r.x > fRect.x && r.width > 0;
+            });
+            if (!vidEl) return null;
+            const r = vidEl.getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }"""
+        )
+        if pos and pos.get("x") and pos.get("y"):
+            await page.mouse.click(pos["x"], pos["y"])
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 300, max_scrolls: int = 20):
     cookies = load_cookies(auth_file)
     if not cookies or not has_login_cookie(cookies):
         emit({"ok": False, "platform": "douyin", "status": "auth_missing", "reason": "请先扫码登录抖音", "items": []})
@@ -208,7 +260,14 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 200, m
 
     from playwright.async_api import async_playwright
 
+    want_fav = "favorite" in scopes
+    want_like = "like" in scopes
+
     merged: dict[str, dict] = {}
+    scope_ids: dict[str, set[str]] = {"favorite": set(), "like": set()}
+    scope_api_hits: dict[str, int] = {"favorite": 0, "like": 0}
+    scope_has_more: dict[str, bool] = {"favorite": True, "like": True}
+    scope_warnings: list[str] = []
     captcha_hit = False
     auth_expired = False
 
@@ -218,27 +277,34 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 200, m
         await context.add_cookies(cookies)
         page = await context.new_page()
 
-        active_scope_label = "收藏"
-
         async def on_resp(resp):
             nonlocal auth_expired
             url = resp.url
-            is_fav_api = "/aweme/v1/web/aweme/listcollection/" in url or "/aweme/v1/web/collects/video/list/" in url
-            is_like_api = "/aweme/v1/web/aweme/favorite/" in url
+            is_fav_api = want_fav and (
+                "/aweme/v1/web/aweme/listcollection/" in url
+                or "/aweme/v1/web/collects/video/list/" in url
+            )
+            is_like_api = want_like and ("/aweme/v1/web/aweme/favorite/" in url)
             if not (is_fav_api or is_like_api):
                 return
+            scope_key = "favorite" if is_fav_api else "like"
+            label = "收藏" if is_fav_api else "喜爱"
             try:
                 data = await resp.json()
                 if data.get("status_code") in (8, 2151, 10000):
                     auth_expired = True
                     return
+                scope_api_hits[scope_key] += 1
+                if data.get("status_code", 0) == 0 and "has_more" in data:
+                    if data.get("has_more") in (0, False):
+                        scope_has_more[scope_key] = False
                 aweme_list = data.get("aweme_list") or []
-                label = "收藏" if is_fav_api else "喜爱"
                 for aw in aweme_list:
                     entry = extract_aweme_entry(aw, label)
                     if not entry:
                         continue
                     vid = entry["video_id"]
+                    scope_ids[scope_key].add(vid)
                     if vid in merged:
                         if merged[vid]["source_list"] != label:
                             merged[vid]["source_list"] = "赞+藏"
@@ -251,53 +317,136 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 200, m
 
         page.on("response", on_resp)
 
-        tab_urls = []
-        if "favorite" in scopes:
-            tab_urls.append(("收藏", "https://www.douyin.com/user/self?showTab=favorite_collection"))
-        if "like" in scopes:
-            tab_urls.append(("喜爱", "https://www.douyin.com/user/self?showTab=like"))
+        tab_specs = []
+        if want_fav:
+            tab_specs.append(("favorite", "收藏", "https://www.douyin.com/user/self?showTab=favorite_collection"))
+        if want_like:
+            tab_specs.append(("like", "喜爱", "https://www.douyin.com/user/self?showTab=like"))
 
-        for label, target_url in tab_urls:
+        for scope_key, label, target_url in tab_specs:
             if captcha_hit or auth_expired:
                 break
-            active_scope_label = label
             try:
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                await asyncio.sleep(random.uniform(3.0, 4.5))
-                body_text = await page.inner_text("body")
-                if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
-                    captcha_hit = True
-                    break
-                if "登录后即可" in body_text and len(merged) == 0:
-                    auth_expired = True
+                # 抖音冷启动需下载数十个前端分包，使用 commit + 事件轮询等待真实接口返回，避免 domcontentloaded 30s 误超时漏抓
+                await page.goto(target_url, wait_until="commit", timeout=45000)
+
+                clicked_subtab = False
+                explicit_empty = False
+                hits_before = scope_api_hits[scope_key]
+
+                # 最多等待 45 秒让抖音前端水合并拉出首批数据；命中接口后立刻进入稳定缓冲
+                for sec in range(45):
+                    await asyncio.sleep(1.0)
+                    if captcha_hit or auth_expired:
+                        break
+                    if scope_api_hits[scope_key] > hits_before:
+                        # 抖音收藏页首批常在 1.5~2.5s 内连续分页预拉，多等 2.8s 收齐首批
+                        await asyncio.sleep(2.8)
+                        break
+                    if sec == 18 and scope_key == "favorite" and not clicked_subtab:
+                        clicked_subtab = await click_fav_video_subtab(page)
+                    if sec % 3 == 2:
+                        try:
+                            body_text = await page.inner_text("body")
+                        except Exception:
+                            body_text = ""
+                        if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
+                            captcha_hit = True
+                            break
+                        if sec >= 10 and "登录后即可" in body_text and len(merged) == 0:
+                            auth_expired = True
+                            break
+                        if sec >= 15 and any(k in body_text for k in ("还没有收藏", "暂无收藏", "还没有喜欢的作品", "暂未点赞")):
+                            explicit_empty = True
+                            break
+
+                if captcha_hit or auth_expired:
                     break
 
-                prev_count = len(merged)
+                if scope_api_hits[scope_key] == hits_before and not explicit_empty:
+                    scope_warnings.append(f"抖音「{label}」列表等待超时未收到接口返回（可能网络较慢或风控限流）")
+                    continue
+
+                if not scope_has_more[scope_key]:
+                    continue
+
+                # 按单个 scope 独立翻页，防止「收藏」条数多时把「喜爱」截断（反之亦然）
+                prev_scope_count = len(scope_ids[scope_key])
                 stagnant = 0
+                try:
+                    await page.mouse.move(680, 520)
+                except Exception:
+                    pass
                 for _ in range(max_scrolls):
-                    if len(merged) >= max_items:
+                    if captcha_hit or auth_expired:
                         break
-                    await page.mouse.wheel(0, random.randint(1400, 2200))
-                    await asyncio.sleep(random.uniform(2.2, 3.8))
-                    if len(merged) == prev_count:
+                    if len(scope_ids[scope_key]) >= max_items:
+                        break
+                    if not scope_has_more[scope_key]:
+                        break
+                    await page.mouse.wheel(0, random.randint(1500, 2300))
+                    try:
+                        await page.evaluate("window.scrollBy(0, 1800)")
+                    except Exception:
+                        pass
+                    await asyncio.sleep(random.uniform(2.0, 3.2))
+                    cur_scope_count = len(scope_ids[scope_key])
+                    if cur_scope_count == prev_scope_count:
                         stagnant += 1
-                        if stagnant >= 2:
+                        if stagnant >= 3:
                             break
                     else:
                         stagnant = 0
-                        prev_count = len(merged)
-            except Exception:
+                        prev_scope_count = cur_scope_count
+            except Exception as e:
+                scope_warnings.append(f"抖音「{label}」列表抓取异常: {str(e)[:160]}")
                 continue
 
         await browser.close()
 
-    items = list(merged.values())[:max_items]
+    items = list(merged.values())
+    scope_counts = {k: len(scope_ids[k]) for k in scopes if k in scope_ids}
     if captcha_hit:
-        emit({"ok": False, "platform": "douyin", "status": "captcha_blocked", "reason": "触发抖音安全验证，已熔断停止，请人工验证后再继续", "items": items})
+        emit({
+            "ok": False,
+            "platform": "douyin",
+            "status": "captcha_blocked",
+            "reason": "触发抖音安全验证，已熔断停止，请人工验证后再继续",
+            "scope_counts": scope_counts,
+            "scope_warnings": scope_warnings,
+            "items": items,
+        })
     elif auth_expired and not items:
-        emit({"ok": False, "platform": "douyin", "status": "auth_expired", "reason": "抖音登录已过期，请重新扫码登录", "items": []})
+        emit({
+            "ok": False,
+            "platform": "douyin",
+            "status": "auth_expired",
+            "reason": "抖音登录已过期，请重新扫码登录",
+            "scope_counts": scope_counts,
+            "scope_warnings": scope_warnings,
+            "items": [],
+        })
+    elif not items and scope_warnings:
+        emit({
+            "ok": False,
+            "platform": "douyin",
+            "status": "catalog_timeout",
+            "reason": "；".join(scope_warnings),
+            "scope_counts": scope_counts,
+            "scope_warnings": scope_warnings,
+            "items": [],
+        })
     else:
-        emit({"ok": True, "platform": "douyin", "status": "ok", "count": len(items), "items": items})
+        emit({
+            "ok": True,
+            "platform": "douyin",
+            "status": "ok",
+            "count": len(items),
+            "scope_counts": scope_counts,
+            "scope_api_hits": {k: scope_api_hits[k] for k in scopes if k in scope_api_hits},
+            "scope_warnings": scope_warnings,
+            "items": items,
+        })
 
 
 def download_stream_http(stream_url: str, out_path: Path, cookie_header: str = "") -> int:
@@ -369,12 +518,19 @@ async def do_download(auth_file: Path, video_id: str, url: str, out_path: Path, 
 
         page.on("response", on_resp)
         try:
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=28000)
-            await asyncio.sleep(random.uniform(3.2, 4.8))
-            if not found_urls:
-                src_val = await page.evaluate("() => document.querySelector('video source, video')?.src || ''")
-                if src_val and src_val.startswith("http"):
-                    found_urls.append(src_val)
+            await page.goto(target_url, wait_until="commit", timeout=40000)
+            for _ in range(24):
+                await asyncio.sleep(1.0)
+                if found_urls or is_image_note:
+                    await asyncio.sleep(1.0)
+                    break
+            if not found_urls and not is_image_note:
+                try:
+                    src_val = await page.evaluate("() => document.querySelector('video source, video')?.src || ''")
+                    if src_val and src_val.startswith("http"):
+                        found_urls.append(src_val)
+                except Exception:
+                    pass
         except Exception as e:
             await browser.close()
             emit({"ok": False, "status": "video_unavailable", "reason": f"打开视频页失败: {str(e)[:120]}"})
@@ -401,8 +557,8 @@ def main():
     parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "download"])
     parser.add_argument("--auth-file", required=True)
     parser.add_argument("--scopes", default="favorite,like")
-    parser.add_argument("--max-items", type=int, default=200)
-    parser.add_argument("--max-scrolls", type=int, default=8)
+    parser.add_argument("--max-items", type=int, default=300)
+    parser.add_argument("--max-scrolls", type=int, default=20)
     parser.add_argument("--video-id", default="")
     parser.add_argument("--url", default="")
     parser.add_argument("--stream-url", default="")

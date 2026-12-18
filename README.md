@@ -6,7 +6,7 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 它帮你把“随手收藏、再也没看过”的短视频变成真正可检索、可执行、看得懂的知识库：
 
 1. **让普通多模态 AI 也能无损看懂长视频**：内置本地自适应关键帧穿透引擎（按时长动态 3~15 帧、纯口播 1 帧短路、时间码宫格拼图 `Contact Sheet`、`faster-whisper` 离线简体中文语音转写），把整段视频低耗压缩成任何看图模型都能看透的资料包。
-2. **一句话部署，Agent 主动服务到底**：把仓库发给任意 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot 等），只需扫码登录一次——首次优选历史最有价值的 Top 15 条视频穿透上墙，之后每晚 `23:00` 自动增量穿透新增视频并汇报 **穿透成功数与 L4/L3/L2/L1 穿透等级**，同时主动教你怎么在置顶对话里随时查库提问。
+2. **一句话部署，Agent 主动服务到底**：把仓库发给任意 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot 等），只需扫码登录一次——首次优选历史最有价值的 Top 15 条视频穿透上墙，之后每晚 `23:00` **全量增量穿透所有新增视频（新增多少穿透多少，不设上限）**并汇报 **穿透成功数与 L4/L3/L2/L1 穿透等级**，同时主动教你怎么在置顶对话里随时查库提问。
 
 ---
 
@@ -43,7 +43,7 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 ## 快速开始（2 种方式，1 分钟上手）
 
 ### 方式一：普通用户最省事（推荐 · 免 `git clone`、免 `npm install`）
-1. 在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 下载并安装 **`ClipVault-Setup-1.0.1.exe`**（或绿色便携版 **`ClipVault-1.0.1-Portable.exe`**），双击打开；
+1. 在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 下载并安装 **`ClipVault-Setup-1.0.2.exe`**（或绿色便携版 **`ClipVault-1.0.2-Portable.exe`**），双击打开；
 2. 直接把下面这句话发给你常用的 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot 等）：
 > **「我已经打开了本地 ClipVault（`https://github.com/wanqianly/ClipVault`）：请先读取 `http://127.0.0.1:4688/api/health` 与仓库里的 `AGENT_BOOTSTRAP.md` / `docs/CARD_EDITORIAL_SPEC.md`，自检 Python 依赖、等我扫码登录抖音后穿透最有价值的 Top 15 视频并汇报穿透成功数与 L1–L4 等级，设好每晚 23:00 定时增量，完成后告诉我以后怎么在置顶对话里使唤你。」**
 

@@ -43,7 +43,7 @@ node src/server/pipeline.mjs plan
 ```
 - 若返回 `auth_expired` 或 `captcha_blocked`，**立刻停止**并告知主人手动验证，绝不死循环硬试。
 - **首次冷启动 (`mode: "initial_top15"`)**：若你有关于主人的长期记忆，优先结合主人关注方向从 `plan_latest.json` 的 `candidates` 中挑选最契合的 `initial_top_n` 条 `video_key`；无记忆时直接用默认客观分 Top N。
-- **增量模式 (`mode: "incremental"`)**：已自动过滤已穿透与冷库老片，仅保留新增视频；无新增时直接汇报今日无新增并结束。
+- **全量增量模式 (`mode: "incremental"`)**：已自动过滤已穿透与冷库老片，**不设单次上限，新增多少条就全量穿透多少条**；同时留意 `scope_counts` 与 `scope_warnings`（确保收藏与喜爱都没有漏扫），无新增时直接汇报今日无新增并结束。
 
 ---
 

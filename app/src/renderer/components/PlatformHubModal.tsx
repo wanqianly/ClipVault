@@ -388,7 +388,7 @@ export function PlatformHubModal({
                                 onChange={(e) => setDraft({ ...draft, incremental_only_after_init: e.target.checked })}
                                 className="w-4 h-4 cursor-pointer"
                               />
-                              <span>首次完成后，以后只穿透新增加的视频</span>
+                              <span>首次完成后，以后全量穿透所有新增加的视频（新增多少穿透多少，不设上限）</span>
                             </label>
                           </div>
                         </section>

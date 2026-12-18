@@ -277,13 +277,15 @@ async function cmdPlan(args) {
     ? String(args.scopes).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
     : config.scopes;
   const topN = Math.max(1, Math.min(100, Number(args['top-n'] || config.initial_top_n) || 15));
-  const maxItems = Math.max(20, Math.min(500, Number(args['max-items']) || 200));
+  const maxItems = Math.max(20, Math.min(2000, Number(args['max-items']) || 300));
 
   const forceMode = args.mode;
   const mode = forceMode || (config.initial_completed && config.incremental_only_after_init ? 'incremental' : 'initial_top15');
 
   const rawEntries = [];
   const platformErrors = [];
+  const platformScopeCounts = {};
+  const scopeWarnings = [];
 
   if (args['catalog-file']) {
     const raw = JSON.parse(fs.readFileSync(path.resolve(String(args['catalog-file'])), 'utf8'));
@@ -295,8 +297,14 @@ async function cmdPlan(args) {
       const res = await runAdapter(
         p,
         ['--action', 'catalog', '--auth-file', authFile, '--scopes', scopes.join(','), '--max-items', String(maxItems)],
-        180_000
+        240_000
       );
+      if (res.scope_counts && typeof res.scope_counts === 'object') {
+        platformScopeCounts[p] = res.scope_counts;
+      }
+      if (Array.isArray(res.scope_warnings) && res.scope_warnings.length > 0) {
+        for (const w of res.scope_warnings) scopeWarnings.push(`[${p}] ${w}`);
+      }
       if (!res.ok) {
         platformErrors.push({ platform: p, status: res.status || 'error', reason: res.reason || res.error || '目录拉取失败' });
         store.updatePlatformAccount(p, {
@@ -306,11 +314,14 @@ async function cmdPlan(args) {
         });
         continue;
       }
+      const scDesc = res.scope_counts
+        ? `（${Object.entries(res.scope_counts).map(([k, v]) => `${k === 'favorite' ? '收藏' : k === 'like' ? '喜爱' : k} ${v}`).join(' · ')}）`
+        : '';
       store.updatePlatformAccount(p, {
         connected: true,
         last_sync_at: new Date().toISOString(),
         last_sync_status: 'catalog_ok',
-        last_sync_message: `成功扫描 ${(res.items || []).length} 条目录`,
+        last_sync_message: `成功扫描 ${(res.items || []).length} 条目录${scDesc}`,
       });
       if (Array.isArray(res.items)) rawEntries.push(...res.items);
     }
@@ -329,8 +340,9 @@ async function cmdPlan(args) {
     process.exit(1);
   }
 
-  // Normalize & merge duplicates across favorite + like lists
+  // Normalize & merge duplicates across favorite + like lists (preserving original newest-first list_order)
   const byKey = new Map();
+  let scanIdx = 0;
   for (const r of rawEntries) {
     if (!r || typeof r !== 'object') continue;
     const platform = detectPlatform(r.platform, r.url);
@@ -350,6 +362,7 @@ async function cmdPlan(args) {
       if (!ex.cover_url && r.cover_url) ex.cover_url = r.cover_url;
     } else {
       byKey.set(videoKey, {
+        list_order: scanIdx++,
         video_key: videoKey,
         platform,
         video_id: vid,
@@ -386,9 +399,14 @@ async function cmdPlan(args) {
     newCandidates.push(item);
   }
 
-  newCandidates.sort((a, b) => (b.base_score - a.base_score) || (b.digg_count - a.digg_count));
+  if (mode === 'initial_top15') {
+    newCandidates.sort((a, b) => (b.base_score - a.base_score) || (b.digg_count - a.digg_count));
+  } else {
+    // 增量模式保留原平台“最新收藏/点赞在前”的顺序，方便先穿透今天刚藏的视频
+    newCandidates.sort((a, b) => (a.list_order - b.list_order));
+  }
 
-  const targetLimit = mode === 'initial_top15' ? topN : Math.min(30, newCandidates.length);
+  const targetLimit = mode === 'initial_top15' ? topN : newCandidates.length;
   const recommendedIds = newCandidates.slice(0, targetLimit).map((x) => x.video_key);
 
   const plan = {
@@ -399,6 +417,8 @@ async function cmdPlan(args) {
     scopes,
     initial_top_n: topN,
     scanned_count: allScanned.length,
+    scope_counts: platformScopeCounts,
+    scope_warnings: scopeWarnings,
     already_known_count: alreadyKnownCount,
     new_candidates_count: newCandidates.length,
     cold_archive_total: store.getColdArchiveCount(),
@@ -406,8 +426,8 @@ async function cmdPlan(args) {
     platform_errors: platformErrors,
     selection_guidance:
       mode === 'initial_top15'
-        ? `当前为首次冷启动，共发现 ${newCandidates.length} 条未穿透视频。若你（Agent）拥有关于主人的长期记忆与兴趣偏好，请优先结合主人记忆从 candidates 中自选最有价值的 ${topN} 条 video_key 传给 prepare --ids；若无记忆，直接运行 prepare 即可使用客观综合分 Top ${topN}。其余历史条目将在 commit 时自动归入冷库，后续只穿透每日新增。`
-        : `当前为增量模式，共发现 ${newCandidates.length} 条新增加视频，默认将全部穿透。`,
+        ? `当前为首次冷启动，共发现 ${newCandidates.length} 条未穿透视频。若你（Agent）拥有关于主人的长期记忆与兴趣偏好，请优先结合主人记忆从 candidates 中自选最有价值的 ${topN} 条 video_key 传给 prepare --ids；若无记忆，直接运行 prepare 即可使用客观综合分 Top ${topN}。其余历史条目将在 commit 时自动归入冷库，后续将全量穿透所有新增视频。`
+        : `当前为全量增量模式（不设上限），共发现 ${newCandidates.length} 条新增加视频，将全部穿透（新增多少穿透多少）。`,
     candidates: newCandidates,
   };
 
@@ -423,6 +443,8 @@ async function cmdPlan(args) {
         plan_path: planOut,
         mode: plan.mode,
         scanned_count: plan.scanned_count,
+        scope_counts: plan.scope_counts,
+        scope_warnings: plan.scope_warnings,
         already_known_count: plan.already_known_count,
         new_candidates_count: plan.new_candidates_count,
         recommended_count: recommendedIds.length,
@@ -826,7 +848,8 @@ async function cmdCommit(args) {
   let summaryText = `已实时入库 ${items.length} 条卡片`;
 
   if (!isSingleIncremental) {
-    if (meta.mode === 'initial_top15' && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
+    const shouldArchiveRest = meta.mode === 'initial_top15' || Boolean(args['archive-rest']);
+    if (shouldArchiveRest && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
       coldArchived = store.archiveColdItems(meta.cold_archive_candidates);
     }
     if (meta.mode === 'initial_top15' && items.length > 0) {

@@ -22,7 +22,7 @@ const INBOX_DIR = RUNTIME.inboxDir;
 const PROCESSED_DIR = path.join(INBOX_DIR, '_processed');
 const FAILED_DIR = path.join(INBOX_DIR, '_failed');
 
-let APP_VERSION = '1.0.1';
+let APP_VERSION = '1.0.2';
 try {
   const pkgPath = path.join(APP_ROOT, 'package.json');
   if (fs.existsSync(pkgPath)) APP_VERSION = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || APP_VERSION;

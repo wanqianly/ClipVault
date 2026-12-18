@@ -73,7 +73,7 @@ export function SettingsModal({
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('1.0.1');
+  const [appVersion, setAppVersion] = React.useState('1.0.2');
   const [dataDir, setDataDir] = React.useState('');
 
   const desktop = (window as unknown as { clipvaultDesktop?: DesktopBridge }).clipvaultDesktop;
