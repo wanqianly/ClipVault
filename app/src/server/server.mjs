@@ -7,6 +7,7 @@ import { parseClipInput, getBeijingDateString } from './parser.mjs';
 import { listAdapters, getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { evaluateScheduleStatus } from './schedule.mjs';
 import { resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
+import { compressVideoForCache, computeStorageStatus, enforceStorageGuard } from './video-cache.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,15 +19,22 @@ const DB_PATH = RUNTIME.dbPath;
 const CONFIG_MIRROR_PATH = RUNTIME.configPath;
 const MEDIA_DIR = RUNTIME.mediaDir;
 const AUTH_DIR = RUNTIME.authDir;
+const WORK_DIR = RUNTIME.workDir;
 const INBOX_DIR = RUNTIME.inboxDir;
 const PROCESSED_DIR = path.join(INBOX_DIR, '_processed');
 const FAILED_DIR = path.join(INBOX_DIR, '_failed');
 
-let APP_VERSION = '1.0.2';
+let APP_VERSION = '2.0.0';
 try {
   const pkgPath = path.join(APP_ROOT, 'package.json');
   if (fs.existsSync(pkgPath)) APP_VERSION = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || APP_VERSION;
 } catch {}
+
+function resolveDocPath(localRel, repoRel) {
+  const localAbs = path.resolve(APP_ROOT, localRel);
+  if (fs.existsSync(localAbs)) return localAbs;
+  return path.resolve(APP_ROOT, repoRel);
+}
 
 const HOST = process.env.CLIPVAULT_HOST || '127.0.0.1';
 const PORT = Number(process.env.CLIPVAULT_PORT || 4688);
@@ -191,6 +199,10 @@ const server = http.createServer(async (req, res) => {
         doctor_cli: path.join(__dirname, 'doctor.mjs'),
         search_cli: path.join(__dirname, 'search-cli.mjs'),
         mcp_server: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
+        agent_bootstrap_path: resolveDocPath('docs/AGENT_BOOTSTRAP.md', '../AGENT_BOOTSTRAP.md'),
+        agent_operations_path: resolveDocPath('docs/AGENT_OPERATIONS.md', '../docs/AGENT_OPERATIONS.md'),
+        editorial_spec_path: resolveDocPath('docs/CARD_EDITORIAL_SPEC.md', '../docs/CARD_EDITORIAL_SPEC.md'),
+        adapter_spec_path: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
       });
     }
 
@@ -381,9 +393,13 @@ const server = http.createServer(async (req, res) => {
       const cfg = store.getConfig();
       const platLabel = cfg.platforms.join(' / ');
       const scopeLabel = cfg.scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join(' + ');
+      const storageMaxGb = cfg.storage?.max_limit_gb || 10;
       const pipelinePath = path.join(__dirname, 'pipeline.mjs');
-      const localSpec = path.join(APP_ROOT, 'docs', 'CARD_EDITORIAL_SPEC.md');
-      const editorialSpecPath = fs.existsSync(localSpec) ? localSpec : path.resolve(APP_ROOT, '../docs/CARD_EDITORIAL_SPEC.md');
+      const doctorPath = path.join(__dirname, 'doctor.mjs');
+      const mcpPath = path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs');
+      const agentBootstrapPath = resolveDocPath('docs/AGENT_BOOTSTRAP.md', '../AGENT_BOOTSTRAP.md');
+      const agentOperationsPath = resolveDocPath('docs/AGENT_OPERATIONS.md', '../docs/AGENT_OPERATIONS.md');
+      const editorialSpecPath = resolveDocPath('docs/CARD_EDITORIAL_SPEC.md', '../docs/CARD_EDITORIAL_SPEC.md');
       const adapterSpecPath = path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md');
       return sendJson(res, 200, {
         config_path: CONFIG_MIRROR_PATH,
@@ -393,13 +409,57 @@ const server = http.createServer(async (req, res) => {
         style_memory_path: store.styleMemoryMirrorPath,
         pipeline_cli: pipelinePath,
         search_cli: path.join(__dirname, 'search-cli.mjs'),
-        mcp_server: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
+        mcp_server: mcpPath,
+        agent_bootstrap_path: agentBootstrapPath,
+        agent_operations_path: agentOperationsPath,
         editorial_spec_path: editorialSpecPath,
         adapter_spec_path: adapterSpecPath,
         cli_command: `node "${pipelinePath}" plan && node "${pipelinePath}" prepare && node "${pipelinePath}" commit "<summaries.json>"`,
         api_endpoint: `http://${HOST}:${PORT}/api/import`,
-        agent_prompt: `请按 ClipVault 标准化 3 步穿透流执行本次整理：\n1. 先运行自检：node "${path.join(__dirname, 'doctor.mjs')}" --json\n2. 生成候选计划：node "${pipelinePath}" plan（将读取主人配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n} 条，后续仅穿透新增）。如你有关于主人的长期记忆，请结合记忆从候选清单中挑出最契合主人的条目 ID；否则使用默认客观分 Top ${cfg.initial_top_n}。\n3. 执行本地穿透：node "${pipelinePath}" prepare --ids <id1,id2,...>\n4. 严格按精确分体裁规范（${editorialSpecPath}）并参考主人手改风格记忆（${store.styleMemoryMirrorPath}）产出 summaries.json（外层死锁 8~18 字标题 + ≤2 行记忆钩子；抽屉按体裁补齐步骤与前提避坑 pitfalls，并在 plain_explainer 放宽做通俗补充避免看不懂），最后执行：node "${pipelinePath}" commit "<summaries.json>"，汇报穿透成功数与 L4/L3/L2/L1 等级分布。\n日常查库问答：直接读目录索引 ${store.catalogIndexPath} 或运行 node "${path.join(__dirname, 'search-cli.mjs')}" search "<关键词>"。`,
+        agent_prompt: `你是主人 ClipVault 2.0 本地短视频知识库的全权专属管家（日常穿透、保证新视频全部可播、重点博主追更、配置与存储上限调整、漏片补穿全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词）。\n\n请严格按以下步骤干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录抖音则提醒主人扫码一次）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n}，之后新增全量穿透；同时自动检查「重点关注博主」：近 1 年内 15 个历史精品由你结合主人记忆挑选 + 最近 48 小时新作全收；如果发现有博主缺主页链接或拿不准偏好，立刻用大白话问主人，严禁默默跳过）。\n3. 执行穿透与本地可播压制：node "${pipelinePath}" prepare --ids <video_key列表>（引擎已默认开启 H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护，自动抓取视频/图文/长文/高赞热评，并确保每条新视频都在放映室里直接秒播，切勿清空 local_video_path）。\n4. 严格按排版规范（${editorialSpecPath}）并对齐主人风格记忆（${store.styleMemoryMirrorPath}）产出 summaries.json：\n   - 卡片正面：8~18 字干净标题 + ≤2 行记忆钩子 + 自然人话分类 + 精选关键帧封面 cover_frame_index；\n   - 2.0 放映室同步必备：每条 key_points 开头务必带真实 [MM:SS] 时间码（从逐字稿/关键帧取，绝不编造），这样播放视频时进度条重点节点与右侧高亮才能精准联动；\n   - 抽屉完整信息：步骤 steps、工具 resources、避坑 pitfalls、评论区精华 comment_highlights、大白话补充 plain_explainer。\n5. 提交入库并汇报：node "${pipelinePath}" commit "<summaries.json>"，用简短人话汇报「成功穿透条数、L4/L3/L2/L1 等级、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/加博主/缓存旧视频/改定时或空间上限直接对你开口就行。\n\n全权维护指令：creators / follow / unfollow / config / cache-video / storage（也可通过 12 工具 MCP Server：${mcpPath} 直接操作）。`,
       });
+    }
+
+    if (method === 'GET' && pathname === '/api/creators') {
+      return sendJson(res, 200, { creators: store.listFollowedCreators() });
+    }
+    if (method === 'POST' && pathname === '/api/creators') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      let payload = { ...body };
+      const platformId = String(body.platform || 'douyin').trim().toLowerCase();
+      // If user pasted a creator URL (or sec_uid without nickname) and requested resolve, probe live profile cleanly
+      if (body.resolve && (body.profile_url || body.sec_uid)) {
+        const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
+        const args = ['--action', 'creator-catalog', '--auth-file', authFile, '--max-items', '5', '--max-scrolls', '1'];
+        if (body.profile_url) args.push('--creator-url', String(body.profile_url));
+        if (body.sec_uid) args.push('--sec-uid', String(body.sec_uid));
+        const probe = await runAdapter(platformId, args, 75_000);
+        if (probe.creator && (probe.creator.nickname || probe.creator.sec_uid)) {
+          payload = {
+            ...payload,
+            sec_uid: probe.creator.sec_uid || payload.sec_uid,
+            nickname: probe.creator.nickname || payload.nickname,
+            avatar_url: probe.creator.avatar_url || payload.avatar_url,
+            profile_url: probe.creator.profile_url || payload.profile_url,
+            signature: probe.creator.signature || payload.signature,
+            follower_count: probe.creator.follower_count || payload.follower_count,
+          };
+        }
+      }
+      const created = store.upsertFollowedCreator(payload);
+      if (!created) return sendJson(res, 400, { ok: false, error: '请提供博主名称或抖音主页链接' });
+      broadcast('vault_updated', { reason: 'creator_added', creator_id: created.id });
+      return sendJson(res, 200, { ok: true, creator: created });
+    }
+    const creatorDelMatch = pathname.match(/^\/api\/creators\/(\d+)$/);
+    if (method === 'DELETE' && creatorDelMatch) {
+      const ok = store.removeFollowedCreator(Number(creatorDelMatch[1]));
+      if (ok) broadcast('vault_updated', { reason: 'creator_removed' });
+      return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '博主不存在' });
+    }
+    if (method === 'GET' && pathname === '/api/creator-zone') {
+      const filters = Object.fromEntries(urlObj.searchParams.entries());
+      return sendJson(res, 200, store.listCreatorZoneItems(filters));
     }
 
     if (method === 'GET' && pathname === '/api/stats') {
@@ -409,7 +469,27 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/items') {
       const filters = Object.fromEntries(urlObj.searchParams.entries());
       const items = store.listItems(filters);
-      return sendJson(res, 200, { items, total: items.length });
+      let globalMatchCount = items.length;
+      if (filters.q && String(filters.q).trim()) {
+        const hasExtraFilter =
+          (filters.status && filters.status !== 'all') ||
+          (filters.platform && filters.platform !== 'all') ||
+          (filters.source_list && filters.source_list !== 'all') ||
+          (filters.penetration_level && filters.penetration_level !== 'all') ||
+          (filters.category && filters.category !== 'all') ||
+          (filters.content_type && filters.content_type !== 'all') ||
+          (filters.author && filters.author !== 'all') ||
+          (filters.tag && filters.tag !== 'all') ||
+          Boolean(filters.day) ||
+          (filters.date_range && filters.date_range !== 'all') ||
+          (filters.min_rating && filters.min_rating !== '0') ||
+          filters.hide_ads === '1' ||
+          filters.hide_ads === 'true';
+        if (hasExtraFilter) {
+          globalMatchCount = store.listItems({ status: 'all', q: filters.q }).length;
+        }
+      }
+      return sendJson(res, 200, { items, total: items.length, global_match_count: globalMatchCount });
     }
 
     if (method === 'GET' && pathname === '/api/export/markdown') {
@@ -470,6 +550,121 @@ const server = http.createServer(async (req, res) => {
       const result = store.clearDemoData();
       broadcast('vault_updated', { reason: 'demo_clear', ...result });
       return sendJson(res, 200, { ok: true, ...result });
+    }
+
+    // Storage footprint (App + Cached Videos + Knowledge DB) & Threshold Guard APIs
+    if (method === 'GET' && pathname === '/api/storage') {
+      return sendJson(res, 200, computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }));
+    }
+    if (method === 'POST' && pathname === '/api/storage/ack-alert') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const threshold = Number(body.threshold_gb || 0);
+      if (threshold > 0) store.setSetting('storage_last_notified_gb', String(threshold));
+      return sendJson(res, 200, computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }));
+    }
+    if (method === 'POST' && pathname === '/api/storage/prune') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const clearAll = Boolean(body.clear_all_videos);
+      const resPrune = enforceStorageGuard({
+        appRoot: APP_ROOT,
+        dataDir: DATA_DIR,
+        mediaDir: MEDIA_DIR,
+        store,
+        clearAll,
+      });
+      if (resPrune.pruned_count > 0) {
+        broadcast('vault_updated', { reason: 'storage_pruned', pruned_count: resPrune.pruned_count });
+      }
+      return sendJson(res, 200, { ok: true, ...resPrune });
+    }
+
+    const cacheVidMatch = pathname.match(/^\/api\/items\/(\d+)\/cache-video$/);
+    if (method === 'POST' && cacheVidMatch) {
+      const id = Number(cacheVidMatch[1]);
+      const item = store.getItemById(id);
+      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+
+      if (item.local_video_path) {
+        const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        if (abs.startsWith(path.resolve(MEDIA_DIR)) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
+          return sendJson(res, 200, {
+            ok: true,
+            already_cached: true,
+            item,
+            storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
+          });
+        }
+      }
+
+      const platformId = String(item.platform || 'douyin').toLowerCase();
+      const ad = getAdapter(platformId);
+      if (!ad) return sendJson(res, 400, { ok: false, error: `未找到平台「${platformId}」的视频适配器` });
+
+      const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
+      const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
+      const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
+      const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
+      if (!videoId && !item.url) {
+        return sendJson(res, 400, { ok: false, error: '该条目缺少原视频链接或编号，无法拉取' });
+      }
+
+      const safeFolder = String(item.video_key || `item_${id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const tmpDir = path.join(WORK_DIR, 'tmp_videos');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const tmpMp4 = path.join(tmpDir, `cache_${id}_${Date.now()}.mp4`);
+      const tmpMeta = path.join(tmpDir, `cache_${id}_${Date.now()}_meta.json`);
+      const dlArgs = [
+        '--action', 'download',
+        '--auth-file', authFile,
+        '--video-id', videoId,
+        '--url', item.url || '',
+        '--out', tmpMp4,
+        '--out-meta', tmpMeta,
+        '--no-comments',
+      ];
+
+      try {
+        const dlRes = await runAdapter(platformId, dlArgs, 130_000);
+        if (!dlRes.ok) {
+          return sendJson(res, 502, { ok: false, error: dlRes.reason || dlRes.error || '拉取原视频失败（可能已删除、私密或登录过期）' });
+        }
+        if (dlRes.media_kind === 'article' || dlRes.media_kind === 'image_note' || !fs.existsSync(tmpMp4)) {
+          return sendJson(res, 422, { ok: false, error: '该条目为图文/长文笔记，没有独立视频流，可直接在左侧翻看高清图文帧' });
+        }
+
+        const cfg = store.getConfig();
+        const preset = cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off'
+          ? cfg.storage.video_codec_preset
+          : 'h264_balanced';
+        const destAbs = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
+        const comp = await compressVideoForCache(tmpMp4, destAbs, preset);
+        if (!comp.ok) {
+          return sendJson(res, 500, { ok: false, error: comp.error || '视频视觉无损压制失败' });
+        }
+
+        const relUrl = `/api/media/${safeFolder}/video.mp4`;
+        const updatedItem = store.setLocalVideoPath(id, relUrl);
+        const guard = enforceStorageGuard({
+          appRoot: APP_ROOT,
+          dataDir: DATA_DIR,
+          mediaDir: MEDIA_DIR,
+          store,
+          protectVideoKeys: [item.video_key],
+        });
+        broadcast('vault_updated', { reason: 'video_cached', id, touched_ids: [id] });
+        return sendJson(res, 200, {
+          ok: true,
+          already_cached: false,
+          item: updatedItem,
+          compression: comp,
+          pruned_count: guard.pruned_count,
+          storage: guard.storage,
+        });
+      } finally {
+        try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
+        try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
+      }
     }
 
     const itemMatch = pathname.match(/^\/api\/items\/(\d+)$/);

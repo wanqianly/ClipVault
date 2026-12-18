@@ -15,6 +15,34 @@ export interface RelatedItem {
   score: number;
 }
 
+export interface CommentItem {
+  user: string;
+  text: string;
+  digg_count: number;
+  is_author?: boolean;
+  is_pinned?: boolean;
+  author_reply?: string;
+}
+
+export interface FollowedCreator {
+  id: number;
+  platform: string;
+  sec_uid: string;
+  nickname: string;
+  avatar_url: string;
+  profile_url: string;
+  signature: string;
+  follower_count: number;
+  initial_top_n: number;
+  history_days?: number;
+  recent_hours: number;
+  initial_completed: boolean;
+  last_sync_at: string;
+  video_count: number;
+  latest_published_at: string;
+  sample_cover: string;
+}
+
 export interface VideoItem {
   id: number;
   video_key: string;
@@ -22,6 +50,8 @@ export interface VideoItem {
   title: string;
   url: string;
   author: string;
+  author_sec_uid?: string;
+  author_avatar?: string;
   published_at: string;
   collected_at: string;
   duration: string;
@@ -47,6 +77,9 @@ export interface VideoItem {
   resources: string[];
   pitfalls: string;
   plain_explainer: string;
+  comment_highlights?: string;
+  comments?: CommentItem[];
+  creator_zone?: boolean;
   extra_notes: string;
   transcript: string;
   raw_text: string;
@@ -61,6 +94,9 @@ export interface VideoItem {
   checklist_done: number[];
   user_notes: string;
   related?: RelatedItem[];
+  search_score?: number;
+  match_reason?: string;
+  match_snippet?: string;
 }
 
 export interface AppConfig {
@@ -81,6 +117,55 @@ export interface AppConfig {
     prefer_keyframe_cover?: boolean;
     whisper_model: 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo';
   };
+  storage?: {
+    video_cache_enabled: boolean;
+    video_codec_preset: 'h264_balanced' | 'hevc_compact' | 'off';
+    max_limit_gb: number;
+    warn_thresholds_gb: number[];
+    auto_prune: boolean;
+  };
+}
+
+export interface StorageStatus {
+  app_dir: string;
+  app_bytes: number;
+  video_bytes: number;
+  cached_video_count: number;
+  data_other_bytes: number;
+  total_bytes: number;
+  total_gb: number;
+  total_label: string;
+  app_label: string;
+  video_label: string;
+  data_other_label: string;
+  max_limit_gb: number;
+  warn_thresholds_gb: number[];
+  usage_pct: number;
+  crossed_threshold_gb: number;
+  next_threshold_gb: number;
+  over_limit: boolean;
+  should_alert: boolean;
+  last_notified_gb: number;
+  auto_prune: boolean;
+  video_cache_enabled: boolean;
+  video_codec_preset: 'h264_balanced' | 'hevc_compact' | 'off';
+}
+
+export interface CacheVideoResult {
+  ok: boolean;
+  already_cached?: boolean;
+  item: VideoItem;
+  compression?: {
+    codec_used: string;
+    original_bytes: number;
+    compressed_bytes: number;
+    original_label: string;
+    compressed_label: string;
+    saved_pct: number;
+    elapsed_sec: number;
+  };
+  pruned_count?: number;
+  storage?: StorageStatus;
 }
 
 export interface PenetrationRun {
@@ -149,6 +234,8 @@ export interface VaultStats {
   authors: Array<{ name: string; platform: string; count: number; avg_rating: number }>;
   tags: Array<{ name: string; count: number }>;
   heatmap: Array<{ date: string; count: number }>;
+  followed_creators?: FollowedCreator[];
+  creator_zone_count?: number;
   recent_logs: ImportLog[];
   recent_runs: PenetrationRun[];
 }
@@ -200,6 +287,8 @@ export interface IntegrationInfo {
   pipeline_cli?: string;
   search_cli?: string;
   mcp_server?: string;
+  agent_bootstrap_path?: string;
+  agent_operations_path?: string;
   editorial_spec_path?: string;
   adapter_spec_path?: string;
   cli_command: string;
@@ -255,7 +344,7 @@ export function buildQuery(f: FilterState): string {
 export const api = {
   listItems: (f: FilterState) => {
     const qs = buildQuery(f);
-    return reqJson<{ items: VideoItem[]; total: number }>(`/api/items${qs ? `?${qs}` : ''}`);
+    return reqJson<{ items: VideoItem[]; total: number; global_match_count?: number }>(`/api/items${qs ? `?${qs}` : ''}`);
   },
   getItem: (id: number) => reqJson<VideoItem>(`/api/items/${id}`),
   patchItem: (id: number, patch: Partial<VideoItem> & { record_style_learning?: boolean }) =>
@@ -304,7 +393,48 @@ export const api = {
       body: JSON.stringify({ text, source, summary }),
     }),
   getProgress: () => reqJson<PenetrationProgress>('/api/progress'),
+  getStorage: () => reqJson<StorageStatus>('/api/storage'),
+  ackStorageAlert: (thresholdGb: number) =>
+    reqJson<StorageStatus>('/api/storage/ack-alert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ threshold_gb: thresholdGb }),
+    }),
+  pruneStorage: (clearAllVideos = false) =>
+    reqJson<{ ok: boolean; pruned_count: number; freed_bytes: number; freed_label: string; storage: StorageStatus }>(
+      '/api/storage/prune',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_all_videos: clearAllVideos }),
+      }
+    ),
+  cacheItemVideo: (id: number) =>
+    reqJson<CacheVideoResult>(`/api/items/${id}/cache-video`, { method: 'POST' }),
   getStyleMemory: () => reqJson<StyleMemory>('/api/style-memory'),
+  listCreators: () => reqJson<{ creators: FollowedCreator[] }>('/api/creators'),
+  addCreator: (payload: {
+    platform?: string;
+    nickname?: string;
+    sec_uid?: string;
+    avatar_url?: string;
+    profile_url?: string;
+    resolve?: boolean;
+    initial_top_n?: number;
+    history_days?: number;
+    recent_hours?: number;
+  }) =>
+    reqJson<{ ok: boolean; creator: FollowedCreator }>('/api/creators', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  removeCreator: (id: number) =>
+    reqJson<{ ok: boolean }>(`/api/creators/${id}`, { method: 'DELETE' }),
+  getCreatorZone: (creatorId?: number) =>
+    reqJson<{ creators: FollowedCreator[]; items: VideoItem[]; total: number }>(
+      `/api/creator-zone${creatorId ? `?creator_id=${creatorId}` : ''}`
+    ),
   addStyleRule: (rule: string) =>
     reqJson<StyleMemory>('/api/style-memory/rules', {
       method: 'POST',

@@ -21,6 +21,13 @@ export const DEFAULT_CONFIG = {
     prefer_keyframe_cover: true,
     whisper_model: 'small',
   },
+  storage: {
+    video_cache_enabled: true, // 默认开启：新穿透视频自动视觉无损精压缓存本地
+    video_codec_preset: 'h264_balanced', // h264_balanced (方案A默认) | hevc_compact | off
+    max_limit_gb: 10, // 总空间上限（软件+视频+知识库），默认 10G，可在设置中调整
+    warn_thresholds_gb: [1, 3, 5, 8], // 分级提醒阈值（GB）
+    auto_prune: true, // 达到上限时自动清理最久未看且非标星/非重点博主的旧视频缓存
+  },
 };
 
 function makeDemoFrameSvg(bgA, bgB, badge, ts, title, lines) {
@@ -177,11 +184,30 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       seen_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS followed_creators (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      platform TEXT NOT NULL DEFAULT 'douyin',
+      sec_uid TEXT DEFAULT '',
+      nickname TEXT NOT NULL,
+      avatar_url TEXT DEFAULT '',
+      profile_url TEXT DEFAULT '',
+      signature TEXT DEFAULT '',
+      follower_count INTEGER DEFAULT 0,
+      initial_top_n INTEGER DEFAULT 15,
+      history_days INTEGER DEFAULT 365,
+      recent_hours INTEGER DEFAULT 48,
+      initial_completed INTEGER DEFAULT 0,
+      last_sync_at TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_videos_platform ON videos(platform);
     CREATE INDEX IF NOT EXISTS idx_videos_collected ON videos(collected_at DESC);
     CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category);
     CREATE INDEX IF NOT EXISTS idx_user_state_status ON user_state(status);
     CREATE INDEX IF NOT EXISTS idx_cold_archive_platform ON cold_archive(platform);
+    CREATE INDEX IF NOT EXISTS idx_creators_platform_nick ON followed_creators(platform, nickname);
   `);
 
   // Safe migrations for existing ClipVault DBs
@@ -196,9 +222,18 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     ['plain_explainer', "TEXT DEFAULT ''"],
     ['user_edited', 'INTEGER DEFAULT 0'],
     ['local_video_path', "TEXT DEFAULT ''"],
+    ['author_sec_uid', "TEXT DEFAULT ''"],
+    ['author_avatar', "TEXT DEFAULT ''"],
+    ['comments_json', "TEXT DEFAULT '[]'"],
+    ['comment_highlights', "TEXT DEFAULT ''"],
+    ['creator_zone', 'INTEGER DEFAULT 0'],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);
+  }
+  const creatorCols = new Set(db.prepare('PRAGMA table_info(followed_creators)').all().map((c) => c.name));
+  if (!creatorCols.has('history_days')) {
+    db.exec('ALTER TABLE followed_creators ADD COLUMN history_days INTEGER DEFAULT 365;');
   }
 
   const nowInit = new Date().toISOString();
@@ -328,6 +363,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       ...saved,
       schedule: { ...DEFAULT_CONFIG.schedule, ...(saved.schedule || {}) },
       penetration: { ...DEFAULT_CONFIG.penetration, ...(saved.penetration || {}) },
+      storage: { ...DEFAULT_CONFIG.storage, ...(saved.storage || {}) },
     };
     if (!row) {
       db.prepare("INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('main_config', ?, ?)")
@@ -376,6 +412,23 @@ export function createDatabase(dbPath, configMirrorPath = '') {
           ? patch.penetration.whisper_model
           : cur.penetration.whisper_model,
       },
+      storage: {
+        video_cache_enabled:
+          patch.storage?.video_cache_enabled !== undefined
+            ? Boolean(patch.storage.video_cache_enabled)
+            : cur.storage.video_cache_enabled,
+        video_codec_preset: ['h264_balanced', 'hevc_compact', 'off'].includes(patch.storage?.video_codec_preset)
+          ? patch.storage.video_codec_preset
+          : cur.storage.video_codec_preset,
+        max_limit_gb: Math.max(1, Math.min(100, Number(patch.storage?.max_limit_gb ?? cur.storage.max_limit_gb) || 10)),
+        warn_thresholds_gb: Array.isArray(patch.storage?.warn_thresholds_gb)
+          ? [...new Set(patch.storage.warn_thresholds_gb.map(Number).filter((n) => Number.isFinite(n) && n > 0 && n <= 100))].sort((a, b) => a - b)
+          : cur.storage.warn_thresholds_gb,
+        auto_prune:
+          patch.storage?.auto_prune !== undefined
+            ? Boolean(patch.storage.auto_prune)
+            : cur.storage.auto_prune,
+      },
     };
     const now = new Date().toISOString();
     db.prepare("INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('main_config', ?, ?)")
@@ -398,6 +451,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       title: row.title,
       url: row.url || '',
       author: row.author || '',
+      author_sec_uid: row.author_sec_uid || '',
+      author_avatar: row.author_avatar || '',
       published_at: row.published_at || '',
       collected_at: row.collected_at || '',
       duration: row.duration || '',
@@ -423,6 +478,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       resources: safeJsonParse(row.resources_json, []),
       pitfalls: row.pitfalls || '',
       plain_explainer: row.plain_explainer || '',
+      comment_highlights: row.comment_highlights || '',
+      comments: safeJsonParse(row.comments_json, []),
+      creator_zone: Boolean(row.creator_zone),
       extra_notes: row.extra_notes || '',
       transcript: row.transcript || '',
       raw_text: row.raw_text || '',
@@ -501,19 +559,19 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const findStmt = db.prepare('SELECT * FROM videos WHERE video_key = ?');
     const insStmt = db.prepare(`
       INSERT INTO videos (
-        video_key, platform, title, url, author, published_at, collected_at, duration, cover_url, local_video_path,
+        video_key, platform, title, url, author, author_sec_uid, author_avatar, published_at, collected_at, duration, cover_url, local_video_path,
         source_list, digg_count, comment_count, category, content_type, tags_json, rating, ad_flag,
         penetration_level, penetration_note, value_score, keyframes_json, contact_sheet_path,
-        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, extra_notes, transcript, raw_text,
+        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, comment_highlights, comments_json, creator_zone, extra_notes, transcript, raw_text,
         is_demo, source, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const updStmt = db.prepare(`
       UPDATE videos SET
-        platform = ?, title = ?, url = ?, author = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?,
+        platform = ?, title = ?, url = ?, author = ?, author_sec_uid = ?, author_avatar = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?,
         source_list = ?, digg_count = ?, comment_count = ?, category = ?, content_type = ?, tags_json = ?, rating = ?, ad_flag = ?,
         penetration_level = ?, penetration_note = ?, value_score = ?, keyframes_json = ?, contact_sheet_path = ?,
-        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, extra_notes = ?, transcript = ?, raw_text = ?,
+        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?, extra_notes = ?, transcript = ?, raw_text = ?,
         is_demo = ?, source = ?, updated_at = ?
       WHERE video_key = ?
     `);
@@ -544,15 +602,16 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         const stepsJson = JSON.stringify(item.steps || []);
         const resJson = JSON.stringify(item.resources || []);
         const kfJson = JSON.stringify(item.keyframes || []);
+        const cmtJson = JSON.stringify(item.comments || []);
 
         if (!ex) {
           const info = insStmt.run(
-            item.video_key, item.platform || 'douyin', item.title, item.url || '', item.author || '',
+            item.video_key, item.platform || 'douyin', item.title, item.url || '', item.author || '', item.author_sec_uid || '', item.author_avatar || '',
             item.published_at || '', item.collected_at || getBeijingDateString(), item.duration || '', item.cover_url || '', item.local_video_path || '',
             item.source_list || '收藏', Number(item.digg_count || 0), Number(item.comment_count || 0),
             item.category || '未分类', item.content_type || '想法观点', tagsJson, Number(item.rating || 0), item.ad_flag || '无',
             item.penetration_level || 'L1', item.penetration_note || '', Number(item.value_score || 0), kfJson, item.contact_sheet_path || '',
-            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', item.extra_notes || '', item.transcript || '', item.raw_text || '',
+            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', item.comment_highlights || '', cmtJson, item.creator_zone ? 1 : 0, item.extra_notes || '', item.transcript || '', item.raw_text || '',
             isDemo ? 1 : 0, source, now, now
           );
           ensureStateStmt.run(item.video_key, now);
@@ -568,6 +627,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             title: keepEdits ? ex.title : (item.title || ex.title),
             url: item.url || ex.url,
             author: item.author || ex.author,
+            author_sec_uid: item.author_sec_uid || ex.author_sec_uid || '',
+            author_avatar: item.author_avatar || ex.author_avatar || '',
             published_at: item.published_at || ex.published_at,
             collected_at: item.collected_at || ex.collected_at,
             duration: item.duration || ex.duration,
@@ -592,6 +653,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             resources_json: item.resources?.length && !keepEdits ? resJson : ex.resources_json,
             pitfalls: keepEdits ? (ex.pitfalls || '') : (item.pitfalls || ex.pitfalls || ''),
             plain_explainer: keepEdits ? (ex.plain_explainer || '') : (item.plain_explainer || ex.plain_explainer || ''),
+            comment_highlights: keepEdits ? (ex.comment_highlights || '') : (item.comment_highlights || ex.comment_highlights || ''),
+            comments_json: item.comments?.length ? cmtJson : (ex.comments_json || '[]'),
+            creator_zone: (item.creator_zone || ex.creator_zone) ? 1 : 0,
             extra_notes: keepEdits ? ex.extra_notes : (item.extra_notes || ex.extra_notes),
             transcript: item.transcript || ex.transcript || '',
             raw_text: item.raw_text || ex.raw_text,
@@ -600,12 +664,16 @@ export function createDatabase(dbPath, configMirrorPath = '') {
 
           const unchanged =
             next.title === ex.title &&
+            next.author_sec_uid === (ex.author_sec_uid || '') &&
             next.cover_url === ex.cover_url &&
             next.local_video_path === (ex.local_video_path || '') &&
             next.source_list === ex.source_list &&
             next.tldr === ex.tldr &&
             next.pitfalls === (ex.pitfalls || '') &&
             next.plain_explainer === (ex.plain_explainer || '') &&
+            next.comment_highlights === (ex.comment_highlights || '') &&
+            next.comments_json === (ex.comments_json || '[]') &&
+            next.creator_zone === Number(ex.creator_zone || 0) &&
             next.penetration_level === ex.penetration_level &&
             next.keyframes_json === (ex.keyframes_json || '[]') &&
             next.key_points_json === ex.key_points_json &&
@@ -617,10 +685,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             skipped += 1;
           } else {
             updStmt.run(
-              next.platform, next.title, next.url, next.author, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path,
+              next.platform, next.title, next.url, next.author, next.author_sec_uid, next.author_avatar, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path,
               next.source_list, next.digg_count, next.comment_count, next.category, next.content_type, next.tags_json, next.rating, next.ad_flag,
               next.penetration_level, next.penetration_note, next.value_score, next.keyframes_json, next.contact_sheet_path,
-              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.extra_notes, next.transcript, next.raw_text,
+              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.comment_highlights, next.comments_json, next.creator_zone, next.extra_notes, next.transcript, next.raw_text,
               next.is_demo, source, now, item.video_key
             );
             updated += 1;
@@ -730,21 +798,82 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       });
     }
 
-    if (filters.q && String(filters.q).trim()) {
+    function extractSnippet(text, token) {
+      const s = String(text || '').replace(/\s+/g, ' ').trim();
+      if (!s) return '';
+      const idx = s.toLowerCase().indexOf(token);
+      if (idx < 0) return '';
+      const start = Math.max(0, idx - 16);
+      const end = Math.min(s.length, idx + token.length + 26);
+      return `${start > 0 ? '…' : ''}${s.slice(start, end)}${end < s.length ? '…' : ''}`;
+    }
+
+    function scoreSearchMatch(it, tokens) {
+      const fields = [
+        { key: 'title', label: '标题命中', weight: 100, text: it.title || '' },
+        { key: 'resources', label: '提及工具命中', weight: 78, text: (it.resources || []).join(' · ') },
+        { key: 'author', label: '博主名命中', weight: 74, text: it.author || '' },
+        { key: 'tldr', label: '核心结论命中', weight: 68, text: it.tldr || '' },
+        { key: 'tags', label: '领域/标签命中', weight: 60, text: `${it.category || ''} ${it.content_type || ''} ${(it.tags || []).join(' ')}` },
+        { key: 'points', label: '要点/步骤命中', weight: 36, text: [...(it.key_points || []), ...(it.steps || [])].join(' ') },
+        { key: 'comments', label: '热评/避坑命中', weight: 32, text: `${it.comment_highlights || ''} ${it.pitfalls || ''} ${(it.comments || []).map((c) => `${c.user} ${c.text}`).join(' ')}` },
+        { key: 'body', label: '正文顺带提及', weight: 14, text: `${it.plain_explainer || ''} ${it.extra_notes || ''} ${it.user_notes || ''}` },
+        { key: 'frames', label: '关键帧/逐字稿提及', weight: 10, text: `${(it.keyframes || []).map((k) => k.caption || '').join(' ')} ${it.transcript || ''}` },
+      ];
+
+      const fullHay = fields.map((f) => f.text).join(' ').toLowerCase();
+      if (!tokens.every((tk) => fullHay.includes(tk))) return null;
+
+      let totalScore = 0;
+      let bestField = null;
+      let bestToken = tokens[0];
+      for (const tk of tokens) {
+        let tkBest = null;
+        for (const f of fields) {
+          if (f.text && f.text.toLowerCase().includes(tk)) {
+            if (!tkBest || f.weight > tkBest.weight) tkBest = f;
+          }
+        }
+        if (tkBest) {
+          totalScore += tkBest.weight;
+          if (!bestField || tkBest.weight > bestField.weight) {
+            bestField = tkBest;
+            bestToken = tk;
+          }
+        }
+      }
+      // Extra boost when the exact full query phrase matches title
+      const fullQuery = tokens.join(' ');
+      if ((it.title || '').toLowerCase().includes(fullQuery)) totalScore += 45;
+
+      const reason = bestField ? bestField.label : '全文匹配';
+      const snippet = bestField && bestField.weight < 65 ? extractSnippet(bestField.text, bestToken) : '';
+      return { score: totalScore, reason, snippet };
+    }
+
+    const hasQuery = Boolean(filters.q && String(filters.q).trim());
+    if (hasQuery) {
       const tokens = String(filters.q).trim().toLowerCase().split(/\s+/).filter(Boolean);
-      items = items.filter((it) => {
-        const hay = [
-          it.title, it.author, it.platform, it.category, it.content_type, it.penetration_level, it.tldr,
-          it.pitfalls, it.plain_explainer, it.extra_notes, it.transcript, it.user_notes,
-          it.tags.join(' '), it.key_points.join(' '), it.steps.join(' '), it.resources.join(' '),
-        ].join(' ').toLowerCase();
-        return tokens.every((tk) => hay.includes(tk));
-      });
+      const scored = [];
+      for (const it of items) {
+        const m = scoreSearchMatch(it, tokens);
+        if (m) {
+          it.search_score = m.score;
+          it.match_reason = m.reason;
+          it.match_snippet = m.snippet;
+          scored.push(it);
+        }
+      }
+      items = scored;
     }
 
     const sort = filters.sort || 'collected_desc';
     const lvlRank = { L4: 4, L3: 3, L2: 2, L1: 1, L0: 0 };
     items.sort((a, b) => {
+      if (hasQuery && sort === 'collected_desc') {
+        const sDiff = (b.search_score || 0) - (a.search_score || 0);
+        if (sDiff !== 0) return sDiff;
+      }
       if (sort === 'published_desc') return (b.published_at || '').localeCompare(a.published_at || '') || b.id - a.id;
       if (sort === 'rating_desc') return (b.rating - a.rating) || (b.digg_count - a.digg_count) || b.id - a.id;
       if (sort === 'digg_desc') return (b.digg_count - a.digg_count) || b.id - a.id;
@@ -813,6 +942,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       patch.content_type !== undefined ||
       patch.pitfalls !== undefined ||
       patch.plain_explainer !== undefined ||
+      patch.comment_highlights !== undefined ||
       patch.extra_notes !== undefined ||
       patch.key_points !== undefined ||
       patch.steps !== undefined ||
@@ -828,6 +958,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       const nextType = patch.content_type !== undefined && String(patch.content_type).trim() ? String(patch.content_type).trim() : existing.content_type;
       const nextPitfalls = patch.pitfalls !== undefined ? String(patch.pitfalls).trim() : existing.pitfalls;
       const nextExplainer = patch.plain_explainer !== undefined ? String(patch.plain_explainer).trim() : existing.plain_explainer;
+      const nextCmtHl = patch.comment_highlights !== undefined ? String(patch.comment_highlights).trim() : existing.comment_highlights;
       const nextExtra = patch.extra_notes !== undefined ? String(patch.extra_notes).trim() : existing.extra_notes;
       const nextKp = Array.isArray(patch.key_points)
         ? patch.key_points.map((x) => String(x || '').trim()).filter(Boolean)
@@ -854,13 +985,13 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       db.prepare(`
         UPDATE videos SET
           rating = ?, ad_flag = ?, title = ?, tldr = ?, cover_url = ?, content_type = ?,
-          pitfalls = ?, plain_explainer = ?, extra_notes = ?,
+          pitfalls = ?, plain_explainer = ?, comment_highlights = ?, extra_notes = ?,
           key_points_json = ?, steps_json = ?, resources_json = ?,
           user_edited = ?, updated_at = ?
         WHERE id = ?
       `).run(
         nextRating, nextAd, nextTitle, nextTldr, nextCover, nextType,
-        nextPitfalls, nextExplainer, nextExtra,
+        nextPitfalls, nextExplainer, nextCmtHl, nextExtra,
         JSON.stringify(nextKp), JSON.stringify(nextSteps), JSON.stringify(nextRes),
         markUserEdited, now, Number(id)
       );
@@ -902,6 +1033,13 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const ok = db.prepare('DELETE FROM videos WHERE id = ?').run(Number(id)).changes > 0;
     if (ok) syncCatalogIndex();
     return ok;
+  }
+
+  function setLocalVideoPath(id, relPath) {
+    const now = new Date().toISOString();
+    db.prepare('UPDATE videos SET local_video_path = ?, updated_at = ? WHERE id = ?')
+      .run(String(relPath || ''), now, Number(id));
+    return getItemById(id);
   }
 
   function getSetting(key, fallback = null) {
@@ -1011,6 +1149,142 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     }));
   }
 
+  function listFollowedCreators() {
+    const creators = db.prepare('SELECT * FROM followed_creators ORDER BY id DESC').all();
+    const allVideos = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash');
+    return creators.map((c) => {
+      const matched = allVideos.filter((v) =>
+        (c.sec_uid && v.author_sec_uid && v.author_sec_uid === c.sec_uid) ||
+        (c.nickname && v.author && v.author.toLowerCase() === c.nickname.toLowerCase())
+      );
+      matched.sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
+      return {
+        ...c,
+        history_days: Number(c.history_days || 365),
+        initial_completed: Boolean(c.initial_completed),
+        video_count: matched.length,
+        latest_published_at: matched[0]?.published_at || matched[0]?.collected_at || '',
+        sample_cover: matched[0]?.cover_url || '',
+        avatar_url: c.avatar_url || matched.find((m) => m.author_avatar)?.author_avatar || '',
+      };
+    });
+  }
+
+  function upsertFollowedCreator(input = {}) {
+    const platform = String(input.platform || 'douyin').trim().toLowerCase();
+    const secUid = String(input.sec_uid || input.author_sec_uid || '').trim();
+    const nickname = String(input.nickname || input.author || '').trim();
+    const profileUrl = String(input.profile_url || (secUid && platform === 'douyin' ? `https://www.douyin.com/user/${secUid}` : '')).trim();
+    if (!nickname && !secUid && !profileUrl) return null;
+
+    const now = new Date().toISOString();
+    let existing = null;
+    if (secUid) {
+      existing = db.prepare('SELECT * FROM followed_creators WHERE platform = ? AND sec_uid = ?').get(platform, secUid);
+    }
+    if (!existing && nickname) {
+      existing = db.prepare('SELECT * FROM followed_creators WHERE platform = ? AND lower(nickname) = lower(?)').get(platform, nickname);
+    }
+    if (!existing && profileUrl) {
+      existing = db.prepare('SELECT * FROM followed_creators WHERE platform = ? AND profile_url = ?').get(platform, profileUrl);
+    }
+
+    // Backfill sec_uid / avatar from existing videos if missing
+    let resolvedSec = secUid || existing?.sec_uid || '';
+    let resolvedAvatar = String(input.avatar_url || existing?.avatar_url || '').trim();
+    let resolvedNick = nickname || existing?.nickname || (resolvedSec ? `博主_${resolvedSec.slice(-6)}` : '重点关注博主');
+    if ((!resolvedSec || !resolvedAvatar) && resolvedNick) {
+      const sample = db.prepare("SELECT author_sec_uid, author_avatar FROM videos WHERE lower(author) = lower(?) AND (author_sec_uid != '' OR author_avatar != '') LIMIT 1").get(resolvedNick);
+      if (sample) {
+        if (!resolvedSec && sample.author_sec_uid) resolvedSec = sample.author_sec_uid;
+        if (!resolvedAvatar && sample.author_avatar) resolvedAvatar = sample.author_avatar;
+      }
+    }
+    const finalProfile = profileUrl || existing?.profile_url || (resolvedSec && platform === 'douyin' ? `https://www.douyin.com/user/${resolvedSec}` : '');
+
+    if (existing) {
+      db.prepare(`
+        UPDATE followed_creators
+        SET sec_uid = ?, nickname = ?, avatar_url = ?, profile_url = ?, signature = ?, follower_count = ?,
+            initial_top_n = ?, history_days = ?, recent_hours = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        resolvedSec,
+        resolvedNick,
+        resolvedAvatar,
+        finalProfile,
+        String(input.signature ?? existing.signature ?? '').slice(0, 200),
+        Math.max(Number(input.follower_count || 0), Number(existing.follower_count || 0)),
+        Math.max(1, Math.min(50, Number(input.initial_top_n ?? existing.initial_top_n) || 15)),
+        Math.max(30, Math.min(1825, Number(input.history_days ?? existing.history_days) || 365)),
+        Math.max(12, Math.min(336, Number(input.recent_hours ?? existing.recent_hours) || 48)),
+        now,
+        existing.id
+      );
+      return listFollowedCreators().find((c) => c.id === existing.id) || null;
+    }
+
+    const info = db.prepare(`
+      INSERT INTO followed_creators (
+        platform, sec_uid, nickname, avatar_url, profile_url, signature, follower_count,
+        initial_top_n, history_days, recent_hours, initial_completed, last_sync_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
+    `).run(
+      platform,
+      resolvedSec,
+      resolvedNick,
+      resolvedAvatar,
+      finalProfile,
+      String(input.signature || '').slice(0, 200),
+      Number(input.follower_count || 0),
+      Math.max(1, Math.min(50, Number(input.initial_top_n) || 15)),
+      Math.max(30, Math.min(1825, Number(input.history_days) || 365)),
+      Math.max(12, Math.min(336, Number(input.recent_hours) || 48)),
+      now,
+      now
+    );
+    const newId = Number(info.lastInsertRowid);
+    // Mark already-penetrated videos from this creator as belonging to creator_zone too
+    if (resolvedNick) {
+      db.prepare('UPDATE videos SET creator_zone = 1 WHERE lower(author) = lower(?)').run(resolvedNick);
+    }
+    return listFollowedCreators().find((c) => c.id === newId) || null;
+  }
+
+  function removeFollowedCreator(id) {
+    return db.prepare('DELETE FROM followed_creators WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  function markCreatorSynced(id, initialCompleted = true) {
+    const now = new Date().toISOString();
+    db.prepare('UPDATE followed_creators SET initial_completed = CASE WHEN ? = 1 THEN 1 ELSE initial_completed END, last_sync_at = ?, updated_at = ? WHERE id = ?')
+      .run(initialCompleted ? 1 : 0, now, now, Number(id));
+  }
+
+  function listCreatorZoneItems(filters = {}) {
+    const creators = listFollowedCreators();
+    const creatorId = Number(filters.creator_id || 0);
+    const targetCreators = creatorId > 0 ? creators.filter((c) => c.id === creatorId) : creators;
+    const secSet = new Set(targetCreators.map((c) => c.sec_uid).filter(Boolean));
+    const nickSet = new Set(targetCreators.map((c) => c.nickname.toLowerCase()).filter(Boolean));
+
+    const all = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash');
+    let items = all.filter((v) => {
+      if (creatorId > 0) {
+        return (v.author_sec_uid && secSet.has(v.author_sec_uid)) || (v.author && nickSet.has(v.author.toLowerCase()));
+      }
+      return (v.author_sec_uid && secSet.has(v.author_sec_uid)) || (v.author && nickSet.has(v.author.toLowerCase())) || v.creator_zone;
+    });
+
+    // 严格按「左边最新 -> 右边最老」时间轴倒序（published_at DESC, collected_at DESC, id DESC）
+    items.sort((a, b) => {
+      const da = a.published_at || a.collected_at || '';
+      const dbStr = b.published_at || b.collected_at || '';
+      return dbStr.localeCompare(da) || b.id - a.id;
+    });
+    return { creators, items, total: items.length };
+  }
+
   function getStats() {
     const all = db.prepare(selectJoinedBase).all().map(hydrateRow);
     const counts = { all: 0, inbox: 0, todo: 0, done: 0, trash: 0, starred: 0, high_rating: 0, demo: 0 };
@@ -1067,6 +1341,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       })).sort((a, b) => b.count - a.count || b.avg_rating - a.avg_rating).slice(0, 12),
       tags: [...tagMap.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 20),
       heatmap,
+      followed_creators: listFollowedCreators(),
+      creator_zone_count: listCreatorZoneItems().total,
       recent_logs: db.prepare('SELECT * FROM import_logs ORDER BY id DESC LIMIT 12').all(),
       recent_runs: listPenetrationRuns(10),
     };
@@ -1358,8 +1634,14 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     listItems,
     getItemById,
     updateItem,
+    setLocalVideoPath,
     deleteItem,
     getPlatforms,
+    listFollowedCreators,
+    upsertFollowedCreator,
+    removeFollowedCreator,
+    markCreatorSynced,
+    listCreatorZoneItems,
     getStats,
     loadDemoData,
     clearDemoData,

@@ -1,6 +1,6 @@
 {
   "name": "clipvault",
-  "version": "1.0.2",
+  "version": "2.0.0",
   "private": false,
   "description": "ClipVault — Cross-platform short-video bookmark curation & AI agent scheduled digest studio for Windows",
   "author": "ClipVault Contributors",
@@ -61,6 +61,10 @@
       {
         "from": "../AGENT_BOOTSTRAP.md",
         "to": "backend/docs/AGENT_BOOTSTRAP.md"
+      },
+      {
+        "from": "../docs/AGENT_OPERATIONS.md",
+        "to": "backend/docs/AGENT_OPERATIONS.md"
       },
       {
         "from": "build/icon.ico",

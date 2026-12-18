@@ -42,10 +42,30 @@ export function HeroDigest({
     headline = `有 ${c.inbox} 条新整理待检阅，共沉淀 ${c.all} 条知识`;
     const latest = stats?.recent_logs?.[0];
     if (latest) {
-      const dt = new Date(latest.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
-      sub = `最近自动同步：${dt}（${latest.summary || latest.source}，+${latest.inserted_count} 条）`;
+      const dt = new Date(latest.created_at).toLocaleString('zh-CN', {
+        timeZone: 'Asia/Shanghai',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const rawLabel = (latest.summary || latest.source || '自动同步')
+        .replace(/管道穿透入库[（(]incremental[)）]/i, '自动增量同步')
+        .replace(/管道穿透入库[（(]initial_top15[)）]/i, '首次精选整理')
+        .replace(/管道穿透入库[（(]manual[)）]/i, '手动穿透整理')
+        .replace(/管道穿透入库/i, '自动整理');
+      const deltaText =
+        latest.inserted_count > 0 && latest.updated_count > 0
+          ? `新增 ${latest.inserted_count} 条、更新 ${latest.updated_count} 条`
+          : latest.inserted_count > 0
+            ? `新增 ${latest.inserted_count} 条`
+            : latest.updated_count > 0
+              ? `更新 ${latest.updated_count} 条`
+              : '已核对最新收藏';
+      sub = `最近整理：${dt} · ${rawLabel}（${deltaText}）· 点开任意卡片即可进入双栏放映室`;
     } else {
-      sub = '点开任意卡片在右侧抽屉连刷（J / K 切换），边看边勾实操步骤与批注。';
+      sub = '点开任意卡片即可进入双栏放映室（J / K 连刷切换），边放视频边看重点高亮与批注。';
     }
   } else if (c.all > 0) {
     headline = `收件箱已清零 · 累计沉淀 ${c.all} 条短视频精华`;

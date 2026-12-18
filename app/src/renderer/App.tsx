@@ -22,6 +22,7 @@ import {
   type FilterState,
   type IntegrationInfo,
   type PenetrationProgress,
+  type StorageStatus,
   type VaultStats,
   type VideoItem,
 } from './lib/api';
@@ -45,6 +46,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { PlatformHubModal } from './components/PlatformHubModal';
 import { ImportModal } from './components/ImportModal';
 import { SettingsModal } from './components/SettingsModal';
+import { CreatorZoneView } from './components/CreatorZoneView';
 
 const DEFAULT_FILTERS: FilterState = {
   status: 'all',
@@ -86,6 +88,7 @@ export default function App() {
   const [showHeatmap, setShowHeatmap] = React.useState(true);
   const [filters, setFilters] = React.useState<FilterState>(DEFAULT_FILTERS);
   const [items, setItems] = React.useState<VideoItem[]>([]);
+  const [globalMatchCount, setGlobalMatchCount] = React.useState<number>(0);
   const [stats, setStats] = React.useState<VaultStats | null>(null);
   const [config, setConfig] = React.useState<AppConfig | null>(null);
   const [integration, setIntegration] = React.useState<IntegrationInfo | null>(null);
@@ -100,6 +103,11 @@ export default function App() {
   const [hubTab, setHubTab] = React.useState<'strategy' | 'reports' | 'agent'>('strategy');
   const [importOpen, setImportOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [settingsTab, setSettingsTab] = React.useState<'appearance' | 'storage' | 'guide' | 'memory' | 'about'>('appearance');
+  const [storage, setStorage] = React.useState<StorageStatus | null>(null);
+  const [creatorZoneOpen, setCreatorZoneOpen] = React.useState(false);
+  const [creatorZoneInitId, setCreatorZoneInitId] = React.useState<number | null>(null);
+  const [drawerListOverride, setDrawerListOverride] = React.useState<VideoItem[] | null>(null);
   const [progress, setProgress] = React.useState<PenetrationProgress | null>(null);
 
   // Sync theme to document root + meta color-scheme + localStorage
@@ -125,6 +133,7 @@ export default function App() {
     const activeFilters = overrideFilters ?? filtersRef.current;
     const [itemsRes, statsRes] = await Promise.all([api.listItems(activeFilters), api.getStats()]);
     setItems(itemsRes.items || []);
+    setGlobalMatchCount(itemsRes.global_match_count ?? (itemsRes.items?.length || 0));
     setStats(statsRes);
   }, []);
 
@@ -135,11 +144,37 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [filters, fetchAll]);
 
+  const refreshStorage = React.useCallback(async () => {
+    try {
+      const st = await api.getStorage();
+      setStorage(st);
+      if (st.should_alert && st.crossed_threshold_gb > 0) {
+        toast.warning(
+          st.over_limit
+            ? `ClipVault（视频+软件）共占用 ${st.total_label}，已达 ${st.max_limit_gb}GB 上限`
+            : `ClipVault（视频+软件）共占用 ${st.total_label}，已跨过 ${st.crossed_threshold_gb}GB 提醒阈值`,
+          {
+            duration: 8000,
+            action: {
+              label: '查看存储守护',
+              onClick: () => {
+                setSettingsTab('storage');
+                setSettingsOpen(true);
+              },
+            },
+          }
+        );
+        api.ackStorageAlert(st.crossed_threshold_gb).then(setStorage).catch(() => {});
+      }
+    } catch {}
+  }, []);
+
   React.useEffect(() => {
     api.getConfig().then(setConfig).catch(() => {});
     api.getIntegration().then(setIntegration).catch(() => {});
     api.getProgress().then((p) => { if (p?.active) setProgress(p); }).catch(() => {});
-  }, []);
+    void refreshStorage();
+  }, [refreshStorage]);
 
   const openHubTab = React.useCallback((tab: 'strategy' | 'reports' | 'agent' = 'strategy') => {
     setHubTab(tab);
@@ -164,13 +199,40 @@ export default function App() {
           setFreshIds(new Set(ids));
           window.setTimeout(() => setFreshIds(new Set()), 2500);
         }
-        if (data.reason && data.reason !== 'demo_load' && data.reason !== 'demo_clear') {
-          setSyncFlash(`刚收到 +${data.inserted || 0} 条`);
-          toast.success(`Agent 自动送达：+${data.inserted || 0} 新增 / ${data.updated || 0} 更新`);
-          window.setTimeout(() => setSyncFlash(null), 3200);
+        const silentReasons = new Set([
+          'demo_load',
+          'demo_clear',
+          'video_cached',
+          'storage_pruned',
+          'config_updated',
+          'creator_added',
+          'creator_removed',
+          'adapter_login',
+          'adapter_check-auth',
+        ]);
+        if (data.reason && !silentReasons.has(data.reason)) {
+          const ins = Number(data.inserted || 0);
+          const upd = Number(data.updated || 0);
+          if (ins > 0 || upd > 0) {
+            setSyncFlash(ins > 0 ? `刚收到 +${ins} 条` : `已更新 ${upd} 条`);
+            toast.success(
+              ins > 0 && upd > 0
+                ? `Agent 自动送达：+${ins} 新增 / ${upd} 更新`
+                : ins > 0
+                  ? `Agent 自动送达：新增 ${ins} 条视频卡片`
+                  : `Agent 已更新 ${upd} 条视频卡片`
+            );
+            window.setTimeout(() => setSyncFlash(null), 3200);
+          }
         }
       } catch {}
       fetchAll().catch(() => {});
+      void refreshStorage();
+    });
+    es.addEventListener('config_updated', () => {
+      api.getConfig().then(setConfig).catch(() => {});
+      api.getIntegration().then(setIntegration).catch(() => {});
+      void refreshStorage();
     });
     es.addEventListener('penetration_progress', (ev) => {
       try {
@@ -179,7 +241,7 @@ export default function App() {
       } catch {}
     });
     return () => es.close();
-  }, [fetchAll]);
+  }, [fetchAll, refreshStorage]);
 
   // Global keyboard shortcuts: Ctrl+K (Command Palette), Ctrl+I (Import)
   React.useEffect(() => {
@@ -249,24 +311,75 @@ export default function App() {
     window.location.href = `/api/export/markdown${qs ? `?${qs}` : ''}`;
   };
 
+  const handleOpenCreatorZone = React.useCallback((creatorId: number | null = null) => {
+    setCreatorZoneInitId(creatorId);
+    setCreatorZoneOpen(true);
+  }, []);
+
+  const handleFollowAuthorName = React.useCallback(
+    async (authorName: string) => {
+      try {
+        const res = await api.addCreator({ platform: 'douyin', nickname: authorName, initial_top_n: 15, recent_hours: 48 });
+        toast.success(`已重点关注 @${res.creator.nickname}，可进入「重点博主专区」查看`);
+        await fetchAll();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '关注失败');
+      }
+    },
+    [fetchAll]
+  );
+
+  const handleToggleFollowCreator = React.useCallback(
+    async (target: VideoItem) => {
+      if (!target.author) return;
+      const existing = (stats?.followed_creators || []).find(
+        (c) =>
+          (target.author_sec_uid && c.sec_uid && c.sec_uid === target.author_sec_uid) ||
+          c.nickname.toLowerCase() === target.author.toLowerCase()
+      );
+      try {
+        if (existing) {
+          await api.removeCreator(existing.id);
+          toast.success(`已取消重点关注 @${existing.nickname}`);
+        } else {
+          await api.addCreator({
+            platform: target.platform || 'douyin',
+            nickname: target.author,
+            sec_uid: target.author_sec_uid || undefined,
+            avatar_url: target.author_avatar || undefined,
+            initial_top_n: 15,
+            recent_hours: 48,
+          });
+          toast.success(`已将 @${target.author} 加入重点关注博主专区`);
+        }
+        await fetchAll();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '操作失败');
+      }
+    },
+    [stats?.followed_creators, fetchAll]
+  );
+
+  const activeDrawerList = drawerListOverride ?? items;
+
   const selectedItem = React.useMemo(() => {
     if (selectedId === null) return null;
-    return items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
-  }, [items, selectedId, drawerFallbackItem]);
+    return activeDrawerList.find((x) => x.id === selectedId) ?? items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
+  }, [activeDrawerList, items, selectedId, drawerFallbackItem]);
 
-  const selectedIdx = selectedId !== null ? items.findIndex((x) => x.id === selectedId) : -1;
-  const positionLabel = selectedIdx >= 0 ? `${selectedIdx + 1} / ${items.length}` : '详情';
+  const selectedIdx = selectedId !== null ? activeDrawerList.findIndex((x) => x.id === selectedId) : -1;
+  const positionLabel = selectedIdx >= 0 ? `${selectedIdx + 1} / ${activeDrawerList.length}` : '详情';
 
   const handleStepDrawer = React.useCallback(
     (delta: -1 | 1) => {
       if (selectedIdx < 0) return;
       const next = selectedIdx + delta;
-      if (next >= 0 && next < items.length) {
+      if (next >= 0 && next < activeDrawerList.length) {
         setDrawerFallbackItem(null);
-        setSelectedId(items[next].id);
+        setSelectedId(activeDrawerList[next].id);
       }
     },
-    [items, selectedIdx]
+    [activeDrawerList, selectedIdx]
   );
 
   const handleJumpRelated = React.useCallback(
@@ -366,6 +479,7 @@ export default function App() {
       <div className="relative z-10 grid grid-cols-[248px_minmax(0,1fr)] max-md:grid-cols-1 h-dvh overflow-hidden">
         <Sidebar
           stats={stats}
+          storage={storage}
           filters={filters}
           theme={theme}
           onThemeChange={(t) => {
@@ -378,8 +492,13 @@ export default function App() {
             toast.success(`已切换至「${names[t]}」`);
           }}
           onUpdateFilters={updateFilters}
+          onOpenCreatorZone={handleOpenCreatorZone}
+          onFollowAuthor={handleFollowAuthorName}
           onOpenPlatformHub={() => openHubTab('strategy')}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={(tab = 'appearance') => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
+          }}
           onClearDemo={handleClearDemo}
         />
 
@@ -389,8 +508,8 @@ export default function App() {
             className="cv-chrome h-[60px] px-6 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-4 shrink-0"
             style={{ boxShadow: 'var(--cv-rim-highlight)' }}
           >
-            <div className="relative flex-1 max-w-[460px] flex items-center">
-              <Search className="w-4 h-4 text-[var(--cv-ink-muted)] absolute left-3 pointer-events-none" />
+            <div className="cv-prism-search relative flex-1 max-w-[460px] flex items-center rounded-full">
+              <Search className="w-4 h-4 text-[var(--cv-ink-muted)] absolute left-3 pointer-events-none z-10" />
               <input
                 type="search"
                 value={filters.q}
@@ -490,13 +609,13 @@ export default function App() {
               onOpenHub={openHubTab}
             />
 
-            {/* Filter Ribbon with Motion Sliding Pills */}
+            {/* Filter Ribbon with Motion Sliding Pills (Crisp 2-Row Layout) */}
             <section
               aria-label="多维筛选栏"
-              className="cv-card-surface rounded-[14px] px-4 py-3 space-y-2.5"
+              className="cv-card-surface rounded-[14px] px-3.5 py-2.5 space-y-2"
             >
-              <div className="flex items-center justify-between gap-2.5 flex-wrap">
-                <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <SegmentedControl
                     id="source-list"
                     ariaLabel="来源列表"
@@ -528,21 +647,21 @@ export default function App() {
                     value={filters.date_field}
                     onChange={(e) => updateFilters({ date_field: e.target.value as 'collected_at' | 'published_at' })}
                     aria-label="时间维度"
-                    className="h-8 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
+                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
                   >
                     <option value="collected_at">按收藏日</option>
                     <option value="published_at">按原发日</option>
                   </select>
                 </div>
 
-                <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <select
                     value={filters.penetration_level}
                     onChange={(e) => updateFilters({ penetration_level: e.target.value })}
                     aria-label="穿透等级筛选"
-                    className="h-8 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
+                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
                   >
-                    <option value="all">全部穿透等级</option>
+                    <option value="all">全部等级</option>
                     <option value="L4">L4 全息（帧+音文）</option>
                     <option value="L3">L3 音文穿透</option>
                     <option value="L2">L2 视觉关键帧</option>
@@ -553,7 +672,7 @@ export default function App() {
                     value={filters.min_rating}
                     onChange={(e) => updateFilters({ min_rating: e.target.value })}
                     aria-label="含金量筛选"
-                    className="h-8 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
+                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
                   >
                     <option value="0">全部星级</option>
                     <option value="5">仅 5★ 必看</option>
@@ -561,21 +680,21 @@ export default function App() {
                     <option value="3">3★ 及以上</option>
                   </select>
 
-                  <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--cv-ink-2)] cursor-pointer select-none px-1">
+                  <label className="inline-flex items-center gap-1 text-[12px] text-[var(--cv-ink-2)] cursor-pointer select-none px-1">
                     <input
                       type="checkbox"
                       checked={filters.hide_ads}
                       onChange={(e) => updateFilters({ hide_ads: e.target.checked })}
                       className="w-3.5 h-3.5 cursor-pointer"
                     />
-                    <span>去推广/水</span>
+                    <span>去推广</span>
                   </label>
 
                   <select
                     value={filters.sort}
                     onChange={(e) => updateFilters({ sort: e.target.value })}
                     aria-label="排序方式"
-                    className="h-8 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
+                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
                   >
                     <option value="collected_desc">最新收藏</option>
                     <option value="published_desc">最新发布</option>
@@ -584,23 +703,11 @@ export default function App() {
                     <option value="digg_desc">点赞热度最高</option>
                     <option value="updated_desc">最近操作</option>
                   </select>
-
-                  <SegmentedControl
-                    id="view-mode"
-                    ariaLabel="视图模式"
-                    value={view}
-                    onChange={setView}
-                    options={[
-                      { value: 'grid', label: '卡片', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
-                      { value: 'table', label: '表格', icon: <List className="w-3.5 h-3.5" /> },
-                      { value: 'timeline', label: '时间线', icon: <Calendar className="w-3.5 h-3.5" /> },
-                    ]}
-                  />
                 </div>
               </div>
 
-              {/* Content-Type Wrapping Pill Row */}
-              <div className="pt-2.5 border-t border-[var(--cv-border)] flex items-center justify-between gap-2 flex-wrap">
+              {/* Content-Type Wrapping Pill Row + View Mode Switcher */}
+              <div className="pt-2 border-t border-[var(--cv-border)] flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label="内容体裁">
                   {(['all', ...CONTENT_TYPES] as const).map((t) => {
                     const active = filters.content_type === t;
@@ -621,9 +728,22 @@ export default function App() {
                     );
                   })}
                 </div>
-                <span className="text-[12px] text-[var(--cv-ink-muted)] tabular-nums">
-                  共 {items.length} 条
-                </span>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="text-[12px] text-[var(--cv-ink-muted)] tabular-nums">
+                    共 {items.length} 条
+                  </span>
+                  <SegmentedControl
+                    id="view-mode"
+                    ariaLabel="视图模式"
+                    value={view}
+                    onChange={setView}
+                    options={[
+                      { value: 'grid', label: '卡片', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
+                      { value: 'table', label: '表格', icon: <List className="w-3.5 h-3.5" /> },
+                      { value: 'timeline', label: '时间线', icon: <Calendar className="w-3.5 h-3.5" /> },
+                    ]}
+                  />
+                </div>
               </div>
 
               {/* Removable Active Filter Chips */}
@@ -651,6 +771,24 @@ export default function App() {
                     className="text-[12px] font-semibold text-[var(--cv-accent)] hover:underline px-1.5 cursor-pointer"
                   >
                     重置全部
+                  </button>
+                </div>
+              )}
+
+              {/* Smart Global Search Hint when active filters hide stronger matches */}
+              {filters.q.trim() && globalMatchCount > items.length && (
+                <div className="pt-2 border-t border-dashed border-[var(--cv-border)] flex items-center justify-between gap-3 flex-wrap text-[12px]">
+                  <span className="text-[var(--cv-ink-2)]">
+                    当前筛选范围内找到 <strong className="tabular-nums text-[var(--cv-ink)]">{items.length}</strong> 条，全库共有{' '}
+                    <strong className="tabular-nums text-[var(--cv-accent)]">{globalMatchCount}</strong> 条包含「{filters.q.trim()}」
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setFilters({ ...DEFAULT_FILTERS, q: filters.q })}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] text-[11.5px] font-semibold cursor-pointer hover:opacity-92 shadow-xs"
+                  >
+                    <Search className="w-3 h-3" />
+                    <span>切换全库查看全部 {globalMatchCount} 条</span>
                   </button>
                 </div>
               )}
@@ -825,73 +963,98 @@ export default function App() {
                         <div className="flex-1 h-px bg-[var(--cv-border)]" />
                       </div>
                       <div className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
-                        <AnimatePresence mode="popLayout">
-                          {group.map((it, idx) => (
-                            <VideoCard
-                              key={it.id}
-                              index={idx}
-                              item={it}
-                              selected={it.id === selectedId}
-                              isFreshArrival={freshIds.has(it.id)}
-                              onOpen={(id) => {
-                                setDrawerFallbackItem(null);
-                                setSelectedId(id);
-                              }}
-                              onToggleStar={(item) => handlePatchItem(item.id, { starred: !item.starred })}
-                              onQuickStatus={(id, st) => {
-                                handlePatchItem(id, { status: st });
-                                toast.success(`已标记为「${STATUS_LABELS[st]}」`);
-                              }}
-                              onFilterAuthor={(author) => updateFilters({ author })}
-                            />
-                          ))}
-                        </AnimatePresence>
+                        {group.map((it, idx) => (
+                          <VideoCard
+                            key={it.id}
+                            index={idx}
+                            item={it}
+                            selected={it.id === selectedId}
+                            isFreshArrival={freshIds.has(it.id)}
+                            onOpen={(id) => {
+                              setDrawerFallbackItem(null);
+                              setSelectedId(id);
+                            }}
+                            onToggleStar={(item) => handlePatchItem(item.id, { starred: !item.starred })}
+                            onQuickStatus={(id, st) => {
+                              handlePatchItem(id, { status: st });
+                              toast.success(`已标记为「${STATUS_LABELS[st]}」`);
+                            }}
+                            onFilterAuthor={(author) => updateFilters({ author })}
+                          />
+                        ))}
                       </div>
                     </section>
                   ))}
                 </div>
               </LayoutGroup>
             ) : (
-              <LayoutGroup>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
-                  <AnimatePresence mode="popLayout">
-                    {items.map((it, idx) => (
-                      <VideoCard
-                        key={it.id}
-                        index={idx}
-                        item={it}
-                        selected={it.id === selectedId}
-                        isFreshArrival={freshIds.has(it.id)}
-                        onOpen={(id) => {
-                          setDrawerFallbackItem(null);
-                          setSelectedId(id);
-                        }}
-                        onToggleStar={(item) => handlePatchItem(item.id, { starred: !item.starred })}
-                        onQuickStatus={(id, st) => {
-                          handlePatchItem(id, { status: st });
-                          toast.success(`已标记为「${STATUS_LABELS[st]}」`);
-                        }}
-                        onFilterAuthor={(author) => updateFilters({ author })}
-                      />
-                    ))}
-                  </AnimatePresence>
-                </div>
-              </LayoutGroup>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
+                {items.map((it, idx) => (
+                  <VideoCard
+                    key={it.id}
+                    index={idx}
+                    item={it}
+                    selected={it.id === selectedId}
+                    isFreshArrival={freshIds.has(it.id)}
+                    onOpen={(id) => {
+                      setDrawerFallbackItem(null);
+                      setSelectedId(id);
+                    }}
+                    onToggleStar={(item) => handlePatchItem(item.id, { starred: !item.starred })}
+                    onQuickStatus={(id, st) => {
+                      handlePatchItem(id, { status: st });
+                      toast.success(`已标记为「${STATUS_LABELS[st]}」`);
+                    }}
+                    onFilterAuthor={(author) => updateFilters({ author })}
+                  />
+                ))}
+              </div>
             )}
           </div>
         </main>
       </div>
 
-      {/* Spring Slide-Over Reading Studio */}
+      {/* Immersive Apple Cover Flow Creator Zone (Left = Newest, Right = Oldest) */}
+      <AnimatePresence>
+        {creatorZoneOpen && (
+          <CreatorZoneView
+            stats={stats}
+            initialCreatorId={creatorZoneInitId}
+            onExit={() => {
+              setCreatorZoneOpen(false);
+              setDrawerListOverride(null);
+            }}
+            onOpenItem={(it, list) => {
+              setDrawerListOverride(list);
+              setDrawerFallbackItem(it);
+              setSelectedId(it.id);
+            }}
+            onRefreshVault={fetchAll}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Dual-Pane Cinema Study Studio */}
       <ReadingDrawer
         item={selectedItem}
         positionLabel={positionLabel}
+        followedCreators={stats?.followed_creators ?? []}
+        onToggleFollowCreator={handleToggleFollowCreator}
+        onOpenCreatorZone={handleOpenCreatorZone}
         onClose={() => {
           setSelectedId(null);
           setDrawerFallbackItem(null);
+          if (!creatorZoneOpen) setDrawerListOverride(null);
         }}
         onStep={handleStepDrawer}
         onPatch={handlePatchItem}
+        onVideoCached={(updated, nextStorage) => {
+          setItems((prev) => prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)));
+          setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)) : prev));
+          if (drawerFallbackItem?.id === updated.id) setDrawerFallbackItem(updated);
+          if (nextStorage) setStorage(nextStorage);
+          else void refreshStorage();
+        }}
         onHardDelete={handleHardDelete}
         onJumpRelated={handleJumpRelated}
       />
@@ -940,9 +1103,10 @@ export default function App() {
         }}
       />
 
-      {/* Bottom-Left Settings, Guide, Style Memory & Version Modal */}
+      {/* Bottom-Left Settings, Storage Guard, Guide, Style Memory & Version Modal */}
       <SettingsModal
         open={settingsOpen}
+        defaultTab={settingsTab}
         onOpenChange={setSettingsOpen}
         theme={theme}
         onThemeChange={(t) => {
@@ -954,6 +1118,10 @@ export default function App() {
           };
           toast.success(`已切换至「${names[t]}」`);
         }}
+        config={config}
+        storage={storage}
+        onSaveConfig={handleSaveConfig}
+        onRefreshStorage={refreshStorage}
         integration={integration}
       />
     </>

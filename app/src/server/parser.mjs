@@ -194,6 +194,7 @@ export function normalizeCount(raw) {
 export function normalizeSourceList(raw) {
   const s = String(raw || '').trim().toLowerCase();
   if (/both|双|赞\+藏|藏\+赞|赞藏|收藏\+喜爱|喜爱\+收藏/.test(s)) return '赞+藏';
+  if (/博主|creator|follow|关注/.test(s)) return '关注博主';
   if (/like|赞|点赞|喜爱|红心|喜欢/.test(s)) return '喜爱';
   return '收藏';
 }
@@ -202,6 +203,8 @@ export function mergeSourceList(oldVal, newVal) {
   const a = normalizeSourceList(oldVal);
   const b = normalizeSourceList(newVal);
   if (a === '赞+藏' || b === '赞+藏') return '赞+藏';
+  if (a === '关注博主' && b !== '关注博主') return b;
+  if (b === '关注博主' && a !== '关注博主') return a;
   if (a !== b) return '赞+藏';
   return b;
 }
@@ -247,6 +250,32 @@ export function normalizeAdFlag(raw) {
   if (/软广|恰饭|推广|引流|卖课/i.test(s)) return '软广';
   if (/标题党|水|注水|情绪/i.test(s)) return '标题党';
   return '无';
+}
+
+export function normalizeComments(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      const t = item.trim();
+      if (t) out.push({ user: '网友', text: t.slice(0, 360), digg_count: 0, is_author: false, is_pinned: false });
+    } else if (typeof item === 'object') {
+      const text = String(item.text || item.content || '').trim();
+      if (!text) continue;
+      const entry = {
+        user: String(item.user || item.nickname || '匿名用户').trim().slice(0, 32),
+        text: text.slice(0, 360),
+        digg_count: normalizeCount(item.digg_count ?? item.likes ?? 0),
+        is_author: Boolean(item.is_author),
+        is_pinned: Boolean(item.is_pinned),
+      };
+      if (item.author_reply) entry.author_reply = String(item.author_reply).trim().slice(0, 260);
+      out.push(entry);
+    }
+    if (out.length >= 15) break;
+  }
+  return out;
 }
 
 export function normalizeKeyframes(raw) {
@@ -334,6 +363,8 @@ function normalizeRecord(rawObj, rawText = '') {
   const coverUrl = sanitizeMediaRef(rawObj.cover_url || rawObj.cover || rawObj['封面'] || rawObj['封面图'] || '');
   const localVideoPath = sanitizeMediaRef(rawObj.local_video_path || rawObj.local_video || '');
   const author = cleanPlaceholder(rawObj.author || rawObj.nickname || rawObj.creator || rawObj['博主'] || rawObj['作者'] || rawObj['up主']);
+  const authorSecUid = cleanPlaceholder(rawObj.author_sec_uid || rawObj.sec_uid || '');
+  const authorAvatar = sanitizeMediaRef(rawObj.author_avatar || rawObj.avatar_url || '');
   let title = cleanPlaceholder(rawObj.title || rawObj.desc || rawObj['标题'] || rawObj['视频标题']);
 
   const keyPoints = normalizeList(rawObj.key_points || rawObj.points || rawObj['核心要点'] || rawObj['要点']);
@@ -341,6 +372,9 @@ function normalizeRecord(rawObj, rawText = '') {
   const resources = normalizeList(rawObj.resources || rawObj.tools || rawObj['提及资源'] || rawObj['工具资源'] || rawObj['工具']);
   const pitfalls = cleanPlaceholder(rawObj.pitfalls || rawObj.caveats || rawObj.prerequisites || rawObj['前提与避坑'] || rawObj['避坑提醒'] || rawObj['前提限制']);
   const plainExplainer = cleanPlaceholder(rawObj.plain_explainer || rawObj.explainer || rawObj['通俗解读'] || rawObj['背景补充']);
+  const commentHighlights = cleanPlaceholder(rawObj.comment_highlights || rawObj['评论区精华'] || rawObj['热评总结'] || '');
+  const comments = normalizeComments(rawObj.comments || rawObj.top_comments);
+  const creatorZone = Boolean(rawObj.creator_zone);
   const extraNotes = cleanPlaceholder(rawObj.extra_notes || rawObj.notes || rawObj['补充说明'] || rawObj['避坑']);
   const transcript = cleanPlaceholder(rawObj.transcript || rawObj.verbatim || rawObj['逐字稿'] || rawObj['全文转写']);
   const keyframes = normalizeKeyframes(rawObj.keyframes || rawObj.frames);
@@ -384,6 +418,8 @@ function normalizeRecord(rawObj, rawText = '') {
     title: title.slice(0, 120),
     url,
     author: author.slice(0, 60),
+    author_sec_uid: authorSecUid.slice(0, 120),
+    author_avatar: authorAvatar,
     published_at: publishedAt,
     collected_at: collectedAt,
     duration,
@@ -408,6 +444,9 @@ function normalizeRecord(rawObj, rawText = '') {
     resources,
     pitfalls,
     plain_explainer: plainExplainer,
+    comment_highlights: commentHighlights,
+    comments,
+    creator_zone: creatorZone,
     extra_notes: extraNotes,
     transcript,
     raw_text: (rawText || JSON.stringify(rawObj, null, 2)).trim(),
@@ -440,6 +479,7 @@ const KEY_ALIASES = new Map([
   ['提及资源', 'resources'], ['工具资源', 'resources'], ['resources', 'resources'],
   ['前提与避坑', 'pitfalls'], ['避坑提醒', 'pitfalls'], ['前提限制', 'pitfalls'], ['pitfalls', 'pitfalls'], ['caveats', 'pitfalls'],
   ['通俗解读', 'plain_explainer'], ['背景补充', 'plain_explainer'], ['plain_explainer', 'plain_explainer'], ['explainer', 'plain_explainer'],
+  ['评论区精华', 'comment_highlights'], ['热评总结', 'comment_highlights'], ['comment_highlights', 'comment_highlights'],
   ['补充说明', 'extra_notes'], ['避坑', 'extra_notes'], ['extra_notes', 'extra_notes'],
   ['逐字稿', 'transcript'], ['transcript', 'transcript'],
 ]);

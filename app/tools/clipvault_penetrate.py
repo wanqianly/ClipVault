@@ -373,6 +373,73 @@ def load_wav_float32(wav_path: Path) -> np.ndarray:
     return pcm
 
 
+def process_image_slides(
+    slides_dir: Path,
+    out_media_dir: Path,
+    media_rel_prefix: str,
+    build_contact_sheet: bool = True,
+    mode: str = "standard",
+) -> dict:
+    """将抖音图文轮播笔记或长文配图转为标准关键帧画廊与 Contact Sheet 宫格图。"""
+    imgs = sorted([p for p in slides_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")])
+    if not imgs:
+        return {"keyframes": [], "contact_sheet_rel": "", "contact_sheet_abs": "", "is_talking_head": False, "unique_scenes": 0, "best_cover_index": 1, "frame_budget": 0}
+
+    out_media_dir.mkdir(parents=True, exist_ok=True)
+    saved_frames = []
+    pil_frames = []
+    scores = []
+    max_w = 1280 if mode == "deep" else 960
+
+    for idx, src_path in enumerate(imgs[:15], start=1):
+        try:
+            pil_img = Image.open(src_path).convert("RGB")
+        except Exception:
+            continue
+        if pil_img.width > max_w:
+            ratio = max_w / float(pil_img.width)
+            pil_img = pil_img.resize((max_w, max(1, int(pil_img.height * ratio))), Image.Resampling.LANCZOS)
+        bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        sc = score_frame_visual(bgr)["score"]
+        scores.append(sc)
+        label = f"P{idx:02d}"
+        stamped = burn_timestamp_badge(pil_img.copy(), label, idx)
+        fname = f"slide_{idx:02d}.jpg"
+        fpath = out_media_dir / fname
+        stamped.save(fpath, format="JPEG", quality=86, optimize=True)
+        pil_frames.append((label, stamped))
+        saved_frames.append({
+            "timestamp": label,
+            "seconds": 0,
+            "src": f"/api/media/{media_rel_prefix}/{fname}",
+            "abs_path": str(fpath),
+            "caption": f"图文第 {idx} 页",
+        })
+
+    best_cover_index = 1
+    if scores:
+        best_cover_index = int(max(range(len(scores)), key=lambda i: scores[i])) + 1
+
+    contact_sheet_rel = ""
+    contact_sheet_abs = ""
+    if build_contact_sheet and len(pil_frames) >= 2:
+        sheet = compose_contact_sheet([im for _, im in pil_frames])
+        sheet_path = out_media_dir / "contact_sheet.jpg"
+        sheet.save(sheet_path, format="JPEG", quality=86, optimize=True)
+        contact_sheet_rel = f"/api/media/{media_rel_prefix}/contact_sheet.jpg"
+        contact_sheet_abs = str(sheet_path)
+
+    return {
+        "keyframes": saved_frames,
+        "contact_sheet_rel": contact_sheet_rel,
+        "contact_sheet_abs": contact_sheet_abs,
+        "is_talking_head": False,
+        "unique_scenes": len(saved_frames),
+        "best_cover_index": best_cover_index,
+        "frame_budget": len(saved_frames),
+    }
+
+
 def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "small") -> dict:
     if not ffmpeg_bin:
         return {"transcript": "", "language": "", "device": "", "error": "ffmpeg 缺失，无法抽取音轨"}
@@ -390,6 +457,7 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
 
         try:
             audio_np = load_wav_float32(wav_path)
+            audio_dur = audio_np.size / 16000.0
             if audio_np.size < 800:
                 return {"transcript": "", "language": "", "device": "", "error": "音轨过短"}
 
@@ -404,24 +472,53 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
                 pass
             attempts.append(("cpu", "int8"))
 
+            prompt_zh = "以下是普通话简体中文视频解说内容，请使用简体中文和规范标点输出。"
             last_err = ""
             for device, compute_type in attempts:
                 try:
                     model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
+                    # 首轮：温和 VAD 阈值（0.30），避免背景音乐稍大时误杀清晰口播
                     segments, info = model.transcribe(
                         audio_np,
                         beam_size=5,
                         vad_filter=True,
-                        vad_parameters={"min_silence_duration_ms": 450},
-                        initial_prompt="以下是普通话简体中文视频解说内容，请使用简体中文和规范标点输出。",
+                        vad_parameters={"threshold": 0.30, "min_silence_duration_ms": 450},
+                        initial_prompt=prompt_zh,
                     )
                     lines = []
                     for seg in segments:
                         txt = (seg.text or "").strip()
                         if txt:
                             lines.append(f"[{format_ts(seg.start)}] {txt}")
+                    joined = "\n".join(lines).strip()
+
+                    # 自动兜底：若音频 >= 4 秒且 <= 180 秒，VAD 漏掉全部人声时用快速 greedy(beam_size=1) 二次探测并滤除静音幻觉
+                    if len(joined) < 15 and 4.0 <= audio_dur <= 180.0:
+                        fb_segments, fb_info = model.transcribe(
+                            audio_np,
+                            beam_size=1,
+                            vad_filter=False,
+                            condition_on_previous_text=False,
+                            no_speech_threshold=0.65,
+                            initial_prompt=prompt_zh,
+                        )
+                        fb_lines = []
+                        for seg in fb_segments:
+                            txt = (seg.text or "").strip()
+                            if not txt:
+                                continue
+                            if getattr(seg, "no_speech_prob", 0.0) > 0.85 and getattr(seg, "avg_logprob", 0.0) < -1.0:
+                                continue
+                            if "请使用简体中文和规范标点" in txt:
+                                continue
+                            fb_lines.append(f"[{format_ts(seg.start)}] {txt}")
+                        fb_joined = "\n".join(fb_lines).strip()
+                        if len(fb_joined) > len(joined):
+                            joined = fb_joined
+                            info = fb_info
+
                     return {
-                        "transcript": "\n".join(lines),
+                        "transcript": joined,
                         "language": getattr(info, "language", "") or "",
                         "device": device,
                         "error": "",
@@ -435,9 +532,19 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
             return {"transcript": "", "language": "", "device": "", "error": f"转写失败: {e}"}
 
 
-def determine_level(transcript: str, keyframes: list, is_talking_head: bool) -> tuple[str, str]:
+def determine_level(transcript: str, keyframes: list, is_talking_head: bool, media_kind: str = "video") -> tuple[str, str]:
     clean_len = len(transcript.strip())
     kf_count = len(keyframes)
+    if media_kind == "article":
+        if clean_len >= 30 and kf_count >= 1:
+            return "L4", f"图文长文全量穿透：完整正文（{clean_len} 字）+ {kf_count} 张配图"
+        if clean_len >= 30:
+            return "L3", f"抖音长文正文穿透：完整正文（{clean_len} 字）"
+    if media_kind == "image_note":
+        if clean_len >= 20 and kf_count >= 1:
+            return "L4", f"图文笔记音画穿透：正文/语音（{clean_len} 字）+ {kf_count} 页高清图文"
+        if kf_count >= 1:
+            return "L2", f"图文轮播全页穿透：已完整提取 {kf_count} 页高清图文幻灯片"
     if clean_len >= 20 and kf_count >= 2:
         return "L4", f"音画全息穿透：完整逐字稿（{clean_len} 字）+ {kf_count} 张高价值关键帧"
     if clean_len >= 20:
@@ -453,7 +560,10 @@ def determine_level(transcript: str, keyframes: list, is_talking_head: bool) -> 
 
 def main():
     parser = argparse.ArgumentParser(description="ClipVault Local Video Penetration Engine")
-    parser.add_argument("--video", required=True, help="本地视频文件路径 (.mp4/.mov/.mkv)")
+    parser.add_argument("--video", default="", help="本地视频文件路径 (.mp4/.mov/.mkv)")
+    parser.add_argument("--slides-dir", default="", help="图文轮播笔记/长文配图目录")
+    parser.add_argument("--article-text-file", default="", help="抖音长文正文文本文件")
+    parser.add_argument("--media-kind", default="video", choices=["video", "image_note", "article"])
     parser.add_argument("--video-key", required=True, help="唯一键（用于归档关键帧子目录）")
     parser.add_argument("--media-root", required=True, help="ClipVault data/media 根目录")
     parser.add_argument("--pack-out", required=True, help="穿透包输出 JSON 路径")
@@ -468,9 +578,18 @@ def main():
     args = parser.parse_args()
 
     t0 = time.time()
-    video_path = Path(args.video)
-    if not video_path.exists():
-        print(json.dumps({"ok": False, "error": f"视频文件不存在: {video_path}"}, ensure_ascii=False))
+    video_path = Path(args.video) if args.video else None
+    slides_dir = Path(args.slides_dir) if args.slides_dir else None
+    article_file = Path(args.article_text_file) if args.article_text_file else None
+
+    has_video_file = bool(video_path and video_path.exists())
+    has_slides_dir = bool(slides_dir and slides_dir.exists())
+    article_text = ""
+    if article_file and article_file.exists():
+        article_text = article_file.read_text(encoding="utf-8").strip()
+
+    if not has_video_file and not has_slides_dir and not article_text:
+        print(json.dumps({"ok": False, "error": f"缺少可穿透的本地视频/图文/长文输入"}, ensure_ascii=False))
         sys.exit(1)
 
     safe_key = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in args.video_key)[:64]
@@ -479,32 +598,47 @@ def main():
 
     ffmpeg_bin = find_binary("ffmpeg")
     ffprobe_bin = find_binary("ffprobe")
-    probe = probe_video(ffprobe_bin, video_path)
+    probe = probe_video(ffprobe_bin, video_path) if has_video_file else {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False}
 
-    # 1. Keyframes extraction (with adaptive frame budget + talking-head short-circuit)
     build_sheet = not args.no_contact_sheet
-    vf = extract_smart_keyframes(
-        video_path=video_path,
-        duration=probe["duration"],
-        max_frames=args.max_frames,
-        out_media_dir=out_media_dir,
-        media_rel_prefix=safe_key,
-        build_contact_sheet=build_sheet,
-        mode=args.mode,
-    )
+    if has_slides_dir and (args.media_kind in ("image_note", "article") or not probe["has_video"]):
+        vf = process_image_slides(
+            slides_dir=slides_dir,
+            out_media_dir=out_media_dir,
+            media_rel_prefix=safe_key,
+            build_contact_sheet=build_sheet,
+            mode=args.mode,
+        )
+    elif has_video_file and probe["has_video"]:
+        vf = extract_smart_keyframes(
+            video_path=video_path,
+            duration=probe["duration"],
+            max_frames=args.max_frames,
+            out_media_dir=out_media_dir,
+            media_rel_prefix=safe_key,
+            build_contact_sheet=build_sheet,
+            mode=args.mode,
+        )
+    else:
+        vf = {"keyframes": [], "contact_sheet_rel": "", "contact_sheet_abs": "", "is_talking_head": False, "unique_scenes": 0, "best_cover_index": 1, "frame_budget": 0}
 
-    # 2. Audio transcription
-    if args.skip_whisper or not probe["has_audio"]:
+    # 2. Audio transcription (only for real videos with audio)
+    if args.skip_whisper or not has_video_file or not probe["has_audio"]:
         asr = {"transcript": "", "language": "", "device": "", "error": "" if not args.skip_whisper else "skip_whisper"}
     else:
         asr = transcribe_audio(ffmpeg_bin, video_path, args.whisper_model)
 
-    level, note = determine_level(asr["transcript"], vf["keyframes"], vf["is_talking_head"])
+    final_transcript = asr["transcript"]
+    if article_text:
+        prefix = f"【抖音长文正文】\n{article_text}"
+        final_transcript = f"{prefix}\n\n{final_transcript}".strip() if final_transcript else prefix
+
+    level, note = determine_level(final_transcript, vf["keyframes"], vf["is_talking_head"], media_kind=args.media_kind)
 
     # 3. Optional source video archival or cleanup
     deleted_source = False
     local_video_rel = ""
-    if args.save_video:
+    if args.save_video and has_video_file and probe["has_video"]:
         try:
             out_media_dir.mkdir(parents=True, exist_ok=True)
             ext = video_path.suffix.lower() if video_path.suffix.lower() in (".mp4", ".webm", ".mov") else ".mp4"
@@ -513,7 +647,7 @@ def main():
             local_video_rel = f"/api/media/{safe_key}/source{ext}"
         except Exception:
             pass
-    if args.delete_source:
+    if args.delete_source and has_video_file:
         try:
             video_path.unlink(missing_ok=True)
             deleted_source = True
@@ -525,6 +659,7 @@ def main():
         "ok": True,
         "video_key": args.video_key,
         "safe_key": safe_key,
+        "media_kind": args.media_kind,
         "duration_sec": round(probe["duration"], 1),
         "duration": format_ts(probe["duration"]) if probe["duration"] > 0 else "",
         "resolution": f"{probe['width']}x{probe['height']}" if probe["width"] else "",
@@ -539,7 +674,7 @@ def main():
         "contact_sheet_path": vf["contact_sheet_rel"],
         "contact_sheet_abs": vf["contact_sheet_abs"],
         "local_video_path": local_video_rel,
-        "transcript": asr["transcript"],
+        "transcript": final_transcript,
         "language": asr.get("language", ""),
         "asr_device": asr.get("device", ""),
         "asr_error": asr.get("error", ""),

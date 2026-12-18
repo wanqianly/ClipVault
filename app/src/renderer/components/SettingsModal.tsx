@@ -2,10 +2,13 @@ import * as React from 'react';
 import { Dialog, Tabs } from 'radix-ui';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
   Copy,
+  Film,
   FolderOpen,
+  HardDrive,
   Info,
   Palette,
   Plus,
@@ -14,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, type IntegrationInfo, type StyleMemory } from '@/lib/api';
+import { api, type AppConfig, type IntegrationInfo, type StorageStatus, type StyleMemory } from '@/lib/api';
 import { cn, copyToClipboard, type ThemeId } from '@/lib/utils';
 import { Button } from './ui/button';
 
@@ -28,10 +31,14 @@ interface DesktopBridge {
 
 interface SettingsModalProps {
   open: boolean;
-  defaultTab?: 'appearance' | 'guide' | 'memory' | 'about';
+  defaultTab?: 'appearance' | 'storage' | 'guide' | 'memory' | 'about';
   onOpenChange: (open: boolean) => void;
   theme: ThemeId;
   onThemeChange: (t: ThemeId) => void;
+  config: AppConfig | null;
+  storage: StorageStatus | null;
+  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onRefreshStorage: () => Promise<void>;
   integration: IntegrationInfo | null;
 }
 
@@ -67,14 +74,21 @@ export function SettingsModal({
   onOpenChange,
   theme,
   onThemeChange,
+  config,
+  storage,
+  onSaveConfig,
+  onRefreshStorage,
   integration,
 }: SettingsModalProps) {
-  const [tab, setTab] = React.useState<'appearance' | 'guide' | 'memory' | 'about'>(defaultTab);
+  const [tab, setTab] = React.useState<'appearance' | 'storage' | 'guide' | 'memory' | 'about'>(defaultTab);
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('1.0.2');
+  const [appVersion, setAppVersion] = React.useState('2.0.0');
   const [dataDir, setDataDir] = React.useState('');
+  const [savingStorage, setSavingStorage] = React.useState(false);
+  const [pruning, setPruning] = React.useState(false);
+  const [customLimitInput, setCustomLimitInput] = React.useState('10');
 
   const desktop = (window as unknown as { clipvaultDesktop?: DesktopBridge }).clipvaultDesktop;
   const isDesktop = Boolean(desktop?.isDesktop);
@@ -90,6 +104,10 @@ export function SettingsModal({
     if (!open) return;
     setTab(defaultTab);
     void loadStyleMemory();
+    void onRefreshStorage();
+    if (config?.storage?.max_limit_gb) {
+      setCustomLimitInput(String(config.storage.max_limit_gb));
+    }
     if (desktop?.getAppInfo) {
       desktop.getAppInfo().then((info) => {
         if (info?.version) setAppVersion(info.version);
@@ -99,7 +117,66 @@ export function SettingsModal({
     if (desktop?.getAutoLaunch) {
       desktop.getAutoLaunch().then((v) => setAutoLaunch(Boolean(v))).catch(() => {});
     }
-  }, [open, defaultTab, loadStyleMemory, desktop]);
+  }, [open, defaultTab, loadStyleMemory, onRefreshStorage, config?.storage?.max_limit_gb, desktop]);
+
+  const storageCfg = config?.storage ?? {
+    video_cache_enabled: true,
+    video_codec_preset: 'h264_balanced' as const,
+    max_limit_gb: 10,
+    warn_thresholds_gb: [1, 3, 5, 8],
+    auto_prune: true,
+  };
+
+  const patchStorageCfg = async (patch: Partial<NonNullable<AppConfig['storage']>>, toastMsg?: string) => {
+    if (!config) return;
+    setSavingStorage(true);
+    try {
+      const next: AppConfig = {
+        ...config,
+        storage: {
+          ...storageCfg,
+          ...patch,
+        },
+      };
+      await onSaveConfig(next);
+      await onRefreshStorage();
+      if (toastMsg) toast.success(toastMsg);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存存储设置失败');
+    } finally {
+      setSavingStorage(false);
+    }
+  };
+
+  const handleToggleThreshold = (gb: number) => {
+    const set = new Set(storageCfg.warn_thresholds_gb || [1, 3, 5, 8]);
+    if (set.has(gb)) set.delete(gb);
+    else set.add(gb);
+    const nextList = [...set].sort((a, b) => a - b);
+    void patchStorageCfg({ warn_thresholds_gb: nextList }, `已更新提醒阈值：${nextList.length ? nextList.map((n) => `${n}G`).join(' / ') : '已关闭提醒'}`);
+  };
+
+  const handlePruneVideos = async (clearAll: boolean) => {
+    if (clearAll && !window.confirm('确认清空全部本地缓存视频吗？（所有文字总结、要点、热评和关键帧都会完整保留，后续仍可一键重新缓存）')) {
+      return;
+    }
+    setPruning(true);
+    try {
+      const res = await api.pruneStorage(clearAll);
+      await onRefreshStorage();
+      toast.success(
+        res.pruned_count > 0
+          ? `已清理 ${res.pruned_count} 条视频缓存，释放 ${res.freed_label} 空间`
+          : clearAll
+            ? '当前没有可清理的本地视频缓存'
+            : '当前总占用仍在安全上限内，无需清理'
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清理缓存失败');
+    } finally {
+      setPruning(false);
+    }
+  };
 
   const handleToggleAutoLaunch = async (checked: boolean) => {
     if (!desktop?.setAutoLaunch) return;
@@ -157,7 +234,7 @@ export function SettingsModal({
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.96, y: 12 }}
                 transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                className="cv-chrome fixed left-1/2 top-1/2 z-50 w-[min(760px,94vw)] max-h-[86dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
+                className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(760px,94vw)] max-h-[86dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">
                   <div>
@@ -177,12 +254,13 @@ export function SettingsModal({
 
                 <Tabs.Root
                   value={tab}
-                  onValueChange={(v) => setTab(v as 'appearance' | 'guide' | 'memory' | 'about')}
+                  onValueChange={(v) => setTab(v as 'appearance' | 'storage' | 'guide' | 'memory' | 'about')}
                   className="flex flex-col flex-1 min-h-0"
                 >
                   <Tabs.List className="px-5 pt-3 pb-2 border-b border-[var(--cv-border)] flex items-center gap-2 shrink-0 bg-[var(--cv-inset)] flex-wrap">
                     {[
                       { id: 'appearance', label: '界面风格', icon: <Palette className="w-3.5 h-3.5" /> },
+                      { id: 'storage', label: '视频与存储守护', icon: <HardDrive className="w-3.5 h-3.5" /> },
                       { id: 'guide', label: '操作指南', icon: <BookOpen className="w-3.5 h-3.5" /> },
                       { id: 'memory', label: 'AI 风格记忆', icon: <Sparkles className="w-3.5 h-3.5" /> },
                       { id: 'about', label: '版本与关于', icon: <Info className="w-3.5 h-3.5" /> },
@@ -271,24 +349,294 @@ export function SettingsModal({
                     </section>
                   </Tabs.Content>
 
-                  {/* TAB 2: User Guide */}
+                  {/* TAB 2: Video Cache & Disk Threshold Guard */}
+                  <Tabs.Content value="storage" className="cv-scroller flex-1 overflow-y-auto p-5 space-y-4 outline-none">
+                    {/* Live Total Footprint Banner (App + Cached Videos + Knowledge DB) */}
+                    <section className="p-4 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3">
+                      <div className="flex items-start justify-between gap-3 flex-wrap">
+                        <div>
+                          <div className="text-[11.5px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                            视频 + 软件本体 + 知识库共占用（真实磁盘统计）
+                          </div>
+                          <div className="mt-1 flex items-baseline gap-2">
+                            <span className="font-mono-num text-[24px] font-bold text-[var(--cv-ink)]">
+                              {storage?.total_label || '计算中...'}
+                            </span>
+                            <span className="font-mono-num text-[13px] text-[var(--cv-ink-muted)]">
+                              / 上限 {storageCfg.max_limit_gb} GB
+                            </span>
+                            {storage?.over_limit && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--cv-danger-soft)] text-[var(--cv-danger)]">
+                                <AlertTriangle className="w-3 h-3" /> 已达上限
+                              </span>
+                            )}
+                            {!storage?.over_limit && (storage?.crossed_threshold_gb || 0) > 0 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--cv-todo-soft)] text-[var(--cv-todo)]">
+                                已过 {storage?.crossed_threshold_gb}G 提醒线
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <Button size="sm" variant="subtle" disabled={pruning} onClick={() => void onRefreshStorage()}>
+                          刷新占用
+                        </Button>
+                      </div>
+
+                      {/* Segmented Usage Bar with Threshold Markers */}
+                      <div className="space-y-1.5">
+                        <div className="relative h-3 rounded-full bg-[var(--cv-surface)] border border-[var(--cv-border)] overflow-hidden flex">
+                          {storage && storage.max_limit_gb > 0 && (
+                            <>
+                              <div
+                                title={`软件本体：${storage.app_label}`}
+                                className="h-full bg-slate-400/75"
+                                style={{ width: `${Math.min(100, (storage.app_bytes / (storage.max_limit_gb * 1073741824)) * 100)}%` }}
+                              />
+                              <div
+                                title={`本地精压视频：${storage.video_label}`}
+                                className="h-full bg-[var(--cv-accent)]"
+                                style={{ width: `${Math.min(100, (storage.video_bytes / (storage.max_limit_gb * 1073741824)) * 100)}%` }}
+                              />
+                              <div
+                                title={`关键帧与数据库：${storage.data_other_label}`}
+                                className="h-full bg-[var(--cv-done)]"
+                                style={{ width: `${Math.min(100, (storage.data_other_bytes / (storage.max_limit_gb * 1073741824)) * 100)}%` }}
+                              />
+                            </>
+                          )}
+                          {(storageCfg.warn_thresholds_gb || []).map((th) => {
+                            if (th >= storageCfg.max_limit_gb) return null;
+                            const pct = (th / storageCfg.max_limit_gb) * 100;
+                            return (
+                              <span
+                                key={th}
+                                title={`${th} GB 提醒线`}
+                                className="pointer-events-none absolute inset-y-0 w-px bg-[var(--cv-ink)]/35"
+                                style={{ left: `${pct}%` }}
+                              />
+                            );
+                          })}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--cv-ink-2)] tabular-nums">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-full bg-slate-400/80" />
+                              软件本体 {storage?.app_label || '-'}
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-full bg-[var(--cv-accent)]" />
+                              本地视频 {storage?.video_label || '0 B'}（{storage?.cached_video_count || 0} 条）
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-full bg-[var(--cv-done)]" />
+                              关键帧与知识库 {storage?.data_other_label || '-'}
+                            </span>
+                          </div>
+                          <span className="text-[var(--cv-ink-muted)]">
+                            提醒线：{(storageCfg.warn_thresholds_gb || []).filter((n) => n < storageCfg.max_limit_gb).map((n) => `${n}G`).join(' · ') || '无'} · 上限 {storageCfg.max_limit_gb}G
+                          </span>
+                        </div>
+                      </div>
+                    </section>
+
+                    {/* Visually-Lossless Video Compression Preset */}
+                    <section className="space-y-2">
+                      <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
+                        本地视频视觉无损压制档位
+                      </h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        {[
+                          {
+                            id: 'h264_balanced' as const,
+                            title: 'H.264 视觉无损精压（推荐）',
+                            desc: '720p 短边锐利保真 + faststart，体积省 ~75%，全平台 0 黑屏秒播秒拖。',
+                          },
+                          {
+                            id: 'hevc_compact' as const,
+                            title: 'H.265 极致省空间',
+                            desc: '同等清晰度再省约 25% 空间（需显卡/系统支持 HEVC 硬解）。',
+                          },
+                          {
+                            id: 'off' as const,
+                            title: '仅存关键帧（不自动缓存）',
+                            desc: '穿透时不留视频，仅在放映室点「一键缓存本片」时按需下载。',
+                          },
+                        ].map((opt) => {
+                          const active = (storageCfg.video_cache_enabled ? storageCfg.video_codec_preset : 'off') === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={savingStorage}
+                              onClick={() =>
+                                void patchStorageCfg(
+                                  {
+                                    video_cache_enabled: opt.id !== 'off',
+                                    video_codec_preset: opt.id,
+                                  },
+                                  `已切换为「${opt.title}」`
+                                )
+                              }
+                              className={cn(
+                                'p-3 rounded-[11px] border text-left cursor-pointer transition-all space-y-1',
+                                active
+                                  ? 'border-[var(--cv-accent)] bg-[var(--cv-accent-soft)]/50 shadow-xs'
+                                  : 'border-[var(--cv-border)] bg-[var(--cv-inset)] hover:border-[var(--cv-border-strong)]'
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-1 text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Film className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
+                                  {opt.title}
+                                </span>
+                              </div>
+                              <p className="m-0 text-[11.5px] text-[var(--cv-ink-muted)] leading-relaxed">{opt.desc}</p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    {/* Ceiling Limit & Tiered Alert Thresholds (1G / 3G / 5G / 8G / Max 10G adjustable) */}
+                    <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
+                        <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                          总空间上限（默认 10G，随时可调）
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[3, 5, 8, 10, 15, 20].map((gb) => {
+                            const active = storageCfg.max_limit_gb === gb;
+                            return (
+                              <button
+                                key={gb}
+                                type="button"
+                                disabled={savingStorage}
+                                onClick={() => {
+                                  setCustomLimitInput(String(gb));
+                                  void patchStorageCfg({ max_limit_gb: gb }, `总空间上限已设为 ${gb} GB`);
+                                }}
+                                className={cn(
+                                  'h-7.5 px-2.5 rounded-[7px] font-mono-num text-[12px] border cursor-pointer transition-colors',
+                                  active
+                                    ? 'bg-[var(--cv-accent)] border-[var(--cv-accent)] text-[var(--cv-accent-ink)] font-bold'
+                                    : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)]'
+                                )}
+                              >
+                                {gb}G
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const v = Math.max(1, Math.min(100, Number(customLimitInput) || 10));
+                            setCustomLimitInput(String(v));
+                            void patchStorageCfg({ max_limit_gb: v }, `总空间上限已设为 ${v} GB`);
+                          }}
+                          className="flex items-center gap-1.5 pt-0.5"
+                        >
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            step={1}
+                            value={customLimitInput}
+                            onChange={(e) => setCustomLimitInput(e.target.value)}
+                            className="w-20 h-8 px-2.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                          />
+                          <span className="text-[12px] text-[var(--cv-ink-muted)]">GB</span>
+                          <Button type="submit" size="sm" variant="subtle" disabled={savingStorage}>
+                            应用自定义上限
+                          </Button>
+                        </form>
+                      </div>
+
+                      <div className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
+                        <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                          分级阈值提醒（跨过勾选档位时温和提醒一次）
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[1, 3, 5, 8, 12, 15].filter((n) => n <= Math.max(10, storageCfg.max_limit_gb)).map((gb) => {
+                            const checked = (storageCfg.warn_thresholds_gb || []).includes(gb);
+                            return (
+                              <button
+                                key={gb}
+                                type="button"
+                                disabled={savingStorage}
+                                onClick={() => handleToggleThreshold(gb)}
+                                className={cn(
+                                  'inline-flex items-center gap-1 h-7.5 px-2.5 rounded-[7px] font-mono-num text-[12px] border cursor-pointer transition-colors',
+                                  checked
+                                    ? 'bg-[var(--cv-todo-soft)] border-[var(--cv-todo)]/55 text-[var(--cv-todo)] font-bold'
+                                    : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
+                                )}
+                              >
+                                {checked && <Check className="w-3 h-3" />}
+                                <span>{gb}G</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="m-0 text-[11.5px] text-[var(--cv-ink-muted)] leading-relaxed">
+                          提醒口径为「软件本体 + 本地精压视频 + 知识库」总大小，每个档位只提醒一次，绝不刷屏。
+                        </p>
+                      </div>
+                    </section>
+
+                    {/* Auto-Prune Guard & Manual Cleanup */}
+                    <section className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <label className="flex items-start gap-2.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={storageCfg.auto_prune !== false}
+                          disabled={savingStorage}
+                          onChange={(e) =>
+                            void patchStorageCfg(
+                              { auto_prune: e.target.checked },
+                              e.target.checked ? '已开启达到上限自动守护清理' : '已关闭自动清理（达到上限将仅提醒）'
+                            )
+                          }
+                          className="mt-0.5 w-4 h-4 accent-[var(--cv-accent)] cursor-pointer"
+                        />
+                        <span className="text-[12px] text-[var(--cv-ink-2)] leading-relaxed">
+                          <strong className="text-[var(--cv-ink)] block">达到 {storageCfg.max_limit_gb}G 上限时自动清理旧视频缓存</strong>
+                          优先清理最久没看过且<strong>未标星、非重点博主</strong>的 MP4 缓存；所有文字笔记、逐字稿与关键帧永久保留。
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Button size="sm" variant="subtle" disabled={pruning} onClick={() => void handlePruneVideos(false)}>
+                          清理超限缓存
+                        </Button>
+                        <Button size="sm" variant="subtle" disabled={pruning} onClick={() => void handlePruneVideos(true)}>
+                          清空视频缓存
+                        </Button>
+                      </div>
+                    </section>
+
+                    <p className="m-0 px-1 text-[11.5px] text-[var(--cv-ink-muted)] leading-relaxed">
+                      💡 懒得手动点？直接对你接入的 Agent 说「帮我把最近 5 条旧视频也缓存成可播放」或「把空间上限改成 15G」即可自动完成。
+                    </p>
+                  </Tabs.Content>
+
+                  {/* TAB 3: User Guide */}
                   <Tabs.Content value="guide" className="cv-scroller flex-1 overflow-y-auto p-5 space-y-4 outline-none">
                     <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       {[
                         {
                           step: '01 一次扫码',
                           title: '登录你选的平台',
-                          desc: '点左下角「穿透策略与战报中心」→ 选抖音/范围/定时 → 点「扫码登录」一次即可长期免登。',
+                          desc: '点顶栏「每晚自动穿透」→ 选抖音/范围/定时 → 点「扫码登录」一次即可长期免登。',
                         },
                         {
-                          step: '02 2 秒扫卡',
-                          title: '只看记忆锚点',
-                          desc: '卡片正面只留「事件名 + ≤2 行核心钩子」，唤起昨天没看完的记忆；点开抽屉看完整步骤与避坑。',
+                          step: '02 放映室边播边看',
+                          title: '视频秒播 + 重点高亮',
+                          desc: '新视频自动视觉无损缓存本地，点开卡片即享双栏放映室：播到哪段右侧重点就亮哪段。',
                         },
                         {
-                          step: '03 边改边教 AI',
-                          title: '随时编辑 + 问 AI',
-                          desc: '抽屉右上角点「编辑」改成你喜欢的样子，AI 自动记住你的口味；在你的 Agent 里直接搜库提问。',
+                          step: '03 全权交给 Agent',
+                          title: '一切运维一句话搞定',
+                          desc: '点重点关注后由 Agent 精选近 1 年 15 精品 + 48h 新作；补缓存、改定时、调空间上限直接说。',
                         },
                       ].map((g) => (
                         <div key={g.step} className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-1">
@@ -299,18 +647,55 @@ export function SettingsModal({
                       ))}
                     </section>
 
+                    {/* 1-Click Copy 2.0 Agent Full Playbook Prompt */}
+                    {integration?.agent_prompt && (
+                      <section
+                        className="p-4 rounded-[12px] border space-y-2"
+                        style={{
+                          borderColor: 'color-mix(in oklab, var(--cv-accent) 35%, var(--cv-border))',
+                          backgroundColor: 'color-mix(in oklab, var(--cv-accent) 6%, var(--cv-inset))',
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <h3 className="text-[12.5px] font-bold text-[var(--cv-ink)] m-0">
+                              一键教会你的 Agent 干活（发给豆包 / Claude / Codex / OpenClaw 等）
+                            </h3>
+                            <p className="text-[11.5px] text-[var(--cv-ink-2)] m-0 mt-0.5">
+                              已内置全部 2.0 规则：新视频必可播、带 [MM:SS] 同步时间码、评论热评、重点博主 1 年 15 精品+48h 新作与存储守护。
+                            </p>
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            className="shrink-0"
+                            onClick={async () => {
+                              await copyToClipboard(integration.agent_prompt);
+                              toast.success('已复制 ClipVault 2.0 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
+                            }}
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>一键复制 2.0 指令</span>
+                          </Button>
+                        </div>
+                        <pre className="m-0 p-2.5 max-h-[112px] overflow-y-auto cv-scroller rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink-2)]">
+                          {integration.agent_prompt}
+                        </pre>
+                      </section>
+                    )}
+
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2">
                       <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
-                        键盘快捷键
+                        放映室与工作台键盘快捷键
                       </h3>
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[12px]">
                         {[
-                          ['Ctrl + K', '全局搜索与快捷指令'],
-                          ['J / ↓', '抽屉内切下一条'],
-                          ['K / ↑', '抽屉内切上一条'],
-                          ['S', '标星 / 取消标星'],
-                          ['D', '标记已吸收 / 恢复'],
-                          ['Esc', '关闭抽屉或大图'],
+                          ['Space', '播放 / 暂停视频'],
+                          ['← / →', '快退 / 快进 5 秒'],
+                          ['M / F', '静音 / 全屏观看'],
+                          ['J / K', '放映室切下/上一条'],
+                          ['S / D', '标星 / 标记已吸收'],
+                          ['Ctrl + K', '全局搜索与快捷面板'],
                         ].map(([k, d]) => (
                           <div key={k} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--cv-surface)] border border-[var(--cv-border)]">
                             <kbd className="font-mono text-[11px] font-bold text-[var(--cv-ink)]">{k}</kbd>
@@ -323,14 +708,14 @@ export function SettingsModal({
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
-                          教你的 Agent 随时搜我的库（目录索引 + 轻量 MCP）
+                          接入支持 MCP 的 Agent（12 个全权运维工具）
                         </h3>
                         <Button
                           size="sm"
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault MCP 配置 JSON');
+                            toast.success('已复制 ClipVault 2.0 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />
@@ -341,7 +726,7 @@ export function SettingsModal({
                         • <strong>任意 Agent 通用（如豆包）</strong>：直接让它读本地目录索引{' '}
                         <code className="font-mono text-[11px]">{integration?.catalog_index_path || 'data/catalog_index.md'}</code>{' '}
                         或运行 <code className="font-mono text-[11px]">node search-cli.mjs search "关键词"</code>。<br />
-                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Cursor / OpenMausBot）</strong>：把下方配置贴入 MCP 设置，聊天框内即可直接查库答疑。
+                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 12 个全权工具（查库、重点博主管理、补缓存旧视频、查/清存储、改配置与风格记忆）。
                       </p>
                       <pre className="m-0 p-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] overflow-x-auto">
                         {mcpSnippet}

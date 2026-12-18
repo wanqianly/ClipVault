@@ -164,7 +164,7 @@ export function PlatformHubModal({
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.96, y: 12 }}
                 transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                className="cv-chrome fixed left-1/2 top-1/2 z-50 w-[min(800px,95vw)] max-h-[88dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
+                className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(800px,95vw)] max-h-[88dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">
                   <div>
@@ -511,16 +511,26 @@ export function PlatformHubModal({
                             <label className="flex items-center gap-2 text-[12px] text-[var(--cv-ink-2)] cursor-pointer">
                               <input
                                 type="checkbox"
-                                checked={!draft.penetration.keep_raw_video}
+                                checked={draft.storage?.video_cache_enabled !== false}
                                 onChange={(e) =>
                                   setDraft({
                                     ...draft,
-                                    penetration: { ...draft.penetration, keep_raw_video: !e.target.checked },
+                                    storage: {
+                                      video_cache_enabled: e.target.checked,
+                                      video_codec_preset: e.target.checked
+                                        ? (draft.storage?.video_codec_preset && draft.storage.video_codec_preset !== 'off'
+                                            ? draft.storage.video_codec_preset
+                                            : 'h264_balanced')
+                                        : 'off',
+                                      max_limit_gb: draft.storage?.max_limit_gb ?? 10,
+                                      warn_thresholds_gb: draft.storage?.warn_thresholds_gb ?? [1, 3, 5, 8],
+                                      auto_prune: draft.storage?.auto_prune !== false,
+                                    },
                                   })
                                 }
                                 className="w-4 h-4 cursor-pointer"
                               />
-                              <span>穿透完自动删原 MP4（关闭则保留原片，抽屉内可点时间码跳播）</span>
+                              <span>新视频自动视觉无损精压缓存（本地秒播 · 空间守护上限 {draft.storage?.max_limit_gb || 10}G，详设在「视频与存储守护」）</span>
                             </label>
                           </div>
                         </section>

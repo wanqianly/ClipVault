@@ -27,6 +27,7 @@ import {
 } from './parser.mjs';
 import { getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { resolvePythonBin, resolveRuntimePaths } from './paths.mjs';
+import { compressVideoForCache, computeStorageStatus, enforceStorageGuard } from './video-cache.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,6 +62,8 @@ const EDITORIAL_CONTRACT = {
     避坑对比: '必填结论先行与红黑榜梯度(key_points，禁止和稀泥) + 最大雷区(pitfalls)',
     想法观点: '必填底层逻辑链(key_points) + 落地行动改变，禁止空洞鸡汤',
   },
+  cinema_sync_rule: '【2.0 放映室同步必备】无论哪种体裁，每条 key_points 开头务必标注真实 [MM:SS] 时间码（例如 "[00:32] 第二步..."，从 transcript 或 keyframes 中取，严禁编造），这样放映室进度条才能自动打出重点节点并实现“边放视频边高亮当前讲解”！',
+  local_playback_rule: 'prepare 已默认对每条新视频做 H.264 视觉无损精压缓存（+faststart 秒拖）并执行存储空间上限守护；commit 会自动绑定 local_video_path，严禁手动清空该字段。',
   anti_hallucination_rule: '视频画面或语音未给全的具体参数/命令/网址，严禁 AI 脑补编造，必须诚实标注 [原片未展示具体参数，请回看 MM:SS]。',
   drawer_plain_explainer_zone: 'plain_explainer（放宽区）：可结合你对当前主人的长期记忆与知识背景，用大白话多解释几句难懂术语、前置背景或举例，防止主人看完仍云里雾里。',
   required_fields: [
@@ -74,9 +77,10 @@ const EDITORIAL_CONTRACT = {
     'rating (1~5整数)',
     'ad_flag (无|软广|纯带货|标题党)',
     'pitfalls (前提限制与易错避坑，无则空字符串)',
-    'key_points (数组)',
+    'comment_highlights (结合 top_comments 提炼评论区精华：作者置顶链接/工具名、网友实测纠错/失效提醒，无有效评论则空字符串，严禁编造)',
+    'key_points (数组，每条开头务必带真实 [MM:SS] 时间码以驱动 2.0 放映室重点节点与边播边亮)',
     'steps (动手教程类必填完整有序数组，非教程可为空)',
-    'resources (具体工具/仓库/链接名数组)',
+    'resources (具体工具/仓库/链接名数组，务必同步采纳评论区置顶链接)',
     'plain_explainer (面向主人的通俗补充解读，可结合记忆多讲几句避免看不懂)',
   ],
 };
@@ -327,6 +331,186 @@ async function cmdPlan(args) {
     }
   }
 
+  // 2. Also scan Followed Creators (重点关注博主专区：近 1 年内 15 个历史精品由 Agent 结合记忆判断 + 最近 48 小时全部新作，之后全量新增)
+  const creatorInitIds = [];
+  const creatorColdArchive = [];
+  const creatorSummary = [];
+  const creatorSelectedKeys = new Set();
+  const creatorsNeedingAgentAction = [];
+  const creatorSelectionPools = [];
+  const known = store.getKnownVideoKeys();
+
+  if (!args['catalog-file'] && !args['skip-creators']) {
+    const creators = store.listFollowedCreators();
+    for (const c of creators) {
+      if (!c.sec_uid && !c.profile_url) {
+        creatorsNeedingAgentAction.push({
+          id: c.id,
+          nickname: c.nickname,
+          platform: c.platform,
+          reason: 'missing_profile_url',
+          agent_obligation: `主人已点重点关注「@${c.nickname}」，但当前还没有 TA 的主页链接，无法拉取近 1 年的历史作品。请你用一句轻松自然的大白话向主人要一下「@${c.nickname}」的抖音主页分享链接（严禁对主人提 sec_uid / API / JSON 等技术词），拿到后立即执行 node pipeline.mjs follow --nickname "${c.nickname}" --url "<链接>" 再重跑 plan！`,
+        });
+        creatorSummary.push({
+          id: c.id,
+          nickname: c.nickname,
+          mode: 'needs_profile_url',
+          action_required: '请 Agent 用大白话向主人索要该博主主页链接后补全',
+        });
+        continue;
+      }
+      const authFile = path.join(AUTH_DIR, `${c.platform}_cookies.json`);
+      const cArgs = ['--action', 'creator-catalog', '--auth-file', authFile, '--max-items', '150', '--max-scrolls', '14'];
+      if (c.sec_uid) cArgs.push('--sec-uid', c.sec_uid);
+      else if (c.profile_url) cArgs.push('--creator-url', c.profile_url);
+
+      const cRes = await runAdapter(c.platform, cArgs, 180_000);
+      if (!cRes.ok) {
+        scopeWarnings.push(`[重点博主:${c.nickname}] ${cRes.reason || cRes.error || '主页扫描失败'}`);
+        creatorsNeedingAgentAction.push({
+          id: c.id,
+          nickname: c.nickname,
+          platform: c.platform,
+          reason: cRes.status || 'creator_scan_failed',
+          agent_obligation: `扫描「@${c.nickname}」主页遇到异常（${cRes.reason || cRes.error || '访问受限'}）。请用大白话告诉主人并确认是否需要重新扫码登录或核对主页链接，严禁暴露报错堆栈。`,
+        });
+        continue;
+      }
+      if (cRes.creator && (cRes.creator.sec_uid || cRes.creator.avatar_url || cRes.creator.nickname)) {
+        store.upsertFollowedCreator({
+          platform: c.platform,
+          sec_uid: cRes.creator.sec_uid || c.sec_uid,
+          nickname: cRes.creator.nickname || c.nickname,
+          avatar_url: cRes.creator.avatar_url || c.avatar_url,
+          profile_url: cRes.creator.profile_url || c.profile_url,
+          signature: cRes.creator.signature || c.signature,
+          follower_count: cRes.creator.follower_count || c.follower_count,
+          initial_top_n: c.initial_top_n || 15,
+          history_days: c.history_days || 365,
+          recent_hours: c.recent_hours || 48,
+        });
+      }
+      const posts = Array.isArray(cRes.items) ? cRes.items : [];
+      const unseenPosts = [];
+      for (const pItem of posts) {
+        const plat = detectPlatform(pItem.platform || c.platform, pItem.url);
+        const vid = String(pItem.video_id || pItem.aweme_id || '').trim();
+        const url = pItem.url || (plat === 'douyin' && vid ? `https://www.douyin.com/video/${vid}` : '');
+        const title = String(pItem.title || pItem.desc || '').trim();
+        const author = String(pItem.author || c.nickname || '').trim();
+        const vKey = computeVideoKey(plat, url, author, title, vid);
+        if (known.penetrated.has(vKey)) continue;
+        if (c.initial_completed && known.cold.has(vKey)) continue;
+
+        const pubSec = typeof pItem.published_at === 'number'
+          ? (pItem.published_at > 1e12 ? pItem.published_at / 1000 : pItem.published_at)
+          : (Date.parse(normalizeDate(pItem.published_at, '')) / 1000 || 0);
+        const enriched = {
+          ...pItem,
+          video_key: vKey,
+          platform: plat,
+          video_id: vid,
+          url,
+          title,
+          author,
+          author_sec_uid: pItem.author_sec_uid || c.sec_uid || '',
+          author_avatar: pItem.author_avatar || c.avatar_url || '',
+          source_list: '关注博主',
+          creator_zone: true,
+          _pub_ts_ms: pubSec ? pubSec * 1000 : 0,
+        };
+        enriched._score = scoreCandidateObjective(enriched);
+        unseenPosts.push(enriched);
+      }
+
+      if (!c.initial_completed) {
+        creatorInitIds.push(c.id);
+        const recentHours = c.recent_hours || 48;
+        const historyDays = c.history_days || 365;
+        const topLimit = c.initial_top_n || 15;
+        const nowMs = Date.now();
+        const recentCutoffMs = nowMs - recentHours * 3600_000;
+        const yearCutoffMs = nowMs - historyDays * 86400_000;
+
+        // 1) All works published within recent 48h -> always include
+        const recent48h = unseenPosts.filter((x) => x._pub_ts_ms >= recentCutoffMs);
+        // 2) Historical works within the past 1 year (365 days) -> Agent curates top 15 best!
+        const withinOneYearOlder = unseenPosts.filter(
+          (x) => x._pub_ts_ms < recentCutoffMs && (!x._pub_ts_ms || x._pub_ts_ms >= yearCutoffMs)
+        );
+        const olderThanOneYear = unseenPosts.filter((x) => x._pub_ts_ms > 0 && x._pub_ts_ms < yearCutoffMs);
+
+        withinOneYearOlder.sort((a, b) => (b._score - a._score) || (b.digg_count - a.digg_count));
+        const pickedOlder = withinOneYearOlder.slice(0, topLimit);
+        const agentCandidatePool = withinOneYearOlder.slice(0, Math.max(topLimit + 25, 40));
+        const archivedOlder = [...withinOneYearOlder.slice(topLimit), ...olderThanOneYear];
+
+        const poolAll = [...recent48h, ...agentCandidatePool];
+        for (const pk of poolAll) {
+          if (recent48h.includes(pk) || pickedOlder.includes(pk)) {
+            creatorSelectedKeys.add(pk.video_key);
+          }
+          rawEntries.push(pk);
+        }
+        for (const ar of archivedOlder) {
+          creatorColdArchive.push({
+            video_key: ar.video_key,
+            platform: ar.platform,
+            video_id: ar.video_id,
+            title: ar.title,
+            author: ar.author,
+            url: ar.url,
+            source_list: '关注博主',
+            digg_count: normalizeCount(ar.digg_count),
+            comment_count: normalizeCount(ar.comment_count),
+            value_score: ar._score || 0,
+            published_at: normalizeDate(ar.published_at, ''),
+          });
+        }
+        creatorSelectionPools.push({
+          creator_id: c.id,
+          nickname: c.nickname,
+          rule: `最近 ${recentHours} 小时全部必选（${recent48h.length} 条） + 近 ${historyDays} 天（1 年内）精选 ${topLimit} 条历史精品`,
+          agent_guidance: `请结合你对主人的记忆，从 candidates_within_1y 中自主挑出最值得主人看的 ${topLimit} 条历史精品（加上全部 recent_48h_keys）。若该博主内容主题跨度较大、拿不准主人偏好哪类，你有义务先用一句大白话问主人再穿透。`,
+          recent_48h_keys: recent48h.map((x) => x.video_key),
+          default_top15_keys: pickedOlder.map((x) => x.video_key),
+          candidates_within_1y: agentCandidatePool.map((x) => ({
+            video_key: x.video_key,
+            title: x.title,
+            published_at: normalizeDate(x.published_at, ''),
+            duration: normalizeDuration(x.duration),
+            digg_count: normalizeCount(x.digg_count),
+            comment_count: normalizeCount(x.comment_count),
+            objective_score: x._score,
+          })),
+        });
+        creatorSummary.push({
+          id: c.id,
+          nickname: c.nickname,
+          mode: 'initial_1y_top15_plus_48h',
+          scanned: posts.length,
+          within_1y_pool: withinOneYearOlder.length,
+          skipped_over_1y: olderThanOneYear.length,
+          picked_recent_48h: recent48h.length,
+          default_top15: pickedOlder.length,
+          cold_archived_pending: archivedOlder.length,
+        });
+      } else {
+        for (const pk of unseenPosts) {
+          creatorSelectedKeys.add(pk.video_key);
+          rawEntries.push(pk);
+        }
+        creatorSummary.push({
+          id: c.id,
+          nickname: c.nickname,
+          mode: 'incremental',
+          scanned: posts.length,
+          picked_new: unseenPosts.length,
+        });
+      }
+    }
+  }
+
   if (rawEntries.length === 0 && platformErrors.length > 0) {
     store.close();
     const errOut = {
@@ -340,7 +524,7 @@ async function cmdPlan(args) {
     process.exit(1);
   }
 
-  // Normalize & merge duplicates across favorite + like lists (preserving original newest-first list_order)
+  // Normalize & merge duplicates across favorite + like + followed creators (preserving original newest-first list_order)
   const byKey = new Map();
   let scanIdx = 0;
   for (const r of rawEntries) {
@@ -358,8 +542,14 @@ async function cmdPlan(args) {
       ex.source_list = mergeSourceList(ex.source_list, sourceList);
       ex.digg_count = Math.max(ex.digg_count, normalizeCount(r.digg_count));
       ex.comment_count = Math.max(ex.comment_count, normalizeCount(r.comment_count));
+      if (r.creator_zone) ex.creator_zone = true;
+      if (!ex.author_sec_uid && r.author_sec_uid) ex.author_sec_uid = String(r.author_sec_uid);
+      if (!ex.author_avatar && r.author_avatar) ex.author_avatar = String(r.author_avatar);
       if (!ex.stream_url && r.stream_url) ex.stream_url = r.stream_url;
       if (!ex.cover_url && r.cover_url) ex.cover_url = r.cover_url;
+      if (!ex.article_text && r.article_text) ex.article_text = String(r.article_text);
+      if ((!ex.image_urls || !ex.image_urls.length) && Array.isArray(r.image_urls) && r.image_urls.length) ex.image_urls = r.image_urls;
+      if (r.media_kind && r.media_kind !== 'video') ex.media_kind = r.media_kind;
     } else {
       byKey.set(videoKey, {
         list_order: scanIdx++,
@@ -369,6 +559,12 @@ async function cmdPlan(args) {
         url,
         title,
         author,
+        author_sec_uid: String(r.author_sec_uid || ''),
+        author_avatar: String(r.author_avatar || ''),
+        media_kind: String(r.media_kind || 'video'),
+        article_text: String(r.article_text || ''),
+        image_urls: Array.isArray(r.image_urls) ? r.image_urls : [],
+        creator_zone: Boolean(r.creator_zone),
         published_at: normalizeDate(r.published_at ?? r.create_time, ''),
         duration_raw: r.duration ?? 0,
         duration: normalizeDuration(r.duration),
@@ -381,7 +577,6 @@ async function cmdPlan(args) {
     }
   }
 
-  const known = store.getKnownVideoKeys();
   const allScanned = [...byKey.values()];
   const newCandidates = [];
   let alreadyKnownCount = 0;
@@ -391,7 +586,7 @@ async function cmdPlan(args) {
       alreadyKnownCount += 1;
       continue;
     }
-    if (mode === 'incremental' && known.cold.has(item.video_key)) {
+    if (mode === 'incremental' && known.cold.has(item.video_key) && !creatorSelectedKeys.has(item.video_key)) {
       alreadyKnownCount += 1;
       continue;
     }
@@ -407,7 +602,11 @@ async function cmdPlan(args) {
   }
 
   const targetLimit = mode === 'initial_top15' ? topN : newCandidates.length;
-  const recommendedIds = newCandidates.slice(0, targetLimit).map((x) => x.video_key);
+  const recommendedIds = mode === 'initial_top15'
+    ? newCandidates.slice(0, targetLimit).map((x) => x.video_key)
+    : newCandidates
+        .filter((x) => x.source_list !== '关注博主' || creatorSelectedKeys.has(x.video_key))
+        .map((x) => x.video_key);
 
   const plan = {
     ok: true,
@@ -419,6 +618,11 @@ async function cmdPlan(args) {
     scanned_count: allScanned.length,
     scope_counts: platformScopeCounts,
     scope_warnings: scopeWarnings,
+    creator_summary: creatorSummary,
+    creators_needing_agent_action: creatorsNeedingAgentAction,
+    creator_selection_pools: creatorSelectionPools,
+    creator_init_ids: creatorInitIds,
+    creator_cold_archive: creatorColdArchive,
     already_known_count: alreadyKnownCount,
     new_candidates_count: newCandidates.length,
     cold_archive_total: store.getColdArchiveCount(),
@@ -427,7 +631,7 @@ async function cmdPlan(args) {
     selection_guidance:
       mode === 'initial_top15'
         ? `当前为首次冷启动，共发现 ${newCandidates.length} 条未穿透视频。若你（Agent）拥有关于主人的长期记忆与兴趣偏好，请优先结合主人记忆从 candidates 中自选最有价值的 ${topN} 条 video_key 传给 prepare --ids；若无记忆，直接运行 prepare 即可使用客观综合分 Top ${topN}。其余历史条目将在 commit 时自动归入冷库，后续将全量穿透所有新增视频。`
-        : `当前为全量增量模式（不设上限），共发现 ${newCandidates.length} 条新增加视频，将全部穿透（新增多少穿透多少）。`,
+        : `当前为全量增量模式（不设上限），常规收藏/喜爱新增全量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。`,
     candidates: newCandidates,
   };
 
@@ -445,6 +649,9 @@ async function cmdPlan(args) {
         scanned_count: plan.scanned_count,
         scope_counts: plan.scope_counts,
         scope_warnings: plan.scope_warnings,
+        creator_summary: creatorSummary,
+        creators_needing_agent_action: creatorsNeedingAgentAction,
+        creator_selection_pools_count: creatorSelectionPools.length,
         already_known_count: plan.already_known_count,
         new_candidates_count: plan.new_candidates_count,
         recommended_count: recommendedIds.length,
@@ -501,43 +708,55 @@ async function cmdPrepare(args) {
     : Number(config.penetration.max_keyframes ?? 0);
   const whisperModel = String(args['whisper-model'] || config.penetration.whisper_model || 'small');
   const buildSheet = config.penetration.contact_sheet !== false;
-  const keepRawVideo = Boolean(config.penetration.keep_raw_video);
-  const deleteSource = true; // always clean tmp_videos copy; if keepRawVideo is true, --save-video archives cleanly into media/<key>/source.mp4
+  const storageCfg = config.storage || {};
+  const cacheVideoEnabled =
+    (storageCfg.video_cache_enabled !== false && storageCfg.video_codec_preset !== 'off') ||
+    Boolean(config.penetration.keep_raw_video);
+  const videoCodecPreset =
+    storageCfg.video_codec_preset && storageCfg.video_codec_preset !== 'off'
+      ? storageCfg.video_codec_preset
+      : 'h264_balanced';
+  const deleteSource = true; // always clean raw tmp_videos copy after visually-lossless compression
   const skipWhisper = Boolean(args['skip-whisper']);
 
   const packs = [];
   const levelCounts = { L4: 0, L3: 0, L2: 0, L1: 0 };
   let downloadFailed = 0;
+  let videoTargetCount = 0;
+  let cachedVideoCount = 0;
 
   for (let i = 0; i < targets.length; i++) {
     const item = targets[i];
     const safeName = item.video_key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
     const tmpMp4 = path.join(TMP_VIDEO_DIR, `${safeName}.mp4`);
+    const tmpSlidesDir = path.join(TMP_VIDEO_DIR, `${safeName}_slides`);
+    const tmpMetaPath = path.join(TMP_VIDEO_DIR, `${safeName}_meta.json`);
+    const tmpArticlePath = path.join(TMP_VIDEO_DIR, `${safeName}_article.txt`);
     const packJsonPath = path.join(WORK_DIR, `pack_${safeName}.json`);
 
     await reportProgress({
       active: true,
       current: i + 1,
       total: targets.length,
-      stage: '正在下载并提取关键帧与逐字稿',
+      stage: '正在拉取音画/图文/评论区并提取关键帧与逐字稿',
       current_title: cleanEditorialTitle(item.title).slice(0, 40),
     });
 
-    let videoReady = false;
+    let mediaReady = false;
+    let mediaKind = item.media_kind || 'video';
     let failReason = '';
+    let dlMeta = { comments: [], article_text: item.article_text || '', image_paths: [], author_sec_uid: item.author_sec_uid || '', author_avatar: item.author_avatar || '' };
 
     if (localMap) {
       const mapped = localMap[item.video_key] || (item.video_id ? localMap[item.video_id] : '');
       if (mapped && fs.existsSync(mapped)) {
-        // Copy into tmpMp4 so --delete-source deletes only the working copy and never destroys test fixtures
         fs.copyFileSync(mapped, tmpMp4);
-        videoReady = true;
+        mediaReady = true;
       } else {
         failReason = '未提供本地视频文件（模拟私密/失效降级为 L1）';
       }
     } else {
       if (i > 0) {
-        // Human-paced jitter between downloads (anti-risk iron rule)
         await sleep(2500 + Math.floor(Math.random() * 2200));
       }
       const authFile = path.join(AUTH_DIR, `${item.platform}_cookies.json`);
@@ -547,17 +766,49 @@ async function cmdPrepare(args) {
         '--video-id', item.video_id || '',
         '--url', item.url || '',
         '--out', tmpMp4,
+        '--slides-dir', tmpSlidesDir,
+        '--out-meta', tmpMetaPath,
       ];
+      if (args['no-comments']) dlArgs.push('--no-comments');
       if (item.stream_url) dlArgs.push('--stream-url', item.stream_url);
-      const dlRes = await runAdapter(item.platform, dlArgs, 120_000);
-      if (dlRes.ok && fs.existsSync(tmpMp4)) {
-        videoReady = true;
+      const dlRes = await runAdapter(item.platform, dlArgs, 140_000);
+      if (fs.existsSync(tmpMetaPath)) {
+        try {
+          const parsedMeta = JSON.parse(fs.readFileSync(tmpMetaPath, 'utf8'));
+          dlMeta = {
+            comments: Array.isArray(parsedMeta.comments) ? parsedMeta.comments : [],
+            article_text: parsedMeta.article_text || item.article_text || '',
+            image_paths: Array.isArray(parsedMeta.image_paths) ? parsedMeta.image_paths : [],
+            author_sec_uid: parsedMeta.author_sec_uid || item.author_sec_uid || '',
+            author_avatar: parsedMeta.author_avatar || item.author_avatar || '',
+          };
+          if (parsedMeta.media_kind) mediaKind = parsedMeta.media_kind;
+        } catch {}
+      }
+      if (dlRes.ok) {
+        if (dlRes.media_kind) mediaKind = dlRes.media_kind;
+        if (mediaKind === 'article' && (dlMeta.article_text || dlMeta.image_paths.length > 0)) {
+          mediaReady = true;
+        } else if (mediaKind === 'image_note' && dlMeta.image_paths.length > 0) {
+          mediaReady = true;
+        } else if (fs.existsSync(tmpMp4)) {
+          mediaReady = true;
+        } else {
+          failReason = dlRes.reason || '未获取到有效媒体文件';
+        }
       } else {
         failReason = dlRes.reason || dlRes.error || '视频流不可用（已删/私密/限流）';
       }
     }
 
-    if (!videoReady) {
+    const cleanupTemps = () => {
+      try { if (fs.existsSync(tmpMetaPath)) fs.unlinkSync(tmpMetaPath); } catch {}
+      try { if (fs.existsSync(tmpArticlePath)) fs.unlinkSync(tmpArticlePath); } catch {}
+      try { if (fs.existsSync(tmpSlidesDir)) fs.rmSync(tmpSlidesDir, { recursive: true, force: true }); } catch {}
+    };
+
+    if (!mediaReady) {
+      cleanupTemps();
       downloadFailed += 1;
       levelCounts.L1 += 1;
       packs.push({
@@ -568,6 +819,10 @@ async function cmdPrepare(args) {
         original_title: item.title,
         clean_title_hint: cleanEditorialTitle(item.title),
         author: item.author,
+        author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
+        author_avatar: dlMeta.author_avatar || item.author_avatar || '',
+        creator_zone: Boolean(item.creator_zone),
+        media_kind: mediaKind,
         published_at: item.published_at,
         collected_at: getBeijingDateString(),
         duration: item.duration,
@@ -575,6 +830,7 @@ async function cmdPrepare(args) {
         source_list: item.source_list,
         digg_count: item.digg_count,
         comment_count: item.comment_count,
+        top_comments: dlMeta.comments || [],
         value_score: item.base_score || 0,
         penetration_level: 'L1',
         penetration_note: `轻量元数据降级：${failReason}`,
@@ -589,21 +845,51 @@ async function cmdPrepare(args) {
     }
 
     const pyArgs = [
-      '--video', tmpMp4,
       '--video-key', item.video_key,
       '--media-root', MEDIA_DIR,
       '--pack-out', packJsonPath,
       '--max-frames', String(maxFrames),
       '--whisper-model', whisperModel,
       '--mode', penMode,
+      '--media-kind', ['video', 'image_note', 'article'].includes(mediaKind) ? mediaKind : 'video',
     ];
+    if (fs.existsSync(tmpMp4)) pyArgs.push('--video', tmpMp4);
+    if (fs.existsSync(tmpSlidesDir) && dlMeta.image_paths.length > 0) pyArgs.push('--slides-dir', tmpSlidesDir);
+    if (dlMeta.article_text) {
+      fs.writeFileSync(tmpArticlePath, dlMeta.article_text, 'utf8');
+      pyArgs.push('--article-text-file', tmpArticlePath);
+    }
     if (!buildSheet) pyArgs.push('--no-contact-sheet');
-    if (keepRawVideo) pyArgs.push('--save-video');
-    if (deleteSource) pyArgs.push('--delete-source');
+    if (!cacheVideoEnabled && deleteSource) pyArgs.push('--delete-source');
     if (skipWhisper) pyArgs.push('--skip-whisper');
 
     const perVideoTimeoutMs = Math.max(60, Number(args.timeout) || 900) * 1000;
     const pen = await runPythonPenetrate(pyArgs, perVideoTimeoutMs);
+    let cachedVideoRel = pen.local_video_path || '';
+    let videoCompression = null;
+    const finalKind = pen.media_kind || mediaKind;
+    if (finalKind === 'video') videoTargetCount += 1;
+    if (cacheVideoEnabled && fs.existsSync(tmpMp4) && finalKind === 'video') {
+      const destMp4 = path.join(MEDIA_DIR, safeName, 'video.mp4');
+      const comp = await compressVideoForCache(tmpMp4, destMp4, videoCodecPreset);
+      if (comp.ok) {
+        cachedVideoRel = `/api/media/${safeName}/video.mp4`;
+        videoCompression = comp;
+        cachedVideoCount += 1;
+      } else {
+        // Safety fallback: preserve original MP4 so newly penetrated videos ALWAYS stay playable
+        try {
+          if (fs.statSync(tmpMp4).size > 10_000) {
+            fs.mkdirSync(path.dirname(destMp4), { recursive: true });
+            fs.copyFileSync(tmpMp4, destMp4);
+            cachedVideoRel = `/api/media/${safeName}/video.mp4`;
+            cachedVideoCount += 1;
+          }
+        } catch {}
+      }
+    }
+    try { if (deleteSource && fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
+    cleanupTemps();
     if (!pen.ok) {
       try { if (deleteSource && fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
       downloadFailed += 1;
@@ -616,13 +902,19 @@ async function cmdPrepare(args) {
         original_title: item.title,
         clean_title_hint: cleanEditorialTitle(item.title),
         author: item.author,
+        author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
+        author_avatar: dlMeta.author_avatar || item.author_avatar || '',
+        creator_zone: Boolean(item.creator_zone),
+        media_kind: mediaKind,
         published_at: item.published_at,
         collected_at: getBeijingDateString(),
         duration: item.duration,
         cover_url: item.cover_url,
+        local_video_path: cachedVideoRel,
         source_list: item.source_list,
         digg_count: item.digg_count,
         comment_count: item.comment_count,
+        top_comments: dlMeta.comments || [],
         value_score: item.base_score || 0,
         penetration_level: 'L1',
         penetration_note: `音画解析异常降级：${pen.error || '未知错误'}`,
@@ -646,6 +938,10 @@ async function cmdPrepare(args) {
       original_title: item.title,
       clean_title_hint: cleanEditorialTitle(item.title),
       author: item.author,
+      author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
+      author_avatar: dlMeta.author_avatar || item.author_avatar || '',
+      creator_zone: Boolean(item.creator_zone),
+      media_kind: finalKind,
       published_at: item.published_at,
       collected_at: getBeijingDateString(),
       duration: pen.duration || item.duration,
@@ -653,6 +949,7 @@ async function cmdPrepare(args) {
       source_list: item.source_list,
       digg_count: item.digg_count,
       comment_count: item.comment_count,
+      top_comments: dlMeta.comments || [],
       value_score: item.base_score || 0,
       penetration_level: lvl,
       penetration_note: pen.penetration_note || '',
@@ -661,12 +958,23 @@ async function cmdPrepare(args) {
       best_cover_index: Number(pen.best_cover_index || 1),
       contact_sheet_path: pen.contact_sheet_path || '',
       contact_sheet_abs: pen.contact_sheet_abs || '',
-      local_video_path: pen.local_video_path || '',
+      local_video_path: cachedVideoRel,
+      video_compression: videoCompression,
       transcript: pen.transcript || '',
       deleted_source: Boolean(pen.deleted_source),
       elapsed_sec: pen.elapsed_sec || 0,
     });
   }
+
+  const guardStore = createDatabase(DB_PATH, CONFIG_PATH);
+  const guardRes = enforceStorageGuard({
+    appRoot: APP_ROOT,
+    dataDir: DATA_DIR,
+    mediaDir: MEDIA_DIR,
+    store: guardStore,
+    protectVideoKeys: targets.map((t) => t.video_key),
+  });
+  guardStore.close();
 
   const readyPayload = {
     ok: true,
@@ -682,6 +990,8 @@ async function cmdPrepare(args) {
       level_counts: levelCounts,
       started_at: startedAt,
       prepare_duration_sec: Math.max(1, Math.round((Date.now() - t0) / 1000)),
+      creator_init_ids: Array.isArray(plan.creator_init_ids) ? plan.creator_init_ids : [],
+      creator_cold_archive: Array.isArray(plan.creator_cold_archive) ? plan.creator_cold_archive : [],
       cold_archive_candidates: coldCandidates.map((c) => ({
         video_key: c.video_key,
         platform: c.platform,
@@ -696,6 +1006,7 @@ async function cmdPrepare(args) {
         published_at: c.published_at,
       })),
     },
+    storage_status: guardRes.storage,
     editorial_contract: EDITORIAL_CONTRACT,
     user_style_memory: styleMemory,
     packs,
@@ -718,10 +1029,16 @@ async function cmdPrepare(args) {
         ok: true,
         packs_path: outPath,
         target_count: targets.length,
+        video_target_count: videoTargetCount,
+        cached_video_count: cachedVideoCount,
+        video_cache_enabled: cacheVideoEnabled,
         level_counts: levelCounts,
         download_failed_count: downloadFailed,
         cold_archive_pending: coldCandidates.length,
-        next_step: `请阅读 ${outPath}（重点看每条的 contact_sheet_abs 关键帧拼图与 transcript 逐字稿），按 editorial_contract 产出 summaries.json，最后执行 node "${__filename}" commit "<summaries.json>"`,
+        storage_total_label: guardRes.storage.total_label,
+        storage_max_limit_gb: guardRes.storage.max_limit_gb,
+        storage_pruned_count: guardRes.pruned_count,
+        next_step: `请阅读 ${outPath}（看 contact_sheet_abs 选封面 + 读 transcript + 提炼 top_comments 热评），按 editorial_contract（每条 key_points 开头务必带真实 [MM:SS] 时间码以驱动 2.0 放映室同步高亮！）产出 summaries.json，最后执行 node "${__filename}" commit "<summaries.json>"`,
       },
       null,
       2
@@ -753,6 +1070,7 @@ async function cmdCommit(args) {
 
   const mergedRaw = [];
   const levelCounts = { L4: 0, L3: 0, L2: 0, L1: 0 };
+  let playableVideoCount = 0;
   const cfgStore = createDatabase(DB_PATH, CONFIG_PATH);
   const preferKfCover = cfgStore.getConfig().penetration?.prefer_keyframe_cover !== false;
   cfgStore.close();
@@ -793,18 +1111,33 @@ async function cmdCommit(args) {
     if (levelCounts[finalLevel] !== undefined) levelCounts[finalLevel] += 1;
     else levelCounts.L1 += 1;
 
+    const resolvedKey = pack?.video_key || s.video_key || '';
+    // Double-insurance local playable video resolver: auto-attach cached disk MP4 even if Agent omitted local_video_path
+    let resolvedLocalVideo = pack?.local_video_path || s.local_video_path || '';
+    if (!resolvedLocalVideo && resolvedKey) {
+      const safeFolder = resolvedKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+      const diskMp4 = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
+      if (fs.existsSync(diskMp4) && fs.statSync(diskMp4).size > 10_000) {
+        resolvedLocalVideo = `/api/media/${safeFolder}/video.mp4`;
+      }
+    }
+    if (resolvedLocalVideo) playableVideoCount += 1;
+
     mergedRaw.push({
-      video_key: pack?.video_key || s.video_key,
+      video_key: resolvedKey,
       platform: pack?.platform || s.platform || 'douyin',
       video_id: pack?.video_id || s.video_id || '',
       url: pack?.url || s.url || '',
       title: cleanEditorialTitle(s.title || pack?.clean_title_hint || pack?.original_title || ''),
       author: s.author || pack?.author || '',
+      author_sec_uid: pack?.author_sec_uid || s.author_sec_uid || '',
+      author_avatar: pack?.author_avatar || s.author_avatar || '',
+      creator_zone: Boolean(pack?.creator_zone || s.creator_zone),
       published_at: s.published_at || pack?.published_at || '',
       collected_at: s.collected_at || pack?.collected_at || getBeijingDateString(),
       duration: pack?.duration || s.duration || '',
       cover_url: chosenCover,
-      local_video_path: pack?.local_video_path || s.local_video_path || '',
+      local_video_path: resolvedLocalVideo,
       source_list: pack?.source_list || s.source_list || '收藏',
       digg_count: pack?.digg_count ?? s.digg_count ?? 0,
       comment_count: pack?.comment_count ?? s.comment_count ?? 0,
@@ -824,6 +1157,8 @@ async function cmdCommit(args) {
       resources: s.resources || [],
       pitfalls: s.pitfalls || '',
       plain_explainer: s.plain_explainer || '',
+      comment_highlights: s.comment_highlights || '',
+      comments: Array.isArray(pack?.top_comments) && pack.top_comments.length > 0 ? pack.top_comments : (s.comments || []),
       extra_notes: s.extra_notes || '',
       transcript: pack?.transcript || s.transcript || '',
     });
@@ -850,7 +1185,13 @@ async function cmdCommit(args) {
   if (!isSingleIncremental) {
     const shouldArchiveRest = meta.mode === 'initial_top15' || Boolean(args['archive-rest']);
     if (shouldArchiveRest && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
-      coldArchived = store.archiveColdItems(meta.cold_archive_candidates);
+      coldArchived += store.archiveColdItems(meta.cold_archive_candidates);
+    }
+    if (Array.isArray(meta.creator_cold_archive) && meta.creator_cold_archive.length > 0) {
+      coldArchived += store.archiveColdItems(meta.creator_cold_archive);
+    }
+    if (Array.isArray(meta.creator_init_ids) && meta.creator_init_ids.length > 0) {
+      for (const cid of meta.creator_init_ids) store.markCreatorSynced(cid, true);
     }
     if (meta.mode === 'initial_top15' && items.length > 0) {
       store.saveConfig({ initial_completed: true });
@@ -867,6 +1208,7 @@ async function cmdCommit(args) {
     summaryText =
       `本次穿透成功 ${items.length} / ${targetCount} 条` +
       (failedCount > 0 ? `（失败 ${failedCount} 条）` : '') +
+      (playableVideoCount > 0 ? `｜本地可播 ${playableVideoCount} 条` : '') +
       `｜穿透等级分布：L4全息 ${levelCounts.L4} · L3音文 ${levelCounts.L3} · L2视觉 ${levelCounts.L2} · L1轻量 ${levelCounts.L1}` +
       (coldArchived > 0 ? `｜已将 ${coldArchived} 条历史未选视频归入冷库，后续仅穿透增量` : '');
 
@@ -896,6 +1238,7 @@ async function cmdCommit(args) {
     store.setSetting('last_scheduled_run_date', getBeijingDateString());
     store.setSetting('last_scheduled_run_at', finishedAt);
   }
+  const storageNow = computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store });
   store.close();
 
   const notified = await notifyLiveServer({
@@ -910,9 +1253,10 @@ async function cmdCommit(args) {
     await reportProgress({ active: false, current: 0, total: 0, stage: '', current_title: '' });
   }
 
-  const onboardingGuide = meta.mode === 'initial_top15'
-    ? '【请一并告知主人】① 建议把当前对话“置顶”，以后每晚 23:00 自动穿透战报与随时查库都在这里；② 告诉主人你已经掌握了她的视频知识库目录和完整逐字稿，随时可以直接这样问你：“我收藏的那个 XX 教程步骤再带我做一遍”、“帮我从收藏里对比一下 XX 工具”、“我想再加一个 B站/小红书 接口或改定时时间”。'
-    : '';
+  const onboardingGuide =
+    meta.mode === 'initial_top15'
+      ? `【请用自然大白话一并告知主人（绝不提 JSON/CLI/SQLite）】① 建议把当前对话“置顶”，以后每晚自动穿透战报与随时查收藏都在这里；② 本次所有新视频已压缩缓存到本地，点开卡片就能在双栏放映室里边播边看重点高亮与热评（当前软件+视频共占 ${storageNow.total_label} / ${storageNow.max_limit_gb}G 上限）；③ 告诉主人你已经接管她的视频知识库，随时可以直接这样使唤你：“帮我查之前藏的 XX 教程”、“把这个博主加进重点关注”、“把之前没缓存的旧视频也缓存成可播放”、“把每晚定时或空间上限改一下”。`
+      : `【请用简短大白话汇报】告知主人本次穿透成功条数、本地可播放条数、L4/L3/L2/L1 分布以及当前总占用（${storageNow.total_label} / ${storageNow.max_limit_gb}G）；若 plan 发现有重点博主缺主页链接，顺手自然问一下主人。`;
 
   console.log(
     JSON.stringify(
@@ -922,12 +1266,21 @@ async function cmdCommit(args) {
         mode: meta.mode || 'manual',
         success_count: items.length,
         failed_count: failedCount,
+        playable_video_count: playableVideoCount,
         inserted: importRes.inserted,
         updated: importRes.updated,
         skipped: importRes.skipped,
         cold_archived: coldArchived,
         levels: levelCounts,
         duration_sec: durationSec,
+        storage: {
+          total_label: storageNow.total_label,
+          video_label: storageNow.video_label,
+          cached_video_count: storageNow.cached_video_count,
+          max_limit_gb: storageNow.max_limit_gb,
+          crossed_threshold_gb: storageNow.crossed_threshold_gb,
+          over_limit: storageNow.over_limit,
+        },
         sse_notified: notified,
         report: summaryText,
         agent_proactive_service_hint: onboardingGuide,
@@ -939,6 +1292,222 @@ async function cmdCommit(args) {
   );
 }
 
+async function cmdCreators() {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const creators = store.listFollowedCreators();
+  store.close();
+  const missingUrl = creators.filter((c) => !c.sec_uid && !c.profile_url).map((c) => c.nickname);
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        count: creators.length,
+        creators,
+        missing_profile_url_nicknames: missingUrl,
+        agent_hint:
+          missingUrl.length > 0
+            ? `以下重点关注博主缺少主页链接，无法拉取其近 1 年历史作品：${missingUrl.join('、')}。请你用大白话问主人要一下主页分享链接后用 follow 命令补全。`
+            : '所有重点关注博主均已就绪。',
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function cmdFollow(args) {
+  const platform = String(args.platform || 'douyin').trim().toLowerCase();
+  const profileUrl = String(args.url || args['profile-url'] || '').trim();
+  let secUid = String(args['sec-uid'] || '').trim();
+  if (!secUid && profileUrl) {
+    const m = profileUrl.match(/\/user\/([A-Za-z0-9_-]{12,})/);
+    if (m) secUid = m[1];
+  }
+  const nickname = String(args.nickname || args.name || args._[1] || '').trim();
+  if (!nickname && !profileUrl && !secUid) {
+    console.log(JSON.stringify({ ok: false, error: '请提供 --nickname 或 --url' }, null, 2));
+    process.exit(1);
+  }
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const creator = store.upsertFollowedCreator({
+    platform,
+    nickname,
+    profile_url: profileUrl,
+    sec_uid: secUid,
+    initial_top_n: args['top-n'] ? Number(args['top-n']) : undefined,
+    history_days: args['history-days'] ? Number(args['history-days']) : 365,
+    recent_hours: args['recent-hours'] ? Number(args['recent-hours']) : 48,
+  });
+  store.close();
+  await notifyLiveServer({ reason: 'creator_added', creator_id: creator?.id });
+  console.log(JSON.stringify({ ok: Boolean(creator), creator }, null, 2));
+}
+
+async function cmdUnfollow(args) {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  let targetId = Number(args.id || 0);
+  if (!targetId && (args.nickname || args.name || args._[1])) {
+    const targetNick = String(args.nickname || args.name || args._[1]).trim().toLowerCase();
+    const found = store.listFollowedCreators().find((c) => c.nickname.toLowerCase() === targetNick);
+    if (found) targetId = found.id;
+  }
+  const ok = targetId > 0 ? store.removeFollowedCreator(targetId) : false;
+  store.close();
+  if (ok) await notifyLiveServer({ reason: 'creator_removed', creator_id: targetId });
+  console.log(JSON.stringify({ ok, removed_id: ok ? targetId : null }, null, 2));
+}
+
+async function cmdConfig(args) {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  if (args['set-json']) {
+    const patch = JSON.parse(String(args['set-json']));
+    const saved = store.saveConfig(patch);
+    store.close();
+    await notifyLiveServer({ reason: 'config_updated' });
+    console.log(JSON.stringify({ ok: true, config: saved }, null, 2));
+    return;
+  }
+  const cfg = store.getConfig();
+  const styleMem = store.getStyleMemory();
+  store.close();
+  console.log(JSON.stringify({ ok: true, config: cfg, style_memory: styleMem }, null, 2));
+}
+
+async function cmdStorage(args) {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  if (args.prune || args['clear-all']) {
+    const res = enforceStorageGuard({
+      appRoot: APP_ROOT,
+      dataDir: DATA_DIR,
+      mediaDir: MEDIA_DIR,
+      store,
+      clearAll: Boolean(args['clear-all']),
+    });
+    store.close();
+    if (res.pruned_count > 0) {
+      await notifyLiveServer({ reason: 'storage_pruned', pruned_count: res.pruned_count });
+    }
+    console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+    return;
+  }
+  const status = computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store });
+  store.close();
+  console.log(JSON.stringify({ ok: true, storage: status }, null, 2));
+}
+
+async function cmdCacheVideo(args) {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  fs.mkdirSync(TMP_VIDEO_DIR, { recursive: true });
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const cfg = store.getConfig();
+  const preset =
+    cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off'
+      ? cfg.storage.video_codec_preset
+      : 'h264_balanced';
+
+  const targets = [];
+  if (args.id) {
+    const ids = String(args.id).split(/[,，\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+    for (const id of ids) {
+      const it = store.getItemById(id);
+      if (it) targets.push(it);
+    }
+  } else if (args.missing) {
+    const limit = Math.max(1, Math.min(30, Number(args.limit) || 5));
+    const all = store.listItems({ status: 'all', sort: 'collected_desc' }).filter((it) => !it.is_demo && it.url);
+    for (const it of all) {
+      if (targets.length >= limit) break;
+      if (it.local_video_path) {
+        const rel = String(it.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        if (abs.startsWith(path.resolve(MEDIA_DIR)) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
+          continue;
+        }
+      }
+      if (/图文轮播|长图文|文章/.test(it.penetration_note || '')) continue;
+      targets.push(it);
+    }
+  } else {
+    store.close();
+    console.log(JSON.stringify({ ok: false, error: '请传入 --id <ID列表> 或 --missing [--limit 5]' }, null, 2));
+    process.exit(1);
+  }
+
+  const results = [];
+  let cachedOk = 0;
+  for (let i = 0; i < targets.length; i++) {
+    const item = targets[i];
+    if (i > 0) await sleep(2200 + Math.floor(Math.random() * 1800));
+    const platformId = String(item.platform || 'douyin').toLowerCase();
+    const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
+    const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
+    const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
+    const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
+    const safeFolder = String(item.video_key || `item_${item.id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    const tmpMp4 = path.join(TMP_VIDEO_DIR, `cache_cli_${item.id}_${Date.now()}.mp4`);
+    const tmpMeta = path.join(TMP_VIDEO_DIR, `cache_cli_${item.id}_${Date.now()}_meta.json`);
+
+    await reportProgress({
+      active: true,
+      current: i + 1,
+      total: targets.length,
+      stage: '正在补缓存本地可播视频（视觉无损精压）',
+      current_title: String(item.title || '').slice(0, 40),
+    });
+
+    try {
+      const dlRes = await runAdapter(
+        platformId,
+        ['--action', 'download', '--auth-file', authFile, '--video-id', videoId, '--url', item.url || '', '--out', tmpMp4, '--out-meta', tmpMeta, '--no-comments'],
+        130_000
+      );
+      if (!dlRes.ok) {
+        results.push({ id: item.id, title: item.title, ok: false, reason: dlRes.reason || dlRes.error || '下载失败' });
+        continue;
+      }
+      if (dlRes.media_kind === 'article' || dlRes.media_kind === 'image_note' || !fs.existsSync(tmpMp4)) {
+        results.push({ id: item.id, title: item.title, ok: false, skipped: true, reason: '图文/长文笔记，无需缓存视频' });
+        continue;
+      }
+      const destAbs = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
+      const comp = await compressVideoForCache(tmpMp4, destAbs, preset);
+      if (!comp.ok) {
+        results.push({ id: item.id, title: item.title, ok: false, reason: comp.error || '压制失败' });
+        continue;
+      }
+      const relUrl = `/api/media/${safeFolder}/video.mp4`;
+      store.setLocalVideoPath(item.id, relUrl);
+      cachedOk += 1;
+      results.push({
+        id: item.id,
+        title: item.title,
+        ok: true,
+        local_video_path: relUrl,
+        original_label: comp.original_label,
+        compressed_label: comp.compressed_label,
+        saved_pct: comp.saved_pct,
+      });
+    } finally {
+      try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
+      try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
+    }
+  }
+
+  const guard = enforceStorageGuard({
+    appRoot: APP_ROOT,
+    dataDir: DATA_DIR,
+    mediaDir: MEDIA_DIR,
+    store,
+    protectVideoKeys: targets.map((t) => t.video_key),
+  });
+  store.close();
+  await reportProgress({ active: false, current: 0, total: 0, stage: '', current_title: '' });
+  if (cachedOk > 0) {
+    await notifyLiveServer({ reason: 'video_cached', updated: cachedOk, touched_ids: results.filter((r) => r.ok).map((r) => r.id) });
+  }
+  console.log(JSON.stringify({ ok: true, target_count: targets.length, cached_count: cachedOk, pruned_count: guard.pruned_count, storage: guard.storage, results }, null, 2));
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
@@ -946,13 +1515,25 @@ async function main() {
   if (cmd === 'plan') return cmdPlan(args);
   if (cmd === 'prepare') return cmdPrepare(args);
   if (cmd === 'commit') return cmdCommit(args);
+  if (cmd === 'creators') return cmdCreators();
+  if (cmd === 'follow') return cmdFollow(args);
+  if (cmd === 'unfollow') return cmdUnfollow(args);
+  if (cmd === 'config') return cmdConfig(args);
+  if (cmd === 'storage') return cmdStorage(args);
+  if (cmd === 'cache-video') return cmdCacheVideo(args);
 
-  console.log(`ClipVault Unified Pipeline CLI
+  console.log(`ClipVault 2.0 Unified Pipeline & Agent Operations CLI
 用法：
-  node pipeline.mjs login   [--platform douyin]
-  node pipeline.mjs plan    [--platform douyin] [--scopes favorite,like] [--top-n 15] [--catalog-file <json>]
-  node pipeline.mjs prepare [--plan <plan.json>] [--ids key1,key2] [--mode standard|deep] [--local-map <json>]
-  node pipeline.mjs commit  <summaries.json> [--packs <packs_ready.json>] [--source agent]`);
+  node pipeline.mjs login       [--platform douyin]
+  node pipeline.mjs plan        [--platform douyin] [--scopes favorite,like] [--top-n 15] [--catalog-file <json>]
+  node pipeline.mjs prepare     [--plan <plan.json>] [--ids key1,key2] [--mode standard|deep] [--local-map <json>]
+  node pipeline.mjs commit      <summaries.json> [--packs <packs_ready.json>] [--source agent]
+  node pipeline.mjs cache-video --id <id1,id2> | --missing [--limit 5]
+  node pipeline.mjs storage     [--prune | --clear-all]
+  node pipeline.mjs creators
+  node pipeline.mjs follow      --nickname "<昵称>" [--url "<抖音主页链接>"] [--top-n 15] [--history-days 365] [--recent-hours 48]
+  node pipeline.mjs unfollow    --nickname "<昵称>" | --id <id>
+  node pipeline.mjs config      [--set-json '<配置JSON>']`);
   process.exit(1);
 }
 

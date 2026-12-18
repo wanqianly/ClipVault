@@ -6,52 +6,106 @@ import {
   Layers,
   Link2,
   Settings,
+  Sparkles,
   Star,
   Trash2,
   UserRound,
 } from 'lucide-react';
-import type { FilterState, VaultStats } from '@/lib/api';
-import { cn, getCategorySlot, PLATFORM_META, type ThemeId } from '@/lib/utils';
+import type { FilterState, StorageStatus, VaultStats } from '@/lib/api';
+import { cn, getCategorySlot, PLATFORM_META, safeMediaSrc, type ThemeId } from '@/lib/utils';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
 interface SidebarProps {
   stats: VaultStats | null;
+  storage?: StorageStatus | null;
   filters: FilterState;
   theme: ThemeId;
   onThemeChange: (t: ThemeId) => void;
   onUpdateFilters: (patch: Partial<FilterState>) => void;
+  onOpenCreatorZone: (creatorId?: number | null) => void;
+  onFollowAuthor: (authorName: string) => void;
   onOpenPlatformHub: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: 'appearance' | 'storage' | 'guide' | 'memory' | 'about') => void;
   onClearDemo: () => void;
 }
 
 export function Sidebar({
   stats,
+  storage,
   filters,
   theme,
   onThemeChange,
   onUpdateFilters,
+  onOpenCreatorZone,
+  onFollowAuthor,
   onOpenPlatformHub,
   onOpenSettings,
   onClearDemo,
 }: SidebarProps) {
+  const [sidebarMode, setSidebarMode] = React.useState<'normal' | 'all'>(() => {
+    try {
+      const saved = localStorage.getItem('clipvault-sidebar-mode');
+      if (saved === 'all' || saved === 'normal') return saved;
+    } catch {}
+    return 'normal';
+  });
+
+  const handleToggleSidebarMode = (next: 'normal' | 'all') => {
+    setSidebarMode(next);
+    try {
+      localStorage.setItem('clipvault-sidebar-mode', next);
+    } catch {}
+  };
+
   const c = stats?.counts ?? { all: 0, inbox: 0, todo: 0, done: 0, trash: 0, starred: 0, high_rating: 0, demo: 0 };
+  const followedCreators = stats?.followed_creators ?? [];
+  const followedSet = React.useMemo(
+    () => new Set(followedCreators.map((fc) => fc.nickname.toLowerCase())),
+    [followedCreators]
+  );
 
-  const queues = [
-    { id: 'all', label: '全部有效收藏', count: c.all, icon: <Layers className="w-3.5 h-3.5" />, color: 'var(--cv-ink-muted)' },
-    { id: 'inbox', label: '待检阅', count: c.inbox, icon: <Inbox className="w-3.5 h-3.5" />, color: 'var(--cv-accent)' },
-    { id: 'todo', label: '待实操', count: c.todo, icon: <Clock className="w-3.5 h-3.5" />, color: 'var(--cv-todo)' },
-    { id: 'done', label: '已吸收', count: c.done, icon: <CheckCircle2 className="w-3.5 h-3.5" />, color: 'var(--cv-done)' },
-    { id: 'starred', label: '标星精选', count: c.starred, icon: <Star className="w-3.5 h-3.5" />, color: '#D97706' },
-    { id: 'trash', label: '低质 / 回收站', count: c.trash, icon: <Trash2 className="w-3.5 h-3.5" />, color: 'var(--cv-danger)' },
+  const allQueues = [
+    { id: 'all', label: '全部有效收藏', count: c.all, icon: <Layers className="w-3.5 h-3.5" />, color: 'var(--cv-ink-muted)', core: true },
+    { id: 'inbox', label: '待检阅', count: c.inbox, icon: <Inbox className="w-3.5 h-3.5" />, color: 'var(--cv-accent)', core: true },
+    { id: 'todo', label: '待实操', count: c.todo, icon: <Clock className="w-3.5 h-3.5" />, color: 'var(--cv-todo)', core: false },
+    { id: 'done', label: '已吸收', count: c.done, icon: <CheckCircle2 className="w-3.5 h-3.5" />, color: 'var(--cv-done)', core: false },
+    { id: 'starred', label: '标星精选', count: c.starred, icon: <Star className="w-3.5 h-3.5" />, color: '#D97706', core: true },
+    { id: 'trash', label: '低质 / 回收站', count: c.trash, icon: <Trash2 className="w-3.5 h-3.5" />, color: 'var(--cv-danger)', core: false },
   ];
+  const visibleQueues = sidebarMode === 'all'
+    ? allQueues
+    : allQueues.filter((q) => q.core || filters.status === q.id);
 
-  const platforms = [
+  const allPlatforms = [
     { id: 'all', label: '全部平台', count: c.all },
     { id: 'douyin', label: PLATFORM_META.douyin.label, count: stats?.platforms?.douyin ?? 0 },
     { id: 'bilibili', label: PLATFORM_META.bilibili.short, count: stats?.platforms?.bilibili ?? 0 },
     { id: 'xiaohongshu', label: PLATFORM_META.xiaohongshu.label, count: stats?.platforms?.xiaohongshu ?? 0 },
   ];
+  const nonZeroPlatformsCount = allPlatforms.slice(1).filter((p) => p.count > 0).length;
+  const showPlatformsSection = sidebarMode === 'all' || nonZeroPlatformsCount > 1 || filters.platform !== 'all';
+
+  const allCategories = stats?.categories ?? [];
+  const visibleCategories = React.useMemo(() => {
+    if (sidebarMode === 'all') return allCategories;
+    const top = allCategories.slice(0, 4);
+    if (filters.category !== 'all' && !top.some((cat) => cat.name === filters.category)) {
+      const picked = allCategories.find((cat) => cat.name === filters.category);
+      if (picked) return [...top, picked];
+    }
+    return top;
+  }, [sidebarMode, allCategories, filters.category]);
+
+  const allAuthors = stats?.authors ?? [];
+  const visibleAuthors = React.useMemo(() => {
+    if (sidebarMode === 'all') return allAuthors.slice(0, 8);
+    const top = allAuthors.slice(0, 3);
+    if (filters.author !== 'all' && !top.some((a) => a.name === filters.author)) {
+      const picked = allAuthors.find((a) => a.name === filters.author);
+      if (picked) return [...top, picked];
+    }
+    return top;
+  }, [sidebarMode, allAuthors, filters.author]);
 
   return (
     <aside
@@ -78,12 +132,91 @@ export function Sidebar({
 
       {/* Scrollable Nav */}
       <div className="cv-scroller flex-1 min-h-0 overflow-y-auto px-2.5 py-3 space-y-4">
+        {/* VIP Creator Zone Featured Entry (iOS Stacked Deck Stage) */}
+        <button
+          type="button"
+          onClick={() => onOpenCreatorZone(null)}
+          className="cv-prism-rim group w-full p-2.5 rounded-[12px] border border-[var(--cv-accent)]/35 bg-gradient-to-br from-[var(--cv-accent-soft)] to-[var(--cv-surface)] hover:border-[var(--cv-accent)] text-left transition-all cursor-pointer shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--cv-ink)]">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
+              <span>重点博主专区</span>
+            </span>
+            <span className="font-mono-num text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] font-semibold">
+              {stats?.creator_zone_count ?? 0}
+            </span>
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--cv-ink-2)] truncate">
+              {followedCreators.length > 0
+                ? `已追更 ${followedCreators.length} 位 · 堆叠滑览`
+                : '近1年15精品+48h新作'}
+            </span>
+            {followedCreators.length > 0 && (
+              <span className="flex -space-x-1.5 shrink-0">
+                {followedCreators.slice(0, 3).map((fc) =>
+                  fc.avatar_url ? (
+                    <img
+                      key={fc.id}
+                      src={safeMediaSrc(fc.avatar_url)}
+                      alt=""
+                      className="w-4 h-4 rounded-full object-cover border border-[var(--cv-surface)]"
+                    />
+                  ) : (
+                    <span
+                      key={fc.id}
+                      className="w-4 h-4 rounded-full bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] text-[9px] font-bold flex items-center justify-center border border-[var(--cv-surface)]"
+                    >
+                      {fc.nickname.slice(0, 1)}
+                    </span>
+                  )
+                )}
+              </span>
+            )}
+          </div>
+        </button>
+
+        {/* Same-Spot Density Toggle: 平常（精简聚焦） / 全部（完整展开） */}
+        <div
+          role="group"
+          aria-label="侧栏显示密度"
+          className="grid grid-cols-2 p-0.5 rounded-[9px] bg-[var(--cv-inset)] border border-[var(--cv-border)]"
+        >
+          <button
+            type="button"
+            onClick={() => handleToggleSidebarMode('normal')}
+            aria-pressed={sidebarMode === 'normal'}
+            className={cn(
+              'h-7 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer',
+              sidebarMode === 'normal'
+                ? 'bg-[var(--cv-surface-elevated)] text-[var(--cv-ink)] font-semibold shadow-xs'
+                : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
+            )}
+          >
+            平常
+          </button>
+          <button
+            type="button"
+            onClick={() => handleToggleSidebarMode('all')}
+            aria-pressed={sidebarMode === 'all'}
+            className={cn(
+              'h-7 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer',
+              sidebarMode === 'all'
+                ? 'bg-[var(--cv-surface-elevated)] text-[var(--cv-ink)] font-semibold shadow-xs'
+                : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
+            )}
+          >
+            全部
+          </button>
+        </div>
+
         {/* Work Queues */}
         <nav aria-label="阅览队列" className="space-y-0.5">
-          <div className="px-2.5 pb-1.5 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
+          <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
             阅览队列
           </div>
-          {queues.map((q) => {
+          {visibleQueues.map((q) => {
             const active = filters.status === q.id;
             return (
               <button
@@ -109,43 +242,54 @@ export function Sidebar({
           })}
         </nav>
 
-        {/* Video Platforms */}
-        <section aria-label="视频平台" className="space-y-1">
-          <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-            来源平台
-          </div>
-          <div className="grid grid-cols-2 gap-1 px-1">
-            {platforms.map((p) => {
-              const active = filters.platform === p.id;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => onUpdateFilters({ platform: p.id })}
-                  className={cn(
-                    'flex items-center justify-between px-2.5 py-1.5 rounded-[8px] text-[12px] border transition-all cursor-pointer',
-                    active
-                      ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)] text-[var(--cv-accent)] font-semibold'
-                      : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
-                  )}
-                >
-                  <span className="truncate">{p.label}</span>
-                  <span className="tabular-nums text-[11px] opacity-75">{p.count}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        {/* Video Platforms (Hidden in 平常 mode when only 1 platform has items) */}
+        {showPlatformsSection && (
+          <section aria-label="视频平台" className="space-y-1">
+            <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
+              来源平台
+            </div>
+            <div className="grid grid-cols-2 gap-1 px-1">
+              {allPlatforms.map((p) => {
+                const active = filters.platform === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => onUpdateFilters({ platform: p.id })}
+                    className={cn(
+                      'flex items-center justify-between px-2.5 py-1.5 rounded-[8px] text-[12px] border transition-all cursor-pointer',
+                      active
+                        ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)] text-[var(--cv-accent)] font-semibold'
+                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
+                    )}
+                  >
+                    <span className="truncate">{p.label}</span>
+                    <span className="tabular-nums text-[11px] opacity-75">{p.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Mineral Topic Domains */}
         <section aria-label="主题领域" className="space-y-0.5">
-          <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-            主题领域
+          <div className="px-2.5 pb-1 flex items-center justify-between text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
+            <span>主题领域</span>
+            {sidebarMode === 'normal' && allCategories.length > visibleCategories.length && (
+              <button
+                type="button"
+                onClick={() => handleToggleSidebarMode('all')}
+                className="text-[10.5px] font-medium tracking-normal normal-case text-[var(--cv-accent)] hover:underline cursor-pointer"
+              >
+                +{allCategories.length - visibleCategories.length} 项
+              </button>
+            )}
           </div>
-          {!stats?.categories?.length ? (
+          {!allCategories.length ? (
             <div className="px-2.5 py-1 text-[12px] text-[var(--cv-ink-muted)]">入库后自动归类</div>
           ) : (
-            stats.categories.map((cat) => {
+            visibleCategories.map((cat) => {
               const active = filters.category === cat.name;
               return (
                 <button
@@ -177,41 +321,76 @@ export function Sidebar({
 
         {/* High-Signal Creators */}
         <section aria-label="宝藏博主" className="space-y-0.5">
-          <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-            宝藏博主
+          <div className="px-2.5 pb-1 flex items-center justify-between text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
+            <span>宝藏博主</span>
+            {sidebarMode === 'normal' && allAuthors.length > visibleAuthors.length && (
+              <button
+                type="button"
+                onClick={() => handleToggleSidebarMode('all')}
+                className="text-[10.5px] font-medium tracking-normal normal-case text-[var(--cv-accent)] hover:underline cursor-pointer"
+              >
+                全部
+              </button>
+            )}
           </div>
-          {!stats?.authors?.length ? (
+          {!allAuthors.length ? (
             <div className="px-2.5 py-1 text-[12px] text-[var(--cv-ink-muted)]">暂无博主聚合</div>
           ) : (
-            stats.authors.slice(0, 6).map((a) => {
+            visibleAuthors.map((a) => {
               const active = filters.author === a.name;
+              const isFollowed = followedSet.has(a.name.toLowerCase());
               return (
-                <button
+                <div
                   key={a.name}
-                  type="button"
-                  onClick={() => onUpdateFilters({ author: active ? 'all' : a.name })}
                   className={cn(
-                    'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] text-[12.5px] border transition-all cursor-pointer',
+                    'group w-full flex items-center justify-between gap-1 px-2 py-1 rounded-[8px] text-[12.5px] border transition-all',
                     active
                       ? 'bg-[var(--cv-surface-elevated)] border-[var(--cv-border)] text-[var(--cv-ink)] font-semibold'
                       : 'border-transparent text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]'
                   )}
                 >
-                  <span className="flex items-center gap-1.5 min-w-0">
-                    <UserRound className="w-3.5 h-3.5 shrink-0 opacity-60" />
-                    <span className="truncate">{a.name}</span>
-                  </span>
-                  <span className="tabular-nums text-[11px] text-[var(--cv-ink-muted)] shrink-0">
-                    {a.avg_rating ? `★${a.avg_rating} · ` : ''}{a.count}
-                  </span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateFilters({ author: active ? 'all' : a.name })}
+                    className="flex-1 flex items-center justify-between gap-2 min-w-0 py-0.5 text-left cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <UserRound className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                      <span className="truncate">{a.name}</span>
+                    </span>
+                    <span className="tabular-nums text-[11px] text-[var(--cv-ink-muted)] shrink-0">
+                      {a.avg_rating ? `★${a.avg_rating} · ` : ''}{a.count}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isFollowed) {
+                        const found = followedCreators.find((fc) => fc.nickname.toLowerCase() === a.name.toLowerCase());
+                        onOpenCreatorZone(found?.id ?? null);
+                      } else {
+                        onFollowAuthor(a.name);
+                      }
+                    }}
+                    title={isFollowed ? `已重点关注 @${a.name}（点击进入博主专区）` : `将 @${a.name} 设为重点关注博主`}
+                    className={cn(
+                      'p-1 rounded-md cursor-pointer shrink-0 transition-opacity',
+                      isFollowed
+                        ? 'text-amber-500 opacity-100'
+                        : 'text-[var(--cv-ink-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-[var(--cv-accent)]'
+                    )}
+                  >
+                    <Star className={cn('w-3.5 h-3.5', isFollowed && 'fill-amber-500')} />
+                  </button>
+                </div>
               );
             })
           )}
         </section>
 
-        {/* Tags Cloud (Flex Wrap per ui-ux-pro-max Chip Collection Reflow) */}
-        {Boolean(stats?.tags?.length) && (
+        {/* Tags Cloud (Expanded in 全部 mode or when a tag filter is active) */}
+        {(sidebarMode === 'all' || filters.tag !== 'all') && Boolean(stats?.tags?.length) && (
           <section aria-label="高频标签" className="space-y-1.5">
             <div className="px-2.5 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
               高频标签
@@ -240,7 +419,7 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Sidebar Footer: Demo banner + Platform Hub + 3-Theme Switcher */}
+      {/* Sidebar Footer: Demo banner + Optional Strategy Button + 3-Theme Switcher */}
       <footer className="p-2.5 border-t border-[var(--cv-border)] space-y-2 shrink-0">
         {c.demo > 0 && (
           <div className="flex items-center justify-between px-2.5 py-1.5 rounded-[8px] bg-[var(--cv-todo-soft)] text-[var(--cv-todo)] text-[11.5px] font-semibold">
@@ -255,33 +434,45 @@ export function Sidebar({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={onOpenPlatformHub}
-          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:bg-[var(--cv-hover)] text-[12px] text-[var(--cv-ink)] transition-colors cursor-pointer"
-        >
-          <span className="flex items-center gap-2 font-medium">
-            <Link2 className="w-3.5 h-3.5 text-[var(--cv-done)]" />
-            <span>穿透策略与战报</span>
-          </span>
-          <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--cv-done-soft)] text-[var(--cv-done)] font-semibold">
-            L1-L4
-          </span>
-        </button>
+        {sidebarMode === 'all' && (
+          <button
+            type="button"
+            onClick={onOpenPlatformHub}
+            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:bg-[var(--cv-hover)] text-[12px] text-[var(--cv-ink)] transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2 font-medium">
+              <Link2 className="w-3.5 h-3.5 text-[var(--cv-done)]" />
+              <span>穿透策略与战报</span>
+            </span>
+            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--cv-done-soft)] text-[var(--cv-done)] font-semibold">
+              L1-L4
+            </span>
+          </button>
+        )}
 
         <ThemeSwitcher theme={theme} onChange={onThemeChange} compact />
 
         <button
           type="button"
-          onClick={onOpenSettings}
-          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-inset)] hover:bg-[var(--cv-hover)] text-[12px] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] transition-colors cursor-pointer"
+          onClick={() => onOpenSettings(storage?.over_limit || (storage?.crossed_threshold_gb || 0) > 0 ? 'storage' : 'appearance')}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-inset)] hover:bg-[var(--cv-hover)] text-[12px] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] transition-colors cursor-pointer"
         >
-          <span className="flex items-center gap-2 font-medium">
+          <span className="flex items-center gap-2 font-medium shrink-0">
             <Settings className="w-3.5 h-3.5" />
-            <span>设置与指南</span>
+            <span>设置与存储</span>
           </span>
-          <span className="font-mono-num text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
-            v1.0.2
+          <span
+            title={storage ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G` : 'ClipVault v2.0.0'}
+            className={cn(
+              'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
+              storage?.over_limit
+                ? 'bg-[var(--cv-danger-soft)] border-[var(--cv-danger)]/40 text-[var(--cv-danger)] font-bold'
+                : (storage?.crossed_threshold_gb || 0) > 0
+                  ? 'bg-[var(--cv-todo-soft)] border-[var(--cv-todo)]/40 text-[var(--cv-todo)] font-semibold'
+                  : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
+            )}
+          >
+            {storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.0'}
           </span>
         </button>
       </footer>

@@ -77,6 +77,117 @@ def has_login_cookie(cookies: list) -> bool:
     return bool(names & {"sessionid", "sessionid_ss", "sid_tt", "uid_tt", "passport_csrf_token"})
 
 
+def extract_article_text(aweme: dict) -> str:
+    """解析抖音长文帖（aweme_type == 163）的 article_info.article_content 正文。"""
+    art = aweme.get("article_info")
+    if not isinstance(art, dict):
+        return ""
+    raw_content = art.get("article_content")
+    texts: list[str] = []
+    if isinstance(raw_content, str) and raw_content.strip():
+        try:
+            parsed = json.loads(raw_content)
+            if isinstance(parsed, dict):
+                for k in ("title", "article_title", "long_article_abstract", "abstract", "content", "body"):
+                    val = parsed.get(k)
+                    if isinstance(val, str) and val.strip():
+                        texts.append(val.strip())
+                for list_key in ("paragraphs", "blocks", "sections", "content_list"):
+                    arr = parsed.get(list_key)
+                    if isinstance(arr, list):
+                        for blk in arr:
+                            if isinstance(blk, str) and blk.strip():
+                                texts.append(blk.strip())
+                            elif isinstance(blk, dict):
+                                t = blk.get("text") or blk.get("content") or ""
+                                if isinstance(t, str) and t.strip():
+                                    texts.append(t.strip())
+        except Exception:
+            texts.append(raw_content.strip())
+    for k in ("title", "abstract", "desc"):
+        v = art.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in texts:
+            texts.append(v.strip())
+    seen = set()
+    uniq = []
+    for t in texts:
+        if t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    return "\n\n".join(uniq).strip()
+
+
+def extract_image_urls(aweme: dict) -> list[str]:
+    """提取图文轮播笔记（aweme_type == 68）或长文配图的高清图片地址列表。"""
+    urls: list[str] = []
+    for key in ("images", "image_infos", "image_list", "original_images"):
+        arr = aweme.get(key)
+        if not isinstance(arr, list):
+            continue
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            cand_list = (
+                item.get("url_list")
+                or (item.get("display_image") or {}).get("url_list")
+                or item.get("download_url_list")
+                or []
+            )
+            for u in cand_list:
+                if isinstance(u, str) and u.startswith("http") and u not in urls:
+                    urls.append(u)
+                    break
+    return urls[:15]
+
+
+def extract_top_comments(raw_comments: list, author_sec_uid: str = "", limit: int = 15) -> list[dict]:
+    """提炼高价值评论区信息：优先保留作者置顶、作者本人回复、以及高赞社区热评。"""
+    if not isinstance(raw_comments, list):
+        return []
+    seen_ids = set()
+    parsed = []
+    for c in raw_comments:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("cid") or "")
+        if cid and cid in seen_ids:
+            continue
+        if cid:
+            seen_ids.add(cid)
+        text = (c.get("text") or "").strip()
+        if not text:
+            continue
+        user_obj = c.get("user") or {}
+        u_sec = str(user_obj.get("sec_uid") or "")
+        is_author = bool(author_sec_uid and u_sec and u_sec == author_sec_uid)
+        is_pinned = bool(c.get("stick_position") or c.get("is_top") or c.get("label_text") == "置顶")
+        digg = int(c.get("digg_count") or 0)
+        entry = {
+            "user": (user_obj.get("nickname") or "匿名用户").strip()[:32],
+            "text": text[:360],
+            "digg_count": digg,
+            "is_author": is_author,
+            "is_pinned": is_pinned,
+        }
+        replies = c.get("reply_comment") or []
+        if isinstance(replies, list):
+            for rep in replies[:2]:
+                if not isinstance(rep, dict):
+                    continue
+                r_txt = (rep.get("text") or "").strip()
+                if not r_txt:
+                    continue
+                ru = rep.get("user") or {}
+                r_is_author = bool(author_sec_uid and str(ru.get("sec_uid") or "") == author_sec_uid)
+                if r_is_author or int(rep.get("digg_count") or 0) >= 10:
+                    entry["author_reply"] = f"{(ru.get('nickname') or '作者').strip()}: {r_txt[:240]}"
+                    break
+        parsed.append(entry)
+
+    parsed.sort(key=lambda x: (1 if x["is_pinned"] else 0, 1 if x["is_author"] else 0, x["digg_count"]), reverse=True)
+    return parsed[:limit]
+
+
 def extract_aweme_entry(aweme: dict, source_label: str) -> dict | None:
     vid = str(aweme.get("aweme_id") or "").strip()
     if not vid:
@@ -84,6 +195,7 @@ def extract_aweme_entry(aweme: dict, source_label: str) -> dict | None:
     author = aweme.get("author") or {}
     stats = aweme.get("statistics") or {}
     video = aweme.get("video") or {}
+    aweme_type = int(aweme.get("aweme_type") or 0)
 
     cover_url = ""
     for k in ("origin_cover", "cover", "dynamic_cover"):
@@ -91,30 +203,52 @@ def extract_aweme_entry(aweme: dict, source_label: str) -> dict | None:
         if urls:
             cover_url = urls[0]
             break
-    if not cover_url:
-        images = aweme.get("images") or []
-        if images and isinstance(images[0], dict):
-            urls = images[0].get("url_list") or []
-            if urls:
-                cover_url = urls[0]
+    image_urls = extract_image_urls(aweme)
+    if not cover_url and image_urls:
+        cover_url = image_urls[0]
 
+    article_text = extract_article_text(aweme)
+    is_article = aweme_type == 163 or len(article_text) >= 30
+    is_image_note = (aweme_type == 68 or (len(image_urls) > 0 and not (video.get("width") and video.get("height")))) and not is_article
+    media_kind = "article" if is_article else ("image_note" if is_image_note else "video")
+
+    # 绝不把图文/长文的背景音乐 MP3 误当作视频流！
     stream_url = ""
-    play_urls = (video.get("play_addr") or {}).get("url_list") or []
-    if play_urls:
-        stream_url = play_urls[0]
+    if media_kind == "video":
+        for addr_key in ("play_addr_h264", "play_addr"):
+            play_urls = (video.get(addr_key) or {}).get("url_list") or []
+            for u in play_urls:
+                if isinstance(u, str) and u.startswith("http") and "tos-cn-ve-2774" not in u:
+                    stream_url = u
+                    break
+            if stream_url:
+                break
+
+    avatar_urls = (author.get("avatar_thumb") or author.get("avatar_medium") or {}).get("url_list") or []
+    author_avatar = avatar_urls[0] if avatar_urls else ""
+
+    raw_desc = (aweme.get("desc") or "").strip()
+    preview_title = (aweme.get("preview_title") or aweme.get("item_title") or "").strip()
+    title = preview_title if (preview_title and len(re.sub(r"#[^\s#]+", "", raw_desc).strip()) < 6) else (raw_desc or preview_title)
 
     duration_ms = video.get("duration") or aweme.get("duration") or 0
     return {
         "platform": "douyin",
         "video_id": vid,
         "url": f"https://www.douyin.com/video/{vid}",
-        "title": (aweme.get("desc") or "").strip(),
+        "title": title,
         "author": (author.get("nickname") or "").strip(),
+        "author_sec_uid": str(author.get("sec_uid") or "").strip(),
+        "author_avatar": author_avatar,
+        "aweme_type": aweme_type,
+        "media_kind": media_kind,
         "published_at": aweme.get("create_time") or "",
-        "duration": duration_ms,
+        "duration": duration_ms if media_kind == "video" else 0,
         "digg_count": int(stats.get("digg_count") or 0),
         "comment_count": int(stats.get("comment_count") or 0),
         "cover_url": cover_url,
+        "image_urls": image_urls,
+        "article_text": article_text,
         "source_list": source_label,
         "stream_url": stream_url,
     }
@@ -459,7 +593,7 @@ def download_stream_http(stream_url: str, out_path: Path, cookie_header: str = "
         },
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(req, timeout=45) as resp, open(out_path, "wb") as f:
+    with urllib.request.urlopen(req, timeout=90) as resp, open(out_path, "wb") as f:
         total = 0
         while True:
             chunk = resp.read(65536)
@@ -472,16 +606,218 @@ def download_stream_http(stream_url: str, out_path: Path, cookie_header: str = "
     return total
 
 
-async def do_download(auth_file: Path, video_id: str, url: str, out_path: Path, stream_url: str = ""):
+def download_image_slides(image_urls: list[str], slides_dir: Path, cookie_header: str = "") -> list[str]:
+    slides_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[str] = []
+    for idx, u in enumerate(image_urls[:15], start=1):
+        out_img = slides_dir / f"slide_{idx:02d}.jpg"
+        try:
+            sz = download_stream_http(u, out_img, cookie_header)
+            if sz > 1500:
+                saved.append(str(out_img))
+            else:
+                out_img.unlink(missing_ok=True)
+        except Exception:
+            out_img.unlink(missing_ok=True)
+    return saved
+
+
+async def do_creator_catalog(auth_file: Path, creator_url: str = "", sec_uid: str = "", max_items: int = 120, max_scrolls: int = 12):
+    """使用已登录抖音账号抓取重点关注博主的主页信息与历史/最新作品列表。"""
+    cookies = load_cookies(auth_file)
+    if not cookies or not has_login_cookie(cookies):
+        emit({"ok": False, "platform": "douyin", "status": "auth_missing", "reason": "请先扫码登录抖音", "items": []})
+        return
+
+    target_url = creator_url.strip()
+    if not target_url and sec_uid.strip():
+        target_url = f"https://www.douyin.com/user/{sec_uid.strip()}"
+    if not target_url:
+        emit({"ok": False, "platform": "douyin", "status": "bad_args", "reason": "请提供 --creator-url 或 --sec-uid", "items": []})
+        return
+
+    from playwright.async_api import async_playwright
+
+    api_hits = 0
+    has_more = True
+    captcha_hit = False
+    auth_expired = False
+
+    async def attempt(headless: bool):
+        """Run one profile scan.
+
+        Douyin frequently serves a blank shell (risk-control) to headless browsers, so the
+        caller retries with a visible window before declaring the profile empty.
+        """
+        creator_info: dict = {"sec_uid": sec_uid.strip(), "nickname": "", "avatar_url": "", "signature": "", "follower_count": 0, "aweme_count": 0, "profile_url": target_url}
+        merged: dict[str, dict] = {}
+        hits = 0
+        more = True
+        captcha = False
+        expired = False
+
+        async with async_playwright() as p:
+            browser = await launch_browser_with_fallback(p, headless=headless)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
+            await context.add_cookies(cookies)
+            page = await context.new_page()
+
+            async def on_resp(resp):
+                nonlocal hits, more, expired
+                u = resp.url
+                if "/aweme/v1/web/user/profile/other/" in u:
+                    try:
+                        d = await resp.json()
+                        user = d.get("user") or {}
+                        if user.get("sec_uid"):
+                            creator_info["sec_uid"] = str(user.get("sec_uid") or "")
+                            creator_info["profile_url"] = f"https://www.douyin.com/user/{creator_info['sec_uid']}"
+                        if user.get("nickname"):
+                            creator_info["nickname"] = str(user.get("nickname") or "").strip()
+                        av = (user.get("avatar_larger") or user.get("avatar_medium") or user.get("avatar_thumb") or {}).get("url_list") or []
+                        if av:
+                            creator_info["avatar_url"] = av[0]
+                        creator_info["signature"] = str(user.get("signature") or "").strip()[:200]
+                        creator_info["follower_count"] = int(user.get("follower_count") or user.get("mplatform_followers_count") or 0)
+                        creator_info["aweme_count"] = int(user.get("aweme_count") or 0)
+                    except Exception:
+                        pass
+                elif "/aweme/v1/web/aweme/post/" in u:
+                    try:
+                        d = await resp.json()
+                        if d.get("status_code") in (8, 2151, 10000):
+                            expired = True
+                            return
+                        hits += 1
+                        if d.get("status_code", 0) == 0 and "has_more" in d and d.get("has_more") in (0, False):
+                            more = False
+                        for aw in (d.get("aweme_list") or []):
+                            entry = extract_aweme_entry(aw, "关注博主")
+                            if not entry:
+                                continue
+                            if not creator_info["nickname"] and entry.get("author"):
+                                creator_info["nickname"] = entry["author"]
+                            if not creator_info["sec_uid"] and entry.get("author_sec_uid"):
+                                creator_info["sec_uid"] = entry["author_sec_uid"]
+                                creator_info["profile_url"] = f"https://www.douyin.com/user/{creator_info['sec_uid']}"
+                            if not creator_info["avatar_url"] and entry.get("author_avatar"):
+                                creator_info["avatar_url"] = entry["author_avatar"]
+                            merged[entry["video_id"]] = entry
+                    except Exception:
+                        pass
+
+            page.on("response", on_resp)
+            try:
+                await page.goto(target_url, wait_until="commit", timeout=45000)
+                for sec in range(45):
+                    await asyncio.sleep(1.0)
+                    if captcha or expired:
+                        break
+                    if hits > 0:
+                        await asyncio.sleep(2.4)
+                        break
+                    if sec % 3 == 2:
+                        try:
+                            body_text = await page.inner_text("body")
+                        except Exception:
+                            body_text = ""
+                        if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
+                            captcha = True
+                            break
+                        if sec >= 15 and "私密账号" in body_text:
+                            break
+
+                if not captcha and not expired and hits > 0 and more:
+                    prev_cnt = len(merged)
+                    stagnant = 0
+                    try:
+                        await page.mouse.move(680, 520)
+                    except Exception:
+                        pass
+                    for _ in range(max_scrolls):
+                        if captcha or expired or not more or len(merged) >= max_items:
+                            break
+                        await page.mouse.wheel(0, random.randint(1500, 2300))
+                        try:
+                            await page.evaluate("window.scrollBy(0, 1800)")
+                        except Exception:
+                            pass
+                        await asyncio.sleep(random.uniform(2.0, 3.2))
+                        if len(merged) == prev_cnt:
+                            stagnant += 1
+                            if stagnant >= 3:
+                                break
+                        else:
+                            stagnant = 0
+                            prev_cnt = len(merged)
+            finally:
+                await browser.close()
+
+        return {
+            "creator_info": creator_info,
+            "merged": merged,
+            "hits": hits,
+            "more": more,
+            "captcha": captcha,
+            "expired": expired,
+        }
+
+    results = []
+    for headless_mode in (True, False):
+        try:
+            res = await attempt(headless_mode)
+        except Exception as e:
+            if headless_mode is False:
+                emit({"ok": False, "platform": "douyin", "status": "creator_error", "reason": str(e)[:180], "creator": {}, "items": []})
+                return
+            continue
+        results.append(res)
+        if res["hits"] > 0 or res["captcha"] or res["expired"]:
+            break
+
+    final = results[-1] if results else {"creator_info": {"sec_uid": sec_uid.strip(), "nickname": "", "avatar_url": "", "signature": "", "follower_count": 0, "aweme_count": 0, "profile_url": target_url}, "merged": {}, "hits": 0, "more": True, "captcha": False, "expired": False}
+    creator_info = final["creator_info"]
+    merged = final["merged"]
+    api_hits = final["hits"]
+    captcha_hit = final["captcha"]
+    auth_expired = final["expired"]
+
+    items = list(merged.values())[:max_items]
+    if captcha_hit:
+        emit({"ok": False, "platform": "douyin", "status": "captcha_blocked", "reason": "访问博主主页触发安全验证，已熔断停止", "creator": creator_info, "items": items})
+    elif auth_expired and not items:
+        emit({"ok": False, "platform": "douyin", "status": "auth_expired", "reason": "抖音登录已过期，请重新扫码登录", "creator": creator_info, "items": []})
+    elif not items and api_hits == 0:
+        emit({"ok": False, "platform": "douyin", "status": "creator_empty", "reason": "未能拉取到该博主公开作品（可能为私密账号、链接无效或网络超时）", "creator": creator_info, "items": []})
+    else:
+        emit({"ok": True, "platform": "douyin", "status": "ok", "creator": creator_info, "count": len(items), "items": items})
+
+
+async def do_download(
+    auth_file: Path,
+    video_id: str,
+    url: str,
+    out_path: Path,
+    stream_url: str = "",
+    with_comments: bool = True,
+    slides_dir: Path | None = None,
+    out_meta: Path | None = None,
+):
     cookies = load_cookies(auth_file)
     cookie_header = "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("name"))
 
-    # Fast path: use captured stream URL directly if present
-    if stream_url:
+    def write_meta(meta: dict):
+        if out_meta:
+            out_meta.parent.mkdir(parents=True, exist_ok=True)
+            out_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Fast path only when comments are explicitly skipped AND stream_url is a real video (not BGM mp3)
+    if stream_url and not with_comments and "tos-cn-ve-2774" not in stream_url:
         try:
             sz = download_stream_http(stream_url, out_path, cookie_header)
             if sz > 10_000:
-                emit({"ok": True, "path": str(out_path), "size_bytes": sz, "via": "direct_stream"})
+                write_meta({"media_kind": "video", "comments": [], "article_text": "", "image_paths": []})
+                emit({"ok": True, "media_kind": "video", "path": str(out_path), "size_bytes": sz, "via": "direct_stream", "comments_count": 0})
                 return
         except Exception:
             out_path.unlink(missing_ok=True)
@@ -489,80 +825,211 @@ async def do_download(auth_file: Path, video_id: str, url: str, out_path: Path, 
     from playwright.async_api import async_playwright
 
     target_url = url or f"https://www.douyin.com/video/{video_id}"
+    detail_urls: list[str] = []  # ONLY trusted video URLs from THIS exact aweme_detail
     found_urls: list[str] = []
-    is_image_note = False
+    detail_obj: dict = {}
+    raw_comments: list = []
+    captcha_hit = False
 
     async with async_playwright() as p:
         browser = await launch_browser_with_fallback(p, headless=True)
-        context = await browser.new_context(user_agent=USER_AGENT)
+        context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
         if cookies:
             await context.add_cookies(cookies)
         page = await context.new_page()
 
         async def on_resp(resp):
-            nonlocal is_image_note
             u = resp.url
             ct = resp.headers.get("content-type", "")
             if "/aweme/v1/web/aweme/detail/" in u:
                 try:
                     data = await resp.json()
                     detail = data.get("aweme_detail") or {}
-                    if detail.get("aweme_type") == 68 or (detail.get("images") and not (detail.get("video") or {}).get("play_addr", {}).get("url_list")):
-                        is_image_note = True
-                    urls = (detail.get("video") or {}).get("play_addr", {}).get("url_list") or []
-                    found_urls.extend(urls)
+                    d_vid = str(detail.get("aweme_id") or "")
+                    if detail and (not video_id or not d_vid or d_vid == str(video_id)):
+                        detail_obj.update(detail)
+                        vid_obj = detail.get("video") or {}
+                        for addr_key in ("play_addr_h264", "play_addr"):
+                            urls = (vid_obj.get(addr_key) or {}).get("url_list") or []
+                            for vu in urls:
+                                if isinstance(vu, str) and vu.startswith("http") and "tos-cn-ve-2774" not in vu and vu not in detail_urls:
+                                    detail_urls.append(vu)
+                except Exception:
+                    pass
+            elif "/aweme/v1/web/comment/list/" in u:
+                try:
+                    if not video_id or f"aweme_id={video_id}" in u:
+                        data = await resp.json()
+                        cmts = data.get("comments") or []
+                        if isinstance(cmts, list):
+                            raw_comments.extend(cmts)
                 except Exception:
                     pass
             elif "video/mp4" in ct or ("douyinvod.com" in u and "mime_type=video_mp4" in u):
-                found_urls.append(u)
+                if u not in found_urls:
+                    found_urls.append(u)
 
         page.on("response", on_resp)
         try:
-            await page.goto(target_url, wait_until="commit", timeout=40000)
-            for _ in range(24):
+            await page.goto(target_url, wait_until="commit", timeout=45000)
+            detail_arrived_sec = -1
+            for sec in range(42):
                 await asyncio.sleep(1.0)
-                if found_urls or is_image_note:
-                    await asyncio.sleep(1.0)
+                has_detail = bool(detail_obj)
+                if has_detail and detail_arrived_sec < 0:
+                    detail_arrived_sec = sec
+                has_cmts = (not with_comments) or len(raw_comments) > 0
+                if has_detail and has_cmts:
+                    await asyncio.sleep(1.2)
                     break
-            if not found_urls and not is_image_note:
+                if has_detail and with_comments and int((detail_obj.get("statistics") or {}).get("comment_count") or 0) == 0:
+                    break
+                # 详情到达后再多等最多 7 秒让评论接口返回（避免 20s 详情到达时立刻 break 漏掉 22s 才回的评论）
+                if detail_arrived_sec >= 0 and (sec - detail_arrived_sec) >= 7:
+                    break
+                if sec % 4 == 3:
+                    try:
+                        txt = await page.inner_text("body")
+                        if "验证" in txt and ("滑块" in txt or "拖动" in txt):
+                            captcha_hit = True
+                            break
+                    except Exception:
+                        pass
+            # 如果是长文帖且接口只返回截断摘要，再顺手从已渲染页面提取完整长文正文
+            if detail_obj and int(detail_obj.get("aweme_type") or 0) == 163:
+                try:
+                    dom_article = await page.evaluate(
+                        """() => {
+                        const nodes = Array.from(document.querySelectorAll('article, [class*="article"], [class*="long-text"], [class*="note"]'));
+                        const texts = nodes.map(n => (n.innerText || '').trim()).filter(t => t.length > 120);
+                        texts.sort((a, b) => b.length - a.length);
+                        return texts[0] || '';
+                    }"""
+                    )
+                    if dom_article and len(dom_article) > len(extract_article_text(detail_obj)):
+                        detail_obj["_dom_article_text"] = dom_article[:12000]
+                except Exception:
+                    pass
+            if not detail_urls and not found_urls and not detail_obj:
                 try:
                     src_val = await page.evaluate("() => document.querySelector('video source, video')?.src || ''")
-                    if src_val and src_val.startswith("http"):
+                    if src_val and src_val.startswith("http") and "tos-cn-ve-2774" not in src_val:
                         found_urls.append(src_val)
                 except Exception:
                     pass
         except Exception as e:
             await browser.close()
+            if stream_url and "tos-cn-ve-2774" not in stream_url:
+                try:
+                    sz = download_stream_http(stream_url, out_path, cookie_header)
+                    if sz > 10_000:
+                        write_meta({"media_kind": "video", "comments": [], "article_text": "", "image_paths": []})
+                        emit({"ok": True, "media_kind": "video", "path": str(out_path), "size_bytes": sz, "via": "direct_stream_fallback", "comments_count": 0})
+                        return
+                except Exception:
+                    out_path.unlink(missing_ok=True)
             emit({"ok": False, "status": "video_unavailable", "reason": f"打开视频页失败: {str(e)[:120]}"})
             return
         await browser.close()
 
-    for candidate in found_urls:
+    if captcha_hit and not detail_obj and not detail_urls:
+        emit({"ok": False, "status": "captcha_blocked", "reason": "打开视频详情触发抖音安全验证，已熔断停止"})
+        return
+
+    au = detail_obj.get("author") or {}
+    author_sec_uid = str(au.get("sec_uid") or "").strip()
+    av_urls = (au.get("avatar_thumb") or au.get("avatar_medium") or {}).get("url_list") or []
+    author_avatar = av_urls[0] if av_urls else ""
+    top_comments = extract_top_comments(raw_comments, author_sec_uid=author_sec_uid, limit=15)
+
+    aweme_type = int(detail_obj.get("aweme_type") or 0)
+    article_text = detail_obj.get("_dom_article_text") or extract_article_text(detail_obj)
+    image_urls = extract_image_urls(detail_obj)
+    cover_urls = ((detail_obj.get("video") or {}).get("origin_cover") or (detail_obj.get("video") or {}).get("cover") or {}).get("url_list") or []
+
+    is_article = aweme_type == 163 or len(article_text) >= 30
+    is_image_note = (aweme_type == 68 or (len(image_urls) > 0 and not detail_urls)) and not is_article
+
+    if is_article:
+        slide_targets = image_urls or (cover_urls[:1] if cover_urls else [])
+        saved_imgs = download_image_slides(slide_targets, slides_dir or (out_path.parent / f"{out_path.stem}_slides"), cookie_header) if slide_targets else []
+        meta = {
+            "media_kind": "article",
+            "article_text": article_text,
+            "image_paths": saved_imgs,
+            "comments": top_comments,
+            "author_sec_uid": author_sec_uid,
+            "author_avatar": author_avatar,
+        }
+        write_meta(meta)
+        emit({"ok": True, "media_kind": "article", "path": "", "article_chars": len(article_text), "slides_count": len(saved_imgs), "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "article_detail"})
+        return
+
+    if is_image_note:
+        saved_imgs = download_image_slides(image_urls, slides_dir or (out_path.parent / f"{out_path.stem}_slides"), cookie_header)
+        if saved_imgs:
+            meta = {
+                "media_kind": "image_note",
+                "article_text": article_text,
+                "image_paths": saved_imgs,
+                "comments": top_comments,
+                "author_sec_uid": author_sec_uid,
+                "author_avatar": author_avatar,
+            }
+            write_meta(meta)
+            emit({"ok": True, "media_kind": "image_note", "path": "", "slides_count": len(saved_imgs), "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "image_slides"})
+            return
+
+    # Strictly prefer THIS video's detail_urls, then catalog stream_url, and only last sniffed found_urls
+    candidates: list[str] = []
+    for u in detail_urls:
+        if u not in candidates:
+            candidates.append(u)
+    if stream_url and "tos-cn-ve-2774" not in stream_url and stream_url not in candidates:
+        candidates.append(stream_url)
+    for u in found_urls:
+        if u not in candidates:
+            candidates.append(u)
+
+    for candidate in candidates:
         try:
             sz = download_stream_http(candidate, out_path, cookie_header)
             if sz > 10_000:
-                emit({"ok": True, "path": str(out_path), "size_bytes": sz, "via": "page_intercept"})
+                meta = {
+                    "media_kind": "video",
+                    "article_text": article_text,
+                    "image_paths": [],
+                    "comments": top_comments,
+                    "author_sec_uid": author_sec_uid,
+                    "author_avatar": author_avatar,
+                }
+                write_meta(meta)
+                emit({"ok": True, "media_kind": "video", "path": str(out_path), "size_bytes": sz, "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "page_intercept"})
                 return
         except Exception:
             out_path.unlink(missing_ok=True)
 
-    if is_image_note:
-        emit({"ok": False, "status": "image_note_no_video", "reason": "该条为抖音图文轮播笔记（无视频流），已诚实降级为 L1 元数据穿透"})
-    else:
-        emit({"ok": False, "status": "video_unavailable", "reason": "视频可能已删除、设为私密或受地区/防盗链限制，建议降级为 L1 元数据穿透"})
+    if top_comments or author_sec_uid:
+        write_meta({"media_kind": "unavailable", "article_text": article_text, "image_paths": [], "comments": top_comments, "author_sec_uid": author_sec_uid, "author_avatar": author_avatar})
+    emit({"ok": False, "status": "video_unavailable", "comments_count": len(top_comments), "reason": "视频可能已删除、设为私密或受地区/防盗链限制，建议降级为 L1 元数据穿透"})
 
 
 def main():
     parser = argparse.ArgumentParser(description="ClipVault Douyin Adapter")
-    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "download"])
+    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "download"])
     parser.add_argument("--auth-file", required=True)
     parser.add_argument("--scopes", default="favorite,like")
     parser.add_argument("--max-items", type=int, default=300)
     parser.add_argument("--max-scrolls", type=int, default=20)
+    parser.add_argument("--creator-url", default="")
+    parser.add_argument("--sec-uid", default="")
     parser.add_argument("--video-id", default="")
     parser.add_argument("--url", default="")
     parser.add_argument("--stream-url", default="")
     parser.add_argument("--out", default="")
+    parser.add_argument("--slides-dir", default="")
+    parser.add_argument("--out-meta", default="")
+    parser.add_argument("--no-comments", action="store_true")
     args = parser.parse_args()
 
     auth_file = Path(args.auth_file)
@@ -573,11 +1040,24 @@ def main():
     elif args.action == "catalog":
         scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
         asyncio.run(do_catalog(auth_file, scopes, args.max_items, args.max_scrolls))
+    elif args.action == "creator-catalog":
+        asyncio.run(do_creator_catalog(auth_file, args.creator_url, args.sec_uid, args.max_items, args.max_scrolls))
     elif args.action == "download":
         if not args.out:
             emit({"ok": False, "status": "bad_args", "reason": "缺少 --out 路径"})
             sys.exit(2)
-        asyncio.run(do_download(auth_file, args.video_id, args.url, Path(args.out), args.stream_url))
+        asyncio.run(
+            do_download(
+                auth_file,
+                args.video_id,
+                args.url,
+                Path(args.out),
+                args.stream_url,
+                with_comments=not args.no_comments,
+                slides_dir=Path(args.slides_dir) if args.slides_dir else None,
+                out_meta=Path(args.out_meta) if args.out_meta else None,
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ import {
   ExternalLink,
   Heart,
   Image as ImageIcon,
+  MessageSquare,
+  Play,
   Star,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -63,6 +65,14 @@ export function VideoCard({
   const likesStr = formatCompactNum(item.digg_count);
   const pMeta = PENETRATION_META[item.penetration_level] || PENETRATION_META.L1;
   const frameCount = item.keyframes?.length || 0;
+  const capturedCommentCount = item.comments?.length || 0;
+  const isPlayable = Boolean(item.local_video_path);
+  const rawDate = item.collected_at || item.published_at || '';
+  const compactDate = React.useMemo(() => {
+    if (!rawDate) return '';
+    const yr = String(new Date().getFullYear());
+    return rawDate.startsWith(`${yr}-`) ? rawDate.slice(5) : rawDate.slice(2);
+  }, [rawDate]);
 
   const doneSteps = item.checklist_done.filter((i) => i >= 0 && i < item.steps.length).length;
   const stepPct = item.steps.length > 0 ? Math.round((doneSteps / item.steps.length) * 100) : 0;
@@ -94,25 +104,22 @@ export function VideoCard({
 
   return (
     <motion.article
-      layout
-      initial={{ opacity: 0, y: 14, scale: 0.985 }}
+      initial={{ opacity: 0, y: 10 }}
       animate={{
         opacity: 1,
         y: 0,
-        scale: 1,
         boxShadow: isFreshArrival
           ? '0 0 0 2px var(--cv-accent), 0 18px 36px -12px rgb(0 113 227 / 0.28)'
           : undefined,
       }}
-      exit={{ opacity: 0, scale: 0.96 }}
-      whileHover={{ y: -5 }}
+      whileHover={{ y: -4 }}
       whileTap={{ scale: 0.99 }}
       transition={{
         type: 'spring',
-        stiffness: 380,
-        damping: 30,
-        mass: 0.82,
-        opacity: { duration: 0.22, delay: Math.min(index, 12) * 0.025 },
+        stiffness: 420,
+        damping: 32,
+        mass: 0.8,
+        opacity: { duration: 0.16, delay: Math.min(index, 8) * 0.018 },
       }}
       data-cat={item.category}
       data-cat-slot={catSlot}
@@ -142,7 +149,7 @@ export function VideoCard({
             <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
               <span
                 className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold shadow-sm backdrop-blur-md border border-white/20 shrink-0"
-                style={{ backgroundColor: 'color-mix(in srgb, var(--pigment) 88%, transparent)', color: 'var(--pigment-ink)' }}
+                style={{ backgroundColor: 'color-mix(in oklab, var(--pigment) 88%, transparent)', color: 'var(--pigment-ink)' }}
               >
                 {item.category}
               </span>
@@ -168,15 +175,42 @@ export function VideoCard({
             </motion.button>
           </div>
 
+          {/* Subtle hover play cue when locally cached video is ready for instant cinema playback */}
+          {isPlayable && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+              <span className="w-11 h-11 rounded-full bg-black/58 text-white border border-white/25 backdrop-blur-md flex items-center justify-center shadow-lg">
+                <Play className="w-4.5 h-4.5 fill-current ml-0.5" />
+              </span>
+            </div>
+          )}
+
           <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between text-[11px] text-white/95 tabular-nums">
             <div className="flex items-center gap-1.5">
               <span className="px-2 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 font-medium">
                 {typeLabel}
               </span>
+              {isPlayable && (
+                <span
+                  title="已视觉无损缓存本地，点开即可直接秒播"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-emerald-500/82 backdrop-blur-md border border-white/20 text-[10px] font-semibold text-white shadow-xs"
+                >
+                  <Play className="w-2.5 h-2.5 fill-current" />
+                  <span>可播</span>
+                </span>
+              )}
               {frameCount > 0 && (
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 text-[10.5px] text-white/90">
                   <ImageIcon className="w-3 h-3 opacity-85" />
                   {frameCount}
+                </span>
+              )}
+              {(capturedCommentCount > 0 || item.comment_highlights) && (
+                <span
+                  title="已抓取评论区热评与补充"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 text-[10.5px] text-white/90"
+                >
+                  <MessageSquare className="w-3 h-3 opacity-85" />
+                  {capturedCommentCount > 0 ? capturedCommentCount : '热评'}
                 </span>
               )}
             </div>
@@ -273,13 +307,23 @@ export function VideoCard({
           <div
             className="relative px-3.5 py-2.5 rounded-[10px] border border-[var(--cv-border)]/70"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--pigment) 6%, var(--cv-inset))',
+              backgroundColor: 'color-mix(in oklab, var(--pigment) 6%, var(--cv-inset))',
               borderLeft: '3px solid var(--pigment)',
             }}
           >
             <p className="m-0 text-[13.5px] font-medium leading-[1.55] text-[var(--cv-ink)] line-clamp-2">
               {item.tldr}
             </p>
+          </div>
+        )}
+
+        {/* Search Match Snippet when matched inside body/transcript/keyframes */}
+        {item.match_snippet && (
+          <div className="px-2.5 py-1.5 rounded-[8px] border border-[var(--cv-accent)]/25 bg-[var(--cv-accent-soft)]/55 text-[11.5px] text-[var(--cv-ink-2)] leading-snug">
+            <span className="font-semibold text-[var(--cv-accent)] mr-1.5">
+              {item.match_reason || '正文提及'}：
+            </span>
+            <span className="line-clamp-2">{item.match_snippet}</span>
           </div>
         )}
 
@@ -329,9 +373,9 @@ export function VideoCard({
         )}
       </div>
 
-      {/* Crisp Single-Line Card Footer */}
-      <footer className="px-4 py-2.5 border-t border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--cv-ink-muted)]">
-        <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap overflow-hidden tabular-nums">
+      {/* Crisp Single-Line Card Footer (Generous room for full @author name + compact actions) */}
+      <footer className="px-3.5 py-2.5 border-t border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--cv-ink-muted)]">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1 whitespace-nowrap overflow-hidden tabular-nums">
           {item.author ? (
             <button
               type="button"
@@ -339,7 +383,7 @@ export function VideoCard({
                 e.stopPropagation();
                 onFilterAuthor(item.author);
               }}
-              className="font-semibold text-[var(--cv-ink-2)] hover:text-[var(--pigment)] hover:underline truncate max-w-[112px] cursor-pointer"
+              className="font-semibold text-[var(--cv-ink-2)] hover:text-[var(--pigment)] hover:underline truncate max-w-[136px] cursor-pointer"
               title={`只看 @${item.author}`}
             >
               @{item.author}
@@ -349,15 +393,21 @@ export function VideoCard({
           )}
           {likesStr && (
             <>
-              <span>·</span>
-              <span className="inline-flex items-center gap-0.5">
+              <span className="opacity-50">·</span>
+              <span className="inline-flex items-center gap-0.5 shrink-0">
                 <Heart className="w-3 h-3 opacity-70" />
                 {likesStr}
               </span>
             </>
           )}
-          <span>·</span>
-          <span>{item.collected_at || item.published_at}</span>
+          {compactDate && (
+            <>
+              <span className="opacity-50">·</span>
+              <span className="font-mono-num shrink-0" title={rawDate}>
+                {compactDate}
+              </span>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">
@@ -369,10 +419,10 @@ export function VideoCard({
                 onQuickStatus(item.id, 'todo');
               }}
               title="加入待实操"
-              className="h-6 px-2 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-todo)] hover:text-[var(--cv-todo)] inline-flex items-center gap-1 text-[11px] cursor-pointer"
+              aria-label="加入待实操"
+              className="h-6 w-6 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-todo)] hover:text-[var(--cv-todo)] inline-flex items-center justify-center cursor-pointer"
             >
               <Clock className="w-3 h-3" />
-              <span>实操</span>
             </button>
           )}
           <button
@@ -381,6 +431,7 @@ export function VideoCard({
               e.stopPropagation();
               onQuickStatus(item.id, item.status === 'done' ? 'inbox' : 'done');
             }}
+            title={item.status === 'done' ? '恢复到待检阅' : '标记为已吸收'}
             className="h-6 px-2 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-done)] hover:text-[var(--cv-done)] inline-flex items-center gap-1 text-[11px] cursor-pointer"
           >
             <CheckCircle2 className="w-3 h-3" />

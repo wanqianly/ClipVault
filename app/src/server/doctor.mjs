@@ -155,6 +155,11 @@ function main() {
   if (!ffmpeg.ok) fixes.push('安装 FFmpeg（如 winget install Gyan.FFmpeg）并加入 PATH');
   if (!uiBuilt) fixes.push('ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install && npm run build:ui');
 
+  const resolveDoc = (localRel, repoRel) => {
+    const a = path.resolve(APP_ROOT, localRel);
+    return fs.existsSync(a) ? a : path.resolve(APP_ROOT, repoRel);
+  };
+
   const report = {
     ok: readyForPenetration,
     app_root: APP_ROOT,
@@ -168,6 +173,9 @@ function main() {
     schedule_cli: path.join(__dirname, 'schedule.mjs'),
     search_cli: path.join(__dirname, 'search-cli.mjs'),
     mcp_server: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
+    agent_bootstrap: resolveDoc('docs/AGENT_BOOTSTRAP.md', '../AGENT_BOOTSTRAP.md'),
+    agent_operations: resolveDoc('docs/AGENT_OPERATIONS.md', '../docs/AGENT_OPERATIONS.md'),
+    editorial_spec: resolveDoc('docs/CARD_EDITORIAL_SPEC.md', '../docs/CARD_EDITORIAL_SPEC.md'),
     adapter_spec: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
     installed_adapters: adapters,
     node: { ok: true, version: process.version },

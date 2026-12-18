@@ -11,8 +11,15 @@
   --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
   --font-sans: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --in-oklab: ;
 
   color-scheme: light dark;
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+  }
 }
 
 /* ---------- Theme 1: Archival Warm Paper (Default Deep-Reading) ---------- */
@@ -303,15 +310,37 @@ body,
   background:
     repeating-linear-gradient(
       -45deg,
-      color-mix(in srgb, var(--pigment) 5%, transparent) 0 1px,
+      color-mix(in oklab, var(--pigment) 6%, transparent) 0 1px,
       transparent 1px 11px
     ),
-    linear-gradient(135deg, var(--pigment-soft) 0%, color-mix(in srgb, var(--cv-surface) 90%, var(--pigment-soft)) 100%);
+    linear-gradient(135deg var(--in-oklab), var(--pigment-soft) 0%, color-mix(in oklab, var(--cv-surface) 90%, var(--pigment-soft)) 100%);
 }
 
-/* Pointer-following radial specular card sheen */
+/* Pointer-following radial specular & subtle prismatic rim sheen (100% original MIT CSS) */
 .cv-specular-card {
   position: relative;
+}
+.cv-specular-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  padding: 1px;
+  opacity: 0;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in oklab, #38BDF8 55%, var(--cv-accent)),
+    color-mix(in oklab, #A78BFA 42%, transparent) 45%,
+    transparent 72%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  transition: opacity 220ms ease-out;
+}
+.cv-specular-card:hover::before {
+  opacity: 0.85;
 }
 .cv-specular-card::after {
   content: "";
@@ -320,11 +349,60 @@ body,
   pointer-events: none;
   border-radius: inherit;
   opacity: 0;
-  background: radial-gradient(340px circle at var(--mx, 50%) var(--my, 0%), color-mix(in srgb, var(--pigment, var(--cv-accent)) 11%, transparent), transparent 62%);
-  transition: opacity 220ms ease;
+  background: radial-gradient(340px circle at var(--mx, 50%) var(--my, 0%), color-mix(in oklab, var(--pigment, var(--cv-accent)) 11%, transparent), transparent 64%);
+  transition: opacity 220ms ease-out;
 }
 .cv-specular-card:hover::after {
   opacity: 1;
+}
+
+/* Prismatic focus halo for top search bar & featured VIP button */
+.cv-prism-search {
+  transition: box-shadow 200ms ease-out;
+}
+.cv-prism-search:focus-within {
+  box-shadow:
+    0 0 0 2px color-mix(in oklab, var(--cv-accent) 26%, transparent),
+    0 4px 18px -6px color-mix(in oklab, #38BDF8 34%, var(--cv-accent));
+}
+.cv-prism-rim {
+  position: relative;
+}
+.cv-prism-rim:hover {
+  box-shadow:
+    0 6px 22px -10px color-mix(in oklab, #38BDF8 36%, var(--cv-accent)),
+    inset 0 1px 0 rgb(255 255 255 / 0.45);
+}
+
+/* Natural tactile press & layered hover states for buttons */
+:where(button):not(:disabled) {
+  transition: transform 140ms ease-out, box-shadow 160ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, opacity 160ms ease-out;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :where(button):not(:disabled):active {
+    transform: scale(0.975);
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* iOS App-Switcher Stacked Deck Shadows (Razor-sharp 2D active card + layered soft depth shadows) */
+.cv-deck-card-active {
+  box-shadow:
+    0 2px 6px rgb(0 0 0 / 0.14),
+    0 22px 54px -16px rgb(0 0 0 / 0.34),
+    0 42px 86px -26px color-mix(in oklab, var(--cv-accent) 24%, rgb(0 0 0 / 0.28)),
+    inset 0 1px 0 rgb(255 255 255 / 0.34);
+}
+.cv-deck-card-stack {
+  box-shadow:
+    0 6px 24px -8px rgb(0 0 0 / 0.28),
+    inset 0 1px 0 rgb(255 255 255 / 0.16);
 }
 
 /* Scrollbars (Standard + Legacy WebKit fallback per modern-web-guidance) */
@@ -332,6 +410,24 @@ body,
   scrollbar-width: thin;
   scrollbar-color: var(--cv-scroll-thumb) var(--cv-scroll-track);
   scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+/* Modal scroll containment & accessible non-color tab selection indicator */
+.cv-dialog-contain {
+  overscroll-behavior: contain;
+}
+
+.cv-studio-tab {
+  position: relative;
+}
+.cv-studio-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 18%;
+  inset-block-end: 0;
+  border-block-end: 2.5px solid var(--cv-accent);
+  border-radius: 999px;
 }
 
 @supports not (scrollbar-color: auto) {
