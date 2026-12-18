@@ -52,7 +52,7 @@ function resolvePaths() {
     ? path.join(process.resourcesPath, 'backend')
     : path.resolve(__dirname, '../..');
 
-  // Portable-first data dir so external Agents can always find clipvault.config.json & clipvault.db predictably
+  // Portable-first data dir: honor PORTABLE_EXECUTABLE_DIR so Portable.exe never loses data inside %TEMP%!
   const cliDataArg = process.argv.find((a) => a.startsWith('--data-dir='));
   let dataDir;
   if (cliDataArg && cliDataArg.slice('--data-dir='.length).trim()) {
@@ -62,7 +62,7 @@ function resolvePaths() {
   } else if (!isPackaged) {
     dataDir = path.join(appRoot, 'data');
   } else {
-    const exeDir = path.dirname(process.execPath);
+    const exeDir = process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(process.execPath);
     const pointerFile = path.join(exeDir, 'data-dir.txt');
     const portableDir = path.join(exeDir, 'data');
     const portableFlag = path.join(exeDir, 'portable.flag');
@@ -97,6 +97,31 @@ function resolvePaths() {
 const PATHS = resolvePaths();
 fs.mkdirSync(PATHS.dataDir, { recursive: true });
 fs.mkdirSync(PATHS.authDir, { recursive: true });
+
+// Publish unified active runtime pointer so external Agent CLIs (even from a separate git clone) auto-align to the exact same DB & Cookies!
+if (!process.env.CLIPVAULT_DATA_DIR) {
+  try {
+    const ptrDir = path.join(process.env.APPDATA || app.getPath('userData'), 'clipvault');
+    fs.mkdirSync(ptrDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ptrDir, 'active_runtime.json'),
+      JSON.stringify(
+        {
+          app_root: PATHS.appRoot,
+          data_dir: PATHS.dataDir,
+          db_path: path.join(PATHS.dataDir, 'clipvault.db'),
+          config_path: path.join(PATHS.dataDir, 'clipvault.config.json'),
+          port: PORT,
+          is_packaged: PATHS.isPackaged,
+          updated_at: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  } catch {}
+}
 
 function httpGetJson(urlPath, timeoutMs = 1500) {
   return new Promise((resolve) => {

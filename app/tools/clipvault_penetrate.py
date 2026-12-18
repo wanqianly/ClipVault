@@ -384,7 +384,7 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
             str(wav_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=300)
         if res.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size < 1600:
             return {"transcript": "", "language": "", "device": "", "error": "无可用人声音轨"}
 

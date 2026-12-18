@@ -4,12 +4,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDatabase } from './db.mjs';
 import { parseClipInput } from './parser.mjs';
+import { resolveRuntimePaths } from './paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '../..');
-const DATA_DIR = process.env.CLIPVAULT_DATA_DIR || path.join(APP_ROOT, 'data');
-const DB_PATH = process.env.CLIPVAULT_DB || path.join(DATA_DIR, 'clipvault.db');
+const RUNTIME = resolveRuntimePaths(APP_ROOT);
+const DATA_DIR = RUNTIME.dataDir;
+const DB_PATH = RUNTIME.dbPath;
 const PORT = Number(process.env.CLIPVAULT_PORT || 4688);
 
 async function readStdin() {

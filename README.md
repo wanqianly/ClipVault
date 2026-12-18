@@ -40,24 +40,29 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 
 ---
 
-## 快速开始（给任意 AI Agent 发一句话）
+## 快速开始（2 种方式，1 分钟上手）
 
-直接把仓库链接发给你常用的 AI Agent（如豆包等）：
-> **「帮我部署 ClipVault（`https://github.com/wanqianly/ClipVault`）：先读根目录的 `AGENT_BOOTSTRAP.md` 和 `docs/CARD_EDITORIAL_SPEC.md`，自检环境、启动桌面端、等我扫码登录抖音后穿透最有价值的 Top 15 视频并汇报穿透成功数与 L1–L4 等级，设好每晚 23:00 定时增量，完成后告诉我以后怎么在置顶对话里使唤你。」**
+### 方式一：普通用户最省事（推荐 · 免 `git clone`、免 `npm install`）
+1. 在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 下载并安装 **`ClipVault-Setup-1.0.1.exe`**（或绿色便携版 **`ClipVault-1.0.1-Portable.exe`**），双击打开；
+2. 直接把下面这句话发给你常用的 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot 等）：
+> **「我已经打开了本地 ClipVault（`https://github.com/wanqianly/ClipVault`）：请先读取 `http://127.0.0.1:4688/api/health` 与仓库里的 `AGENT_BOOTSTRAP.md` / `docs/CARD_EDITORIAL_SPEC.md`，自检 Python 依赖、等我扫码登录抖音后穿透最有价值的 Top 15 视频并汇报穿透成功数与 L1–L4 等级，设好每晚 23:00 定时增量，完成后告诉我以后怎么在置顶对话里使唤你。」**
 
-也可以在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 直接下载 Windows 安装版（`ClipVault-Setup-1.0.0.exe`）或绿色单文件便携版（`ClipVault-1.0.0-Portable.exe`）。
-
-### 开发者本地运行与打包
+### 方式二：开发者源码运行与打包
 
 ```bash
 cd app
-npm install
+
+# 仅本地运行与穿透（跳过 120MB Electron 二进制下载，3 秒装完）：
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install
 npm run build:ui
 
-# 1. 环境自检（检查 FFmpeg / Python / OpenCV / Pillow / faster-whisper / Playwright）
+# 安装本地穿透 Python 依赖（Windows 自带 Edge 自动兼容，通常免下 Chromium）：
+pip install -r requirements.txt
+
+# 1. 环境自检（检查 FFmpeg / Python / 浏览器内核 / 登录态）
 npm run doctor
 
-# 2. 启动桌面应用（开发态）
+# 2. 启动桌面应用（开发态，需完整安装 Electron 时直接运行 npm install）
 npm run desktop
 
 # 3. 打包 Windows 原生安装包（NSIS）与单文件绿色便携版（Portable）

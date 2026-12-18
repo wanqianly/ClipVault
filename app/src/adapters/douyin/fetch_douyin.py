@@ -36,6 +36,27 @@ def emit(obj: dict):
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
+async def launch_browser_with_fallback(playwright_obj, headless: bool = True):
+    """
+    启动浏览器（自动多级兜底）：
+    1. 优先尝试 Playwright 自带 Chromium
+    2. 未下载 Chromium 内核时，自动无缝回退使用 Windows 10/11 原生自带 Microsoft Edge (msedge)
+    3. 再次回退系统 Chrome (chrome)
+    """
+    last_err = None
+    for kwargs in (
+        {"headless": headless},
+        {"headless": headless, "channel": "msedge"},
+        {"headless": headless, "channel": "chrome"},
+    ):
+        try:
+            return await playwright_obj.chromium.launch(**kwargs)
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"未找到可用浏览器内核（可运行 python -m playwright install chromium）: {last_err}")
+
+
 def load_cookies(auth_file: Path) -> list:
     if not auth_file.exists():
         return []
@@ -97,7 +118,7 @@ async def do_login(auth_file: Path, wait_sec: int = 180):
 
     auth_file.parent.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
+        browser = await launch_browser_with_fallback(p, headless=False)
         context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 860})
         page = await context.new_page()
         await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=35000)
@@ -132,7 +153,7 @@ async def do_check_auth(auth_file: Path):
     from playwright.async_api import async_playwright
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await launch_browser_with_fallback(p, headless=True)
         context = await browser.new_context(user_agent=USER_AGENT)
         await context.add_cookies(cookies)
         page = await context.new_page()
@@ -192,7 +213,7 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 200, m
     auth_expired = False
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await launch_browser_with_fallback(p, headless=True)
         context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
         await context.add_cookies(cookies)
         page = await context.new_page()
@@ -320,21 +341,26 @@ async def do_download(auth_file: Path, video_id: str, url: str, out_path: Path, 
 
     target_url = url or f"https://www.douyin.com/video/{video_id}"
     found_urls: list[str] = []
+    is_image_note = False
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await launch_browser_with_fallback(p, headless=True)
         context = await browser.new_context(user_agent=USER_AGENT)
         if cookies:
             await context.add_cookies(cookies)
         page = await context.new_page()
 
         async def on_resp(resp):
+            nonlocal is_image_note
             u = resp.url
             ct = resp.headers.get("content-type", "")
             if "/aweme/v1/web/aweme/detail/" in u:
                 try:
                     data = await resp.json()
-                    urls = ((data.get("aweme_detail") or {}).get("video") or {}).get("play_addr", {}).get("url_list") or []
+                    detail = data.get("aweme_detail") or {}
+                    if detail.get("aweme_type") == 68 or (detail.get("images") and not (detail.get("video") or {}).get("play_addr", {}).get("url_list")):
+                        is_image_note = True
+                    urls = (detail.get("video") or {}).get("play_addr", {}).get("url_list") or []
                     found_urls.extend(urls)
                 except Exception:
                     pass
@@ -364,7 +390,10 @@ async def do_download(auth_file: Path, video_id: str, url: str, out_path: Path, 
         except Exception:
             out_path.unlink(missing_ok=True)
 
-    emit({"ok": False, "status": "video_unavailable", "reason": "视频可能已删除、设为私密或受地区/防盗链限制，建议降级为 L1 元数据穿透"})
+    if is_image_note:
+        emit({"ok": False, "status": "image_note_no_video", "reason": "该条为抖音图文轮播笔记（无视频流），已诚实降级为 L1 元数据穿透"})
+    else:
+        emit({"ok": False, "status": "video_unavailable", "reason": "视频可能已删除、设为私密或受地区/防盗链限制，建议降级为 L1 元数据穿透"})
 
 
 def main():

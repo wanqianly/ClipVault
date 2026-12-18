@@ -5,16 +5,24 @@
 
 ---
 
-## 第 1 步：环境自检与依赖补齐
+## 第 1 步：智能发现本地安装 & 环境自检（极速零冗余）
 
-进入项目的 `app/` 目录运行自检：
+**先检查主人是否已经下载并打开了 ClipVault 桌面版（最省事，可免 `git clone` 和 `npm install`！）**：
+1. 尝试访问 `GET http://127.0.0.1:4688/api/health`（或检查 `%APPDATA%\clipvault\active_runtime.json`）：
+   - **若桌面端已安装运行**：直接从返回 JSON 中读取 `doctor_cli`、`pipeline_cli`、`search_cli`、`mcp_server`、`data_dir` 全部绝对路径，**无需重复 `git clone` 或 `npm install`**！
+   - **若尚未安装桌面端（纯源码克隆路线）**：进入克隆目录的 `app/`，执行：
+     ```bash
+     # 若只需本地运行与穿透，可跳过 120MB Electron 下载（3 秒装完）：
+     ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install && npm run build:ui
+     ```
+2. 运行环境自检：
 ```bash
-node src/server/doctor.mjs --json
+node "<doctor_cli路径或src/server/doctor.mjs>" --json
 ```
-- 检查 `ok`、`ffmpeg.ok`、`missing_pip_packages`、`installed_adapters`、`auth`：
-  - 若缺 Python 包，安装缺失包（缺 Chromium 内核再执行 `python -m playwright install chromium`）；
-  - 若前端尚未构建（`dist/renderer/index.html` 不存在），执行 `npm install && npm run build:ui`；
-  - 若 `release/win-unpacked/ClipVault.exe` 存在且桌面端未运行，可提示主人双击桌面 `ClipVault` 打开，或帮主人拉起桌面端。
+- 检查 `ok`、`ffmpeg.ok`、`browser.ok`、`missing_pip_packages`、`installed_adapters`、`auth`：
+  - 若 `missing_pip_packages` 非空，直接执行 `pip install -r "<backend>/requirements.txt"`；
+  - 若 `browser.ok` 为 `false`（Windows 10/11 默认自动兼容自带 Microsoft Edge，通常无需额外下载 150MB Chromium），再执行 `python -m playwright install chromium`；
+  - 若桌面端尚未启动且源码已构建，运行 `node launcher.mjs` 或提示主人双击桌面 `ClipVault` 打开。
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "clipvault",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": false,
   "description": "ClipVault — Cross-platform short-video bookmark curation & AI agent scheduled digest studio for Windows",
   "author": "ClipVault Contributors",
@@ -49,6 +49,10 @@
       {
         "from": "tools",
         "to": "backend/tools"
+      },
+      {
+        "from": "requirements.txt",
+        "to": "backend/requirements.txt"
       },
       {
         "from": "../docs/CARD_EDITORIAL_SPEC.md",

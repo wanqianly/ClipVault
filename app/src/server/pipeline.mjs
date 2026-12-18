@@ -26,16 +26,18 @@ import {
   parseClipInput,
 } from './parser.mjs';
 import { getAdapter, runAdapter } from '../adapters/registry.mjs';
+import { resolvePythonBin, resolveRuntimePaths } from './paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '../..');
-const DATA_DIR = process.env.CLIPVAULT_DATA_DIR || path.join(APP_ROOT, 'data');
-const DB_PATH = process.env.CLIPVAULT_DB || path.join(DATA_DIR, 'clipvault.db');
-const CONFIG_PATH = path.join(DATA_DIR, 'clipvault.config.json');
-const MEDIA_DIR = path.join(DATA_DIR, 'media');
-const AUTH_DIR = path.join(DATA_DIR, 'auth');
-const WORK_DIR = path.join(DATA_DIR, 'work');
+const RUNTIME = resolveRuntimePaths(APP_ROOT);
+const DATA_DIR = RUNTIME.dataDir;
+const DB_PATH = RUNTIME.dbPath;
+const CONFIG_PATH = RUNTIME.configPath;
+const MEDIA_DIR = RUNTIME.mediaDir;
+const AUTH_DIR = RUNTIME.authDir;
+const WORK_DIR = RUNTIME.workDir;
 const TMP_VIDEO_DIR = path.join(WORK_DIR, 'tmp_videos');
 const PENETRATE_PY = path.join(APP_ROOT, 'tools', 'clipvault_penetrate.py');
 const PORT = Number(process.env.CLIPVAULT_PORT || 4688);
@@ -178,11 +180,12 @@ function cleanEditorialTitle(raw) {
   return s || String(raw || '').trim();
 }
 
-function runPythonPenetrate(pyArgs, timeoutMs = 300_000) {
+function runPythonPenetrate(pyArgs, timeoutMs = 900_000) {
+  const py = resolvePythonBin();
   return new Promise((resolve) => {
     execFile(
-      'python',
-      [PENETRATE_PY, ...pyArgs],
+      py.bin,
+      [...py.prefixArgs, PENETRATE_PY, ...pyArgs],
       {
         cwd: APP_ROOT,
         encoding: 'utf8',
@@ -577,7 +580,8 @@ async function cmdPrepare(args) {
     if (deleteSource) pyArgs.push('--delete-source');
     if (skipWhisper) pyArgs.push('--skip-whisper');
 
-    const pen = await runPythonPenetrate(pyArgs);
+    const perVideoTimeoutMs = Math.max(60, Number(args.timeout) || 900) * 1000;
+    const pen = await runPythonPenetrate(pyArgs, perVideoTimeoutMs);
     if (!pen.ok) {
       try { if (deleteSource && fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
       downloadFailed += 1;

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolvePythonBin } from '../server/paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,11 +46,11 @@ export function runAdapter(platformId, args = [], timeoutMs = 180_000) {
     });
   }
 
-  const bin = adapter.runner === 'node' ? process.execPath : 'python';
+  const py = adapter.runner === 'node' ? { bin: process.execPath, prefixArgs: [] } : resolvePythonBin();
   return new Promise((resolve) => {
     execFile(
-      bin,
-      [adapter.entry_abs, ...args],
+      py.bin,
+      [...py.prefixArgs, adapter.entry_abs, ...args],
       {
         cwd: adapter.dir,
         encoding: 'utf8',

@@ -2,21 +2,24 @@
 /**
  * ClipVault 环境自检器（doctor.mjs）
  * 任何 Agent 在首次部署 ClipVault 时先运行此脚本，
- * 即可拿到精确的 JSON 诊断结果，知道缺什么依赖、是否已登录平台、配置文件在哪。
+ * 即可拿到精确的 JSON 诊断结果：依赖状态、可用浏览器内核（含 Windows Edge 回退）、
+ * 前端是否已构建、统一数据目录、已安装平台适配器与登录态。
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { listAdapters } from '../adapters/registry.mjs';
+import { resolvePythonBin, resolveRuntimePaths } from './paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '../..');
-const DATA_DIR = process.env.CLIPVAULT_DATA_DIR || path.join(APP_ROOT, 'data');
-const CONFIG_PATH = path.join(DATA_DIR, 'clipvault.config.json');
-const DB_PATH = process.env.CLIPVAULT_DB || path.join(DATA_DIR, 'clipvault.db');
-const AUTH_DIR = path.join(DATA_DIR, 'auth');
+const RUNTIME = resolveRuntimePaths(APP_ROOT);
+const DATA_DIR = RUNTIME.dataDir;
+const CONFIG_PATH = RUNTIME.configPath;
+const DB_PATH = RUNTIME.dbPath;
+const AUTH_DIR = RUNTIME.authDir;
 
 function tryCmd(bin, args = ['--version']) {
   try {
@@ -32,6 +35,7 @@ function findFfmpeg() {
     process.env.FFMPEG_PATH,
     'ffmpeg',
     'C:\\ffmpeg\\bin\\ffmpeg.exe',
+    'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
   ].filter(Boolean);
   for (const c of candidates) {
     const r = tryCmd(c, ['-version']);
@@ -40,12 +44,31 @@ function findFfmpeg() {
   return { ok: false, path: '', version: '' };
 }
 
+function findSystemBrowser() {
+  const edgePaths = [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+  for (const p of edgePaths) {
+    if (fs.existsSync(p)) return { ok: true, via: 'msedge', path: p };
+  }
+  const chromePaths = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ];
+  for (const p of chromePaths) {
+    if (fs.existsSync(p)) return { ok: true, via: 'chrome', path: p };
+  }
+  return { ok: false, via: 'missing', path: '' };
+}
+
 function checkPythonStack() {
-  const py = tryCmd('python', ['--version']);
-  if (!py.ok) return { ok: false, version: '', modules: {}, cuda: false };
+  const py = resolvePythonBin();
+  if (!py.ok) return { ok: false, bin: '', version: '', modules: {}, cuda: false, playwright_chromium: false };
   try {
     const script = `
-import json, importlib
+import json, importlib, os
+from pathlib import Path
 mods = {}
 for m in ['cv2', 'PIL', 'numpy', 'faster_whisper', 'playwright']:
     try:
@@ -59,13 +82,27 @@ try:
     cuda = ctranslate2.get_cuda_device_count() > 0
 except Exception:
     cuda = False
-print(json.dumps({'modules': mods, 'cuda': cuda}))
+pw_chromium = False
+try:
+    cache = Path(os.environ.get('LOCALAPPDATA', '')) / 'ms-playwright'
+    if cache.exists():
+        pw_chromium = any(p.name.startswith('chromium') for p in cache.iterdir() if p.is_dir())
+except Exception:
+    pw_chromium = False
+print(json.dumps({'modules': mods, 'cuda': cuda, 'playwright_chromium': pw_chromium}))
 `;
-    const out = execFileSync('python', ['-c', script], { encoding: 'utf8', timeout: 10000 });
+    const out = execFileSync(py.bin, [...py.prefixArgs, '-c', script], { encoding: 'utf8', timeout: 10000 });
     const parsed = JSON.parse(out.trim());
-    return { ok: true, version: py.output, modules: parsed.modules, cuda: parsed.cuda };
+    return {
+      ok: true,
+      bin: [py.bin, ...py.prefixArgs].join(' '),
+      version: py.version,
+      modules: parsed.modules,
+      cuda: parsed.cuda,
+      playwright_chromium: Boolean(parsed.playwright_chromium),
+    };
   } catch (err) {
-    return { ok: true, version: py.output, modules: {}, cuda: false, error: String(err.message || err) };
+    return { ok: true, bin: py.bin, version: py.version, modules: {}, cuda: false, playwright_chromium: false, error: String(err.message || err) };
   }
 }
 
@@ -89,7 +126,14 @@ function checkAdaptersAuth() {
 function main() {
   const ffmpeg = findFfmpeg();
   const python = checkPythonStack();
+  const sysBrowser = findSystemBrowser();
   const { adapters, auth } = checkAdaptersAuth();
+
+  const browserReady = Boolean(python.playwright_chromium || sysBrowser.ok);
+  const browserVia = python.playwright_chromium ? 'playwright-chromium' : sysBrowser.via;
+  const uiBuilt = fs.existsSync(path.join(APP_ROOT, 'dist', 'renderer', 'index.html'));
+  const reqFile = path.join(APP_ROOT, 'requirements.txt');
+
   const missingPython = Object.entries(python.modules || {})
     .filter(([, ok]) => !ok)
     .map(([name]) => (name === 'cv2' ? 'opencv-python' : name === 'PIL' ? 'pillow' : name === 'faster_whisper' ? 'faster-whisper' : name));
@@ -99,38 +143,51 @@ function main() {
     python.ok &&
     Boolean(python.modules?.cv2) &&
     Boolean(python.modules?.PIL) &&
-    Boolean(python.modules?.faster_whisper);
+    Boolean(python.modules?.faster_whisper) &&
+    Boolean(python.modules?.playwright) &&
+    browserReady;
+
+  const fixes = [];
+  if (missingPython.length) {
+    fixes.push(fs.existsSync(reqFile) ? `pip install -r "${reqFile}"` : `pip install ${missingPython.join(' ')}`);
+  }
+  if (!browserReady) fixes.push('python -m playwright install chromium');
+  if (!ffmpeg.ok) fixes.push('安装 FFmpeg（如 winget install Gyan.FFmpeg）并加入 PATH');
+  if (!uiBuilt) fixes.push('ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install && npm run build:ui');
 
   const report = {
     ok: readyForPenetration,
     app_root: APP_ROOT,
     data_dir: DATA_DIR,
+    data_dir_resolved_via: RUNTIME.resolvedVia,
     db_path: DB_PATH,
     config_path: CONFIG_PATH,
     config_exists: fs.existsSync(CONFIG_PATH),
+    ui_built: uiBuilt,
     pipeline_cli: path.join(__dirname, 'pipeline.mjs'),
     schedule_cli: path.join(__dirname, 'schedule.mjs'),
+    search_cli: path.join(__dirname, 'search-cli.mjs'),
+    mcp_server: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
     adapter_spec: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
     installed_adapters: adapters,
     node: { ok: true, version: process.version },
     ffmpeg,
     python,
+    browser: { ok: browserReady, via: browserVia },
     auth,
     missing_pip_packages: missingPython,
-    suggested_fix: missingPython.length
-      ? `pip install ${missingPython.join(' ')}`
-      : !ffmpeg.ok
-        ? '请安装 ffmpeg 并加入系统 PATH（或设置环境变量 FFMPEG_PATH）'
-        : '',
+    suggested_fix: fixes.join(' ; '),
   };
 
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(`[ClipVault Doctor] 整体穿透引擎就绪: ${report.ok ? 'YES' : 'NO'}`);
-    console.log(`  Node.js   : ${report.node.version}`);
+    console.log(`  Data Dir  : ${DATA_DIR} (${RUNTIME.resolvedVia})`);
+    console.log(`  Node.js   : ${report.node.version} | UI Built: ${uiBuilt ? 'YES' : 'NO'}`);
     console.log(`  FFmpeg    : ${ffmpeg.ok ? ffmpeg.path : 'MISSING'}`);
-    console.log(`  Python    : ${python.ok ? python.version : 'MISSING'} (CUDA GPU: ${python.cuda ? 'YES' : 'CPU'})`);
+    console.log(`  Python    : ${python.ok ? `${python.version} (${python.bin})` : 'MISSING'} (CUDA: ${python.cuda ? 'YES' : 'CPU'})`);
+    console.log(`  Browser   : ${browserReady ? `OK (${browserVia})` : 'MISSING'}`);
     console.log(`  Media Libs: ${JSON.stringify(python.modules)}`);
     console.log(`  Adapters  : ${adapters.map((a) => `${a.name}(${a.id})`).join(', ') || 'NONE'}`);
     for (const [id, st] of Object.entries(auth)) {

@@ -6,19 +6,27 @@ import { createDatabase } from './db.mjs';
 import { parseClipInput, getBeijingDateString } from './parser.mjs';
 import { listAdapters, getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { evaluateScheduleStatus } from './schedule.mjs';
+import { resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '../..');
 const DIST_RENDERER = path.join(APP_ROOT, 'dist', 'renderer');
-const DATA_DIR = process.env.CLIPVAULT_DATA_DIR || path.join(APP_ROOT, 'data');
-const DB_PATH = process.env.CLIPVAULT_DB || path.join(DATA_DIR, 'clipvault.db');
-const CONFIG_MIRROR_PATH = path.join(DATA_DIR, 'clipvault.config.json');
-const MEDIA_DIR = path.join(DATA_DIR, 'media');
-const AUTH_DIR = path.join(DATA_DIR, 'auth');
-const INBOX_DIR = process.env.CLIPVAULT_INBOX || path.join(DATA_DIR, 'inbox');
+const RUNTIME = resolveRuntimePaths(APP_ROOT);
+const DATA_DIR = RUNTIME.dataDir;
+const DB_PATH = RUNTIME.dbPath;
+const CONFIG_MIRROR_PATH = RUNTIME.configPath;
+const MEDIA_DIR = RUNTIME.mediaDir;
+const AUTH_DIR = RUNTIME.authDir;
+const INBOX_DIR = RUNTIME.inboxDir;
 const PROCESSED_DIR = path.join(INBOX_DIR, '_processed');
 const FAILED_DIR = path.join(INBOX_DIR, '_failed');
+
+let APP_VERSION = '1.0.1';
+try {
+  const pkgPath = path.join(APP_ROOT, 'package.json');
+  if (fs.existsSync(pkgPath)) APP_VERSION = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || APP_VERSION;
+} catch {}
 
 const HOST = process.env.CLIPVAULT_HOST || '127.0.0.1';
 const PORT = Number(process.env.CLIPVAULT_PORT || 4688);
@@ -29,6 +37,7 @@ fs.mkdirSync(AUTH_DIR, { recursive: true });
 fs.mkdirSync(INBOX_DIR, { recursive: true });
 fs.mkdirSync(PROCESSED_DIR, { recursive: true });
 fs.mkdirSync(FAILED_DIR, { recursive: true });
+writeActiveRuntimePointer({ app_root: APP_ROOT, data_dir: DATA_DIR, db_path: DB_PATH, config_path: CONFIG_MIRROR_PATH, port: PORT });
 
 const store = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
 const sseClients = new Set();
@@ -167,10 +176,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         service: 'clipvault',
-        version: '1.0.0',
+        version: APP_VERSION,
         port: PORT,
         app_root: APP_ROOT,
         data_dir: DATA_DIR,
+        data_dir_resolved_via: RUNTIME.resolvedVia,
         db_path: DB_PATH,
         config_path: CONFIG_MIRROR_PATH,
         catalog_index_path: store.catalogIndexPath,
