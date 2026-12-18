@@ -1,0 +1,10 @@
+{
+  "id": "douyin",
+  "name": "抖音",
+  "short": "抖音",
+  "runner": "python",
+  "entry": "fetch_douyin.py",
+  "scopes": ["favorite", "like"],
+  "login_url": "https://www.douyin.com/",
+  "description": "官方内置抖音适配器：支持扫码持久化登录、收藏/喜爱双列表轻量元数据拉取、防风控人类限速与单条视频流安全下载。"
+}

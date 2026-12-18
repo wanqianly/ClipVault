@@ -1,0 +1,367 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   ClipVault Design System — 3 Curated Reading-First Themes
+   1) warm-paper       : Archival Warm Paper (Monocle / E-Ink Editorial)
+   2) liquid-glass     : Apple Liquid Glass (Translucent Chrome + Crisp Content)
+   3) starry-obsidian  : Obsidian Starfield (Calm OLED Night Reading)
+   ========================================================================== */
+
+:root {
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  --font-sans: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+
+  color-scheme: light dark;
+}
+
+/* ---------- Theme 1: Archival Warm Paper (Default Deep-Reading) ---------- */
+:root[data-theme="warm-paper"] {
+  color-scheme: light;
+  --cv-bg: #F5F1E8;
+  --cv-sidebar: #EDE7DC;
+  --cv-topbar: rgb(245 241 232 / 0.88);
+  --cv-surface: #FFFDF9;
+  --cv-surface-elevated: #FFFFFF;
+  --cv-inset: #F6F2EA;
+  --cv-hover: #E7E0D3;
+  --cv-border: #E2D9C9;
+  --cv-border-strong: #C9BDAA;
+  --cv-ink: #1B1815;
+  --cv-ink-2: #575047;
+  --cv-ink-muted: #8A8175;
+  --cv-accent: #C2410C;
+  --cv-accent-hover: #9A3412;
+  --cv-accent-soft: #FFF0E8;
+  --cv-accent-ink: #FFFFFF;
+  --cv-todo: #B05E06;
+  --cv-todo-soft: #FDF3DF;
+  --cv-done: #28694B;
+  --cv-done-soft: #E8F4EE;
+  --cv-danger: #B82020;
+  --cv-danger-soft: #FDECEC;
+  --cv-hm-0: #E6DFD3;
+  --cv-hm-1: #F0BCA3;
+  --cv-hm-2: #DC7B4F;
+  --cv-hm-3: #C2410C;
+  --cv-shadow-card: 0 1px 2px rgb(27 24 21 / 0.04), 0 8px 22px -14px rgb(27 24 21 / 0.14);
+  --cv-shadow-hover: 0 2px 6px rgb(27 24 21 / 0.06), 0 18px 36px -16px rgb(27 24 21 / 0.2);
+  --cv-glass-blur: 10px;
+  --cv-rim-highlight: inset 0 1px 0 rgb(255 255 255 / 0.8);
+  --cv-scroll-thumb: #C2B8A8;
+  --cv-scroll-track: #EDE7DC;
+}
+
+/* ---------- Theme 2: Apple Liquid Glass (Optical Chrome + Pure Content) ---------- */
+:root[data-theme="liquid-glass"] {
+  color-scheme: light;
+  --cv-bg: #ECF2FA;
+  --cv-sidebar: rgb(255 255 255 / 0.56);
+  --cv-topbar: rgb(255 255 255 / 0.58);
+  --cv-surface: rgb(255 255 255 / 0.86);
+  --cv-surface-elevated: rgb(255 255 255 / 0.94);
+  --cv-inset: rgb(241 246 253 / 0.72);
+  --cv-hover: rgb(255 255 255 / 0.78);
+  --cv-border: rgb(255 255 255 / 0.78);
+  --cv-border-strong: rgb(148 163 184 / 0.42);
+  --cv-ink: #0F172A;
+  --cv-ink-2: #475569;
+  --cv-ink-muted: #64748B;
+  --cv-accent: #0071E3;
+  --cv-accent-hover: #005BB8;
+  --cv-accent-soft: rgb(0 113 227 / 0.11);
+  --cv-accent-ink: #FFFFFF;
+  --cv-todo: #C26A00;
+  --cv-todo-soft: rgb(245 158 11 / 0.14);
+  --cv-done: #15803D;
+  --cv-done-soft: rgb(22 163 74 / 0.12);
+  --cv-danger: #DC2626;
+  --cv-danger-soft: rgb(220 38 38 / 0.11);
+  --cv-hm-0: rgb(148 163 184 / 0.22);
+  --cv-hm-1: rgb(56 189 248 / 0.42);
+  --cv-hm-2: rgb(14 165 233 / 0.72);
+  --cv-hm-3: #0071E3;
+  --cv-shadow-card: 0 1px 2px rgb(15 23 42 / 0.05), 0 12px 32px -12px rgb(30 64 125 / 0.16), inset 0 1px 0 rgb(255 255 255 / 0.92);
+  --cv-shadow-hover: 0 4px 12px rgb(15 23 42 / 0.07), 0 22px 44px -14px rgb(0 113 227 / 0.22), inset 0 1px 0 rgb(255 255 255 / 0.96);
+  --cv-glass-blur: 24px;
+  --cv-rim-highlight: inset 0 1px 0 rgb(255 255 255 / 0.92), inset 0 0 0 1px rgb(148 163 184 / 0.18);
+  --cv-scroll-thumb: rgb(100 116 139 / 0.35);
+  --cv-scroll-track: transparent;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-theme="liquid-glass"] {
+    --cv-sidebar: #F4F7FC;
+    --cv-topbar: #F8FAFE;
+    --cv-surface: #FFFFFF;
+    --cv-surface-elevated: #FFFFFF;
+    --cv-border: #CBD5E1;
+    --cv-glass-blur: 0px;
+  }
+}
+
+/* ---------- Theme 3: Obsidian Starfield (Calm Night Reading) ---------- */
+:root[data-theme="starry-obsidian"] {
+  color-scheme: dark;
+  --cv-bg: #070911;
+  --cv-sidebar: rgb(12 16 27 / 0.88);
+  --cv-topbar: rgb(10 13 22 / 0.82);
+  --cv-surface: #111624;
+  --cv-surface-elevated: #1E2740;
+  --cv-inset: #0D111D;
+  --cv-hover: #1B2338;
+  --cv-border: rgb(168 194 255 / 0.14);
+  --cv-border-strong: rgb(168 194 255 / 0.28);
+  --cv-ink: #EEF2FA;
+  --cv-ink-2: #B9C3D9;
+  --cv-ink-muted: #8E9AB8;
+  --cv-accent: #7DA6FF;
+  --cv-accent-hover: #9BBBFF;
+  --cv-accent-soft: rgb(125 166 255 / 0.16);
+  --cv-accent-ink: #070911;
+  --cv-todo: #F0B44C;
+  --cv-todo-soft: rgb(240 180 76 / 0.16);
+  --cv-done: #5FD19B;
+  --cv-done-soft: rgb(95 209 155 / 0.16);
+  --cv-danger: #F47272;
+  --cv-danger-soft: rgb(244 114 114 / 0.16);
+  --cv-hm-0: #192033;
+  --cv-hm-1: #283B66;
+  --cv-hm-2: #466BB5;
+  --cv-hm-3: #7DA6FF;
+  --cv-shadow-card: 0 1px 2px rgb(0 0 0 / 0.45), 0 12px 28px -14px rgb(0 0 0 / 0.72), inset 0 1px 0 rgb(200 220 255 / 0.09);
+  --cv-shadow-hover: 0 4px 12px rgb(0 0 0 / 0.5), 0 22px 44px -14px rgb(74 118 220 / 0.3), inset 0 1px 0 rgb(200 220 255 / 0.18);
+  --cv-glass-blur: 18px;
+  --cv-rim-highlight: inset 0 1px 0 rgb(200 220 255 / 0.12);
+  --cv-scroll-thumb: #394566;
+  --cv-scroll-track: #0B0E18;
+}
+
+/* ---------- 10 Dynamic Mineral Category Pigment Slots (Any Custom Category Gets a Curated Color!) ---------- */
+.cat-tone {
+  --pigment: var(--cv-accent);
+  --pigment-soft: var(--cv-accent-soft);
+  --pigment-ink: #FFFFFF;
+}
+
+:root[data-theme="starry-obsidian"] .cat-tone {
+  --pigment-ink: #080B14;
+}
+
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="-1"] { --pigment: #5C5852; --pigment-soft: #EFEDE9; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="0"]  { --pigment: #1D4ED8; --pigment-soft: #EBF2FF; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="1"]  { --pigment: #0F6B6E; --pigment-soft: #E5F5F5; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="2"]  { --pigment: #A65E09; --pigment-soft: #FDF2DF; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="3"]  { --pigment: #2A5298; --pigment-soft: #EAF1FC; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="4"]  { --pigment: #83366B; --pigment-soft: #F9ECF5; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="5"]  { --pigment: #C2410C; --pigment-soft: #FFF0E8; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="6"]  { --pigment: #28694B; --pigment-soft: #E8F5EE; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="7"]  { --pigment: #5E4C3C; --pigment-soft: #F3EDE7; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="8"]  { --pigment: #6D28D9; --pigment-soft: #F2ECFE; }
+:root:not([data-theme="starry-obsidian"]) [data-cat-slot="9"]  { --pigment: #BE185D; --pigment-soft: #FCEBF3; }
+
+:root[data-theme="starry-obsidian"] [data-cat-slot="-1"] { --pigment: #94A3B8; --pigment-soft: rgb(148 163 184 / 0.14); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="0"]  { --pigment: #60A5FA; --pigment-soft: rgb(96 165 250 / 0.16); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="1"]  { --pigment: #4ECDC4; --pigment-soft: rgb(78 205 196 / 0.15); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="2"]  { --pigment: #F0B44C; --pigment-soft: rgb(240 180 76 / 0.15); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="3"]  { --pigment: #7DA6FF; --pigment-soft: rgb(125 166 255 / 0.16); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="4"]  { --pigment: #D88CC2; --pigment-soft: rgb(216 140 194 / 0.16); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="5"]  { --pigment: #F38252; --pigment-soft: rgb(243 130 82 / 0.16); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="6"]  { --pigment: #5FD19B; --pigment-soft: rgb(95 209 155 / 0.15); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="7"]  { --pigment: #C8B198; --pigment-soft: rgb(200 177 152 / 0.15); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="8"]  { --pigment: #B794F4; --pigment-soft: rgb(183 148 244 / 0.16); }
+:root[data-theme="starry-obsidian"] [data-cat-slot="9"]  { --pigment: #F472B6; --pigment-soft: rgb(244 114 182 / 0.16); }
+
+/* ---------- Base Reset & Typography ---------- */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--cv-bg);
+  color: var(--cv-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  accent-color: var(--cv-accent);
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Theme Atmospheric Backdrop Layers (Strictly Behind Content) ---------- */
+
+/* Warm Paper: ultra-fine archival paper fiber grain */
+.backdrop-paper {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Liquid Glass: soft luminous optical pastel mist behind frosted chrome */
+.backdrop-liquid {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(ellipse 52% 48% at 14% 12%, rgb(147 197 253 / 0.34), transparent 72%),
+    radial-gradient(ellipse 46% 42% at 88% 10%, rgb(196 181 253 / 0.28), transparent 70%),
+    radial-gradient(ellipse 50% 45% at 76% 88%, rgb(167 243 208 / 0.26), transparent 72%),
+    radial-gradient(ellipse 42% 38% at 20% 90%, rgb(253 230 138 / 0.24), transparent 72%),
+    linear-gradient(155deg, #EEF4FC 0%, #F4F5FA 52%, #EDF4F3 100%);
+}
+
+/* Starry Obsidian: calm deep cosmos + non-distracting far-field stars */
+.backdrop-starry {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(ellipse 62% 44% at 80% -6%, rgb(56 96 196 / 0.22), transparent 72%),
+    radial-gradient(ellipse 48% 36% at 12% 106%, rgb(88 64 168 / 0.16), transparent 72%),
+    #070911;
+}
+
+.backdrop-starry::before,
+.backdrop-starry::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-repeat: repeat;
+}
+
+.backdrop-starry::before {
+  background-size: 380px 380px;
+  background-image:
+    radial-gradient(1px 1px at 42px 64px, rgb(226 236 255 / 0.58), transparent),
+    radial-gradient(1px 1px at 148px 34px, rgb(186 212 255 / 0.42), transparent),
+    radial-gradient(1.5px 1.5px at 262px 118px, rgb(255 244 224 / 0.55), transparent),
+    radial-gradient(1px 1px at 94px 210px, rgb(220 232 255 / 0.4), transparent),
+    radial-gradient(1px 1px at 312px 260px, rgb(180 206 255 / 0.46), transparent),
+    radial-gradient(1.5px 1.5px at 196px 318px, rgb(230 238 255 / 0.5), transparent),
+    radial-gradient(1px 1px at 352px 72px, rgb(255 255 255 / 0.36), transparent),
+    radial-gradient(1px 1px at 24px 330px, rgb(176 204 255 / 0.44), transparent);
+}
+
+.backdrop-starry::after {
+  background-size: 520px 520px;
+  background-image:
+    radial-gradient(1.5px 1.5px at 110px 92px, rgb(196 220 255 / 0.55), transparent),
+    radial-gradient(1px 1px at 410px 180px, rgb(255 241 214 / 0.48), transparent),
+    radial-gradient(1.5px 1.5px at 280px 410px, rgb(182 210 255 / 0.5), transparent),
+    radial-gradient(1px 1px at 470px 450px, rgb(235 242 255 / 0.38), transparent);
+  opacity: 0.65;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .backdrop-starry::after {
+    animation: star-breathe 9s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes star-breathe {
+  from { opacity: 0.38; }
+  to { opacity: 0.85; }
+}
+
+/* ---------- Reusable Glass / Surface Helpers ---------- */
+.cv-chrome {
+  backdrop-filter: blur(var(--cv-glass-blur)) saturate(165%);
+  -webkit-backdrop-filter: blur(var(--cv-glass-blur)) saturate(165%);
+}
+
+.cv-card-surface {
+  background: var(--cv-surface);
+  border: 1px solid var(--cv-border);
+  box-shadow: var(--cv-shadow-card);
+  backdrop-filter: blur(calc(var(--cv-glass-blur) * 0.65)) saturate(140%);
+  -webkit-backdrop-filter: blur(calc(var(--cv-glass-blur) * 0.65)) saturate(140%);
+}
+
+.cv-card-surface:hover {
+  box-shadow: var(--cv-shadow-hover);
+}
+
+.cv-plate-pattern {
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      color-mix(in srgb, var(--pigment) 5%, transparent) 0 1px,
+      transparent 1px 11px
+    ),
+    linear-gradient(135deg, var(--pigment-soft) 0%, color-mix(in srgb, var(--cv-surface) 90%, var(--pigment-soft)) 100%);
+}
+
+/* Pointer-following radial specular card sheen */
+.cv-specular-card {
+  position: relative;
+}
+.cv-specular-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  background: radial-gradient(340px circle at var(--mx, 50%) var(--my, 0%), color-mix(in srgb, var(--pigment, var(--cv-accent)) 11%, transparent), transparent 62%);
+  transition: opacity 220ms ease;
+}
+.cv-specular-card:hover::after {
+  opacity: 1;
+}
+
+/* Scrollbars (Standard + Legacy WebKit fallback per modern-web-guidance) */
+.cv-scroller {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cv-scroll-thumb) var(--cv-scroll-track);
+  scrollbar-gutter: stable;
+}
+
+@supports not (scrollbar-color: auto) {
+  .cv-scroller { scrollbar-width: auto; }
+  .cv-scroller::-webkit-scrollbar { width: 7px; height: 7px; }
+  .cv-scroller::-webkit-scrollbar-thumb { background: var(--cv-scroll-thumb); border-radius: 99px; }
+  .cv-scroller::-webkit-scrollbar-track { background: var(--cv-scroll-track); }
+}
+
+/* Custom focus-visible ring */
+:focus-visible {
+  outline: 2px solid var(--cv-accent);
+  outline-offset: 2px;
+}
+
+/* Sync pulse ring */
+@media (prefers-reduced-motion: no-preference) {
+  .cv-pulse-ring::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: 9999px;
+    border: 1.5px solid currentColor;
+    opacity: 0;
+    animation: cv-sync-pulse 2.6s ease-out infinite;
+  }
+}
+
+@keyframes cv-sync-pulse {
+  0% { transform: scale(0.7); opacity: 0.72; }
+  75% { transform: scale(2); opacity: 0; }
+  100% { transform: scale(2); opacity: 0; }
+}

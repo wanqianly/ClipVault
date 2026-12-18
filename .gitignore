@@ -1,0 +1,26 @@
+# Dependencies & Build Outputs
+node_modules/
+app/node_modules/
+app/dist/
+app/release/
+app/tsconfig.tsbuildinfo
+__pycache__/
+*.pyc
+
+# Local Runtime Data, Databases & Auth Cookies (NEVER COMMIT!)
+app/data/
+docs/PROJECT_MEMORY.md
+*.db
+*.db-wal
+*.db-shm
+*_cookies.json
+*_state.json
+data-dir.txt
+
+# OS & Editor Junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+.idea/

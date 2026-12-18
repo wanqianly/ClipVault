@@ -1,0 +1,405 @@
+import * as React from 'react';
+import { motion } from 'motion/react';
+import {
+  Check,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  Heart,
+  Image as ImageIcon,
+  Star,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import type { VideoItem } from '@/lib/api';
+import {
+  cn,
+  copyToClipboard,
+  formatCompactNum,
+  formatContentType,
+  getCategoryMonogram,
+  getCategorySlot,
+  PENETRATION_META,
+  PLATFORM_META,
+  safeHttpUrl,
+  safeMediaSrc,
+} from '@/lib/utils';
+
+interface VideoCardProps {
+  item: VideoItem;
+  index?: number;
+  selected: boolean;
+  isFreshArrival: boolean;
+  onOpen: (id: number) => void;
+  onToggleStar: (item: VideoItem) => void;
+  onQuickStatus: (id: number, status: VideoItem['status']) => void;
+  onFilterAuthor: (author: string) => void;
+}
+
+export function VideoCard({
+  item,
+  index = 0,
+  selected,
+  isFreshArrival,
+  onOpen,
+  onToggleStar,
+  onQuickStatus,
+  onFilterAuthor,
+}: VideoCardProps) {
+  const [copiedRes, setCopiedRes] = React.useState<string | null>(null);
+  const [coverFailed, setCoverFailed] = React.useState(false);
+
+  React.useEffect(() => {
+    setCoverFailed(false);
+  }, [item.cover_url]);
+
+  const url = safeHttpUrl(item.url);
+  const primaryCover = !coverFailed ? safeMediaSrc(item.cover_url) : '';
+  const fallbackFrame = item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '';
+  const coverUrl = primaryCover || fallbackFrame;
+  const catSlot = getCategorySlot(item.category);
+  const monogram = getCategoryMonogram(item.category);
+  const plat = PLATFORM_META[item.platform]?.short || '抖音';
+  const typeLabel = formatContentType(item.content_type);
+  const likesStr = formatCompactNum(item.digg_count);
+  const pMeta = PENETRATION_META[item.penetration_level] || PENETRATION_META.L1;
+  const frameCount = item.keyframes?.length || 0;
+
+  const doneSteps = item.checklist_done.filter((i) => i >= 0 && i < item.steps.length).length;
+  const stepPct = item.steps.length > 0 ? Math.round((doneSteps / item.steps.length) * 100) : 0;
+
+  const pToneClass =
+    pMeta.tone === 'done'
+      ? 'bg-[var(--cv-done-soft)] text-[var(--cv-done)] border-[var(--cv-done)]/25'
+      : pMeta.tone === 'accent'
+        ? 'bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] border-[var(--cv-accent)]/25'
+        : pMeta.tone === 'todo'
+          ? 'bg-[var(--cv-todo-soft)] text-[var(--cv-todo)] border-[var(--cv-todo)]/25'
+          : 'bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] border-[var(--cv-border)]';
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+    e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+  };
+
+  const handleCopyResource = async (e: React.MouseEvent, res: string) => {
+    e.stopPropagation();
+    const ok = await copyToClipboard(res);
+    if (ok) {
+      setCopiedRes(res);
+      toast.success(`已复制：${res}`);
+      setTimeout(() => setCopiedRes((cur) => (cur === res ? null : cur)), 1300);
+    }
+  };
+
+  return (
+    <motion.article
+      layout
+      initial={{ opacity: 0, y: 14, scale: 0.985 }}
+      animate={{
+        opacity: 1,
+        y: 0,
+        scale: 1,
+        boxShadow: isFreshArrival
+          ? '0 0 0 2px var(--cv-accent), 0 18px 36px -12px rgb(0 113 227 / 0.28)'
+          : undefined,
+      }}
+      exit={{ opacity: 0, scale: 0.96 }}
+      whileHover={{ y: -5 }}
+      whileTap={{ scale: 0.99 }}
+      transition={{
+        type: 'spring',
+        stiffness: 380,
+        damping: 30,
+        mass: 0.82,
+        opacity: { duration: 0.22, delay: Math.min(index, 12) * 0.025 },
+      }}
+      data-cat={item.category}
+      data-cat-slot={catSlot}
+      onPointerMove={handlePointerMove}
+      onClick={() => onOpen(item.id)}
+      className={cn(
+        'cat-tone cv-card-surface cv-specular-card group flex flex-col rounded-[16px] overflow-hidden cursor-pointer transition-[border-color,box-shadow] duration-200',
+        selected && 'ring-2 ring-[var(--pigment)]'
+      )}
+    >
+      {/* Visual Header: Crisp 16:9 Cover (Keyframe or Original) or Bespoke Mineral Plate */}
+      {coverUrl ? (
+        <div className="relative aspect-video bg-[var(--cv-inset)] border-b border-[var(--cv-border)] overflow-hidden">
+          <img
+            src={coverUrl}
+            alt=""
+            loading="lazy"
+            onError={() => {
+              if (!coverFailed && primaryCover) setCoverFailed(true);
+            }}
+            className="w-full h-full object-cover transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.045]"
+          />
+          {/* Subtle top & bottom optical scrim for crisp pill contrast without darkening the picture */}
+          <div className="absolute inset-0 bg-gradient-to-b from-black/38 via-transparent via-45% to-black/62 pointer-events-none transition-opacity duration-300 group-hover:opacity-90" />
+
+          <div className="absolute top-2.5 inset-x-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
+              <span
+                className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold shadow-sm backdrop-blur-md border border-white/20 shrink-0"
+                style={{ backgroundColor: 'color-mix(in srgb, var(--pigment) 88%, transparent)', color: 'var(--pigment-ink)' }}
+              >
+                {item.category}
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-black/42 backdrop-blur-md border border-white/15 text-white/95 truncate">
+                {plat}·{item.source_list}
+              </span>
+              <span className="font-mono-num px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-black/48 backdrop-blur-md border border-white/15 text-emerald-300 shrink-0">
+                {pMeta.code}
+              </span>
+            </div>
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.12 }}
+              whileTap={{ scale: 1.32 }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleStar(item);
+              }}
+              aria-label="标星"
+              className="w-7 h-7 rounded-full bg-black/38 hover:bg-black/58 backdrop-blur-md border border-white/15 flex items-center justify-center text-white/90 hover:text-amber-300 cursor-pointer shrink-0 transition-colors"
+            >
+              <Star className={cn('w-3.5 h-3.5', item.starred && 'fill-amber-400 text-amber-400')} />
+            </motion.button>
+          </div>
+
+          <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between text-[11px] text-white/95 tabular-nums">
+            <div className="flex items-center gap-1.5">
+              <span className="px-2 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 font-medium">
+                {typeLabel}
+              </span>
+              {frameCount > 0 && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 text-[10.5px] text-white/90">
+                  <ImageIcon className="w-3 h-3 opacity-85" />
+                  {frameCount}
+                </span>
+              )}
+            </div>
+            <span className="px-2 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 font-mono-num text-[10.5px]">
+              {item.duration ? `${item.duration}` : ''}
+              {item.duration && item.rating > 0 ? ' · ' : ''}
+              {item.rating > 0 ? `★ ${item.rating}.0` : ''}
+            </span>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="cv-plate-pattern relative px-3.5 py-2.5 border-b flex items-center justify-between gap-2 overflow-hidden"
+          style={{ borderColor: 'color-mix(in srgb, var(--pigment) 16%, var(--cv-border))' }}
+        >
+          <span
+            aria-hidden="true"
+            className="font-editorial absolute right-3 -bottom-3.5 text-[52px] font-bold leading-none select-none pointer-events-none transition-transform duration-300 group-hover:scale-105 group-hover:-translate-x-1"
+            style={{ color: 'color-mix(in srgb, var(--pigment) 12%, transparent)' }}
+          >
+            {monogram}
+          </span>
+
+          <div className="relative z-10 flex items-center gap-1.5 flex-nowrap min-w-0 overflow-hidden">
+            <span
+              className="px-2 py-0.5 rounded-full text-[11px] font-semibold shadow-2xs shrink-0"
+              style={{ backgroundColor: 'var(--pigment)', color: 'var(--pigment-ink)' }}
+            >
+              {item.category}
+            </span>
+            <span
+              title={`${pMeta.label}：${pMeta.desc}`}
+              className={cn(
+                'font-mono-num px-1.5 py-0.5 rounded-full text-[10.5px] font-bold border shrink-0',
+                pToneClass
+              )}
+            >
+              {pMeta.code}
+            </span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10.5px] font-medium bg-[var(--cv-surface)]/85 border border-[var(--cv-border)] text-[var(--cv-ink-2)] truncate">
+              {plat}·{item.source_list}
+            </span>
+            {item.ad_flag && item.ad_flag !== '无' && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--cv-danger-soft)] text-[var(--cv-danger)] shrink-0">
+                {item.ad_flag}
+              </span>
+            )}
+          </div>
+
+          <div className="relative z-10 flex items-center gap-1.5 shrink-0">
+            {frameCount > 0 && (
+              <span
+                title={`已抽取 ${frameCount} 张高价值关键帧`}
+                className="inline-flex items-center gap-0.5 text-[10.5px] text-[var(--cv-ink-2)] tabular-nums"
+              >
+                <ImageIcon className="w-3 h-3 opacity-75" />
+                {frameCount}
+              </span>
+            )}
+            <span
+              className="px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums bg-[var(--cv-surface)] border"
+              style={{
+                color: item.rating > 0 ? 'var(--pigment)' : 'var(--cv-ink-muted)',
+                borderColor: item.rating > 0 ? 'color-mix(in srgb, var(--pigment) 28%, var(--cv-border))' : 'var(--cv-border)',
+              }}
+            >
+              {item.rating > 0 ? `★ ${item.rating}.0` : '未评'}
+            </span>
+            <motion.button
+              type="button"
+              whileTap={{ scale: 1.35 }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleStar(item);
+              }}
+              aria-label="标星"
+              className="p-0.5 text-[var(--cv-ink-muted)] hover:text-amber-500 transition-colors cursor-pointer"
+            >
+              <Star className={cn('w-4 h-4', item.starred && 'fill-amber-500 text-amber-500')} />
+            </motion.button>
+          </div>
+        </div>
+      )}
+
+      {/* Card Body: Top Event Name -> Center Attention Hook -> Compact Action Cue */}
+      <div className="p-4 flex flex-col gap-3 flex-1">
+        {/* Top Zone: Clean Event / Topic Name */}
+        <h3 className="font-editorial text-[15.5px] font-bold leading-snug text-[var(--cv-ink)] line-clamp-2 m-0 tracking-[-0.01em]">
+          {item.title}
+        </h3>
+
+        {/* Center Visual Focal Point: ≤2-line Lightweight Memory Anchor */}
+        {item.tldr && (
+          <div
+            className="relative px-3.5 py-2.5 rounded-[10px] border border-[var(--cv-border)]/70"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--pigment) 6%, var(--cv-inset))',
+              borderLeft: '3px solid var(--pigment)',
+            }}
+          >
+            <p className="m-0 text-[13.5px] font-medium leading-[1.55] text-[var(--cv-ink)] line-clamp-2">
+              {item.tldr}
+            </p>
+          </div>
+        )}
+
+        {/* Lightweight Cue Strip: Only steps bar or resource chips (full details live in drawer) */}
+        {(item.steps.length > 0 || item.resources.length > 0) && (
+          <div className="flex flex-col gap-2 mt-auto">
+            {item.steps.length > 0 && (
+              <div className="flex items-center gap-2.5 text-[11.5px] text-[var(--cv-ink-muted)] tabular-nums">
+                <span>实操 {doneSteps}/{item.steps.length} 步</span>
+                <div className="flex-1 h-1.5 rounded-full bg-[var(--cv-hover)] overflow-hidden">
+                  <motion.div
+                    className="h-full rounded-full"
+                    style={{ backgroundColor: 'var(--cv-done)' }}
+                    initial={false}
+                    animate={{ width: `${stepPct}%` }}
+                    transition={{ type: 'spring', stiffness: 300, damping: 28 }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {item.resources.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {item.resources.slice(0, 3).map((res) => {
+                  const isCopied = copiedRes === res;
+                  return (
+                    <button
+                      key={res}
+                      type="button"
+                      onClick={(e) => handleCopyResource(e, res)}
+                      title={`点击复制：${res}`}
+                      className={cn(
+                        'inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-[6px] text-[11.5px] border transition-colors cursor-pointer truncate',
+                        isCopied
+                          ? 'bg-[var(--cv-done-soft)] border-[var(--cv-done)] text-[var(--cv-done)] font-medium'
+                          : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink)] hover:border-[var(--pigment)] hover:text-[var(--pigment)]'
+                      )}
+                    >
+                      {isCopied && <Check className="w-3 h-3 shrink-0" />}
+                      <span className="truncate">{isCopied ? '已复制' : res}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Crisp Single-Line Card Footer */}
+      <footer className="px-4 py-2.5 border-t border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--cv-ink-muted)]">
+        <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap overflow-hidden tabular-nums">
+          {item.author ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onFilterAuthor(item.author);
+              }}
+              className="font-semibold text-[var(--cv-ink-2)] hover:text-[var(--pigment)] hover:underline truncate max-w-[112px] cursor-pointer"
+              title={`只看 @${item.author}`}
+            >
+              @{item.author}
+            </button>
+          ) : (
+            <span>未标博主</span>
+          )}
+          {likesStr && (
+            <>
+              <span>·</span>
+              <span className="inline-flex items-center gap-0.5">
+                <Heart className="w-3 h-3 opacity-70" />
+                {likesStr}
+              </span>
+            </>
+          )}
+          <span>·</span>
+          <span>{item.collected_at || item.published_at}</span>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">
+          {item.status !== 'todo' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuickStatus(item.id, 'todo');
+              }}
+              title="加入待实操"
+              className="h-6 px-2 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-todo)] hover:text-[var(--cv-todo)] inline-flex items-center gap-1 text-[11px] cursor-pointer"
+            >
+              <Clock className="w-3 h-3" />
+              <span>实操</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onQuickStatus(item.id, item.status === 'done' ? 'inbox' : 'done');
+            }}
+            className="h-6 px-2 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-done)] hover:text-[var(--cv-done)] inline-flex items-center gap-1 text-[11px] cursor-pointer"
+          >
+            <CheckCircle2 className="w-3 h-3" />
+            <span>{item.status === 'done' ? '重审' : '已吸收'}</span>
+          </button>
+          {url && (
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              title="打开原视频"
+              className="h-6 w-6 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] inline-flex items-center justify-center"
+            >
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
+        </div>
+      </footer>
+    </motion.article>
+  );
+}

@@ -1,0 +1,179 @@
+import { clsx, type ClassValue } from 'clsx';
+import { twMerge } from 'tailwind-merge';
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export type ThemeId = 'liquid-glass' | 'warm-paper' | 'starry-obsidian';
+export type PenetrationLevel = 'L4' | 'L3' | 'L2' | 'L1' | 'L0';
+
+// 轻量通俗默认参考分类（绝不限制：Agent 与用户可自由新建任意人话分类，均自动匹配高级矿物色）
+export const CATEGORIES = [
+  'AI编程与建站',
+  'AI效率与工具',
+  '视频与视觉创作',
+  '搞钱与副业',
+  '学习与考试',
+  '动手教程',
+  '生活与好物',
+  '思考与观察',
+  '未分类',
+] as const;
+
+export const CONTENT_TYPES = [
+  '动手教程',
+  '好物工具',
+  '案例复盘',
+  '避坑对比',
+  '想法观点',
+] as const;
+
+export const LEGACY_TYPE_DISPLAY: Record<string, string> = {
+  实操步骤: '动手教程',
+  工具资源: '好物工具',
+  案例拆解: '案例复盘',
+  清单避坑: '避坑对比',
+  观点金句: '想法观点',
+};
+
+export function formatContentType(raw?: string): string {
+  if (!raw) return '想法观点';
+  return LEGACY_TYPE_DISPLAY[raw] || raw;
+}
+
+const PINNED_SLOTS: Record<string, number> = {
+  AI编程与建站: 0,
+  AI效率与工具: 1,
+  AI工具: 1,
+  视频与视觉创作: 4,
+  设计灵感: 4,
+  搞钱与副业: 2,
+  商业变现: 2,
+  学习与考试: 3,
+  学习科研: 3,
+  动手教程: 5,
+  实操教程: 5,
+  生活与好物: 6,
+  生活攻略: 6,
+  思考与观察: 7,
+  观点认知: 7,
+};
+
+/** 确定性高级矿物色槽位（0~9，未分类返 -1）：让任意自定义新建分类都有专属高对比度矿物色 */
+export function getCategorySlot(category?: string): number {
+  const name = String(category || '').trim();
+  if (!name || name === '未分类') return -1;
+  if (PINNED_SLOTS[name] !== undefined) return PINNED_SLOTS[name];
+  let hash = 2166136261;
+  for (let i = 0; i < name.length; i++) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash) % 10;
+}
+
+export function getCategoryMonogram(category?: string): string {
+  const name = String(category || '').trim();
+  if (!name || name === '未分类') return '录';
+  const cnChar = name.match(/[\u4e00-\u9fa5]/);
+  if (cnChar) return cnChar[0];
+  return name.slice(0, 2).toUpperCase();
+}
+
+export const PLATFORM_META: Record<string, { label: string; short: string }> = {
+  douyin: { label: '抖音', short: '抖音' },
+  bilibili: { label: '哔哩哔哩', short: 'B站' },
+  xiaohongshu: { label: '小红书', short: '小红书' },
+  youtube: { label: 'YouTube', short: 'YT' },
+  other: { label: '其他', short: '其他' },
+};
+
+export const STATUS_LABELS: Record<string, string> = {
+  inbox: '待检阅',
+  todo: '待实操',
+  done: '已吸收',
+  trash: '低质回收',
+};
+
+export const PENETRATION_META: Record<
+  PenetrationLevel,
+  { code: PenetrationLevel; label: string; desc: string; tone: 'done' | 'accent' | 'todo' | 'muted' }
+> = {
+  L4: { code: 'L4', label: 'L4 全息', desc: '关键帧画面 + 完整逐字稿 + AI 提炼', tone: 'done' },
+  L3: { code: 'L3', label: 'L3 音文', desc: '完整逐字稿 + 元数据 + AI 提炼', tone: 'accent' },
+  L2: { code: 'L2', label: 'L2 视觉', desc: '精选关键帧 + 画面解析（无口播）', tone: 'todo' },
+  L1: { code: 'L1', label: 'L1 轻量', desc: '仅标题文案与元数据降级穿透', tone: 'muted' },
+  L0: { code: 'L0', label: '待穿透', desc: '尚未执行深度穿透', tone: 'muted' },
+};
+
+export function safeHttpUrl(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+  } catch {
+    return '';
+  }
+}
+
+export function safeMediaSrc(raw?: string): string {
+  if (!raw) return '';
+  if (raw.startsWith('/api/media/') || raw.startsWith('data:image/svg+xml;base64,')) return raw;
+  return safeHttpUrl(raw);
+}
+
+export function formatCompactNum(n?: number): string {
+  const num = Number(n || 0);
+  if (num <= 0) return '';
+  if (num >= 10000) return `${(num / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+  return String(num);
+}
+
+export function parseTimecodeToSeconds(tc?: string): number {
+  const s = String(tc || '').trim();
+  const parts = s.split(':').map(Number);
+  if (!parts.length || parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+export function splitTimecodes(text: string): Array<{ type: 'text' | 'timecode'; value: string }> {
+  const parts: Array<{ type: 'text' | 'timecode'; value: string }> = [];
+  const regex = /\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > last) {
+      parts.push({ type: 'text', value: text.slice(last, match.index) });
+    }
+    parts.push({ type: 'timecode', value: match[1] });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) {
+    parts.push({ type: 'text', value: text.slice(last) });
+  }
+  return parts;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="warm-paper">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const t = localStorage.getItem('clipvault-theme');
+      const valid = t === 'liquid-glass' || t === 'warm-paper' || t === 'starry-obsidian' ? t : 'warm-paper';
+      document.documentElement.dataset.theme = valid;
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.content = valid === 'starry-obsidian' ? 'dark' : 'light';
+    } catch {}
+  </script>
+  <title>ClipVault · 短视频知识策展工作台</title>
+  <link rel="icon" type="image/png" href="./clipvault-icon.png" />
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/main.tsx"></script>
+</body>
+</html>
