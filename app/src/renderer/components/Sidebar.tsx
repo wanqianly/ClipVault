@@ -18,6 +18,7 @@ import { ThemeSwitcher } from './ThemeSwitcher';
 interface SidebarProps {
   stats: VaultStats | null;
   storage?: StorageStatus | null;
+  hasUpdate?: boolean;
   filters: FilterState;
   theme: ThemeId;
   onThemeChange: (t: ThemeId) => void;
@@ -32,6 +33,7 @@ interface SidebarProps {
 export function Sidebar({
   stats,
   storage,
+  hasUpdate,
   filters,
   theme,
   onThemeChange,
@@ -454,25 +456,49 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={() => onOpenSettings(storage?.over_limit || (storage?.crossed_threshold_gb || 0) > 0 ? 'storage' : 'appearance')}
+          onClick={() =>
+            onOpenSettings(
+              storage?.over_limit || (storage?.crossed_threshold_gb || 0) > 0
+                ? 'storage'
+                : hasUpdate
+                  ? 'about'
+                  : 'appearance'
+            )
+          }
           className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-inset)] hover:bg-[var(--cv-hover)] text-[12px] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] transition-colors cursor-pointer"
         >
           <span className="flex items-center gap-2 font-medium shrink-0">
-            <Settings className="w-3.5 h-3.5" />
+            <span className="relative inline-flex">
+              <Settings className="w-3.5 h-3.5" />
+              {hasUpdate && (
+                <span
+                  aria-label="发现新版本"
+                  className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[var(--cv-done)] ring-2 ring-[var(--cv-inset)]"
+                />
+              )}
+            </span>
             <span>设置与存储</span>
           </span>
           <span
-            title={storage ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G` : 'ClipVault v2.0.0'}
+            title={
+              hasUpdate
+                ? 'GitHub 发现新版本，点击查看更新'
+                : storage
+                  ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G`
+                  : 'ClipVault v2.1.0'
+            }
             className={cn(
               'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
               storage?.over_limit
                 ? 'bg-[var(--cv-danger-soft)] border-[var(--cv-danger)]/40 text-[var(--cv-danger)] font-bold'
-                : (storage?.crossed_threshold_gb || 0) > 0
-                  ? 'bg-[var(--cv-todo-soft)] border-[var(--cv-todo)]/40 text-[var(--cv-todo)] font-semibold'
-                  : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
+                : hasUpdate
+                  ? 'bg-[var(--cv-done-soft)] border-[var(--cv-done)]/40 text-[var(--cv-done)] font-semibold'
+                  : (storage?.crossed_threshold_gb || 0) > 0
+                    ? 'bg-[var(--cv-todo-soft)] border-[var(--cv-todo)]/40 text-[var(--cv-todo)] font-semibold'
+                    : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
             )}
           >
-            {storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.0'}
+            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.1'}
           </span>
         </button>
       </footer>

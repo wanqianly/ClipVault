@@ -2,6 +2,7 @@ import * as React from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import { Toaster, toast } from 'sonner';
 import {
+  ArrowUpCircle,
   Calendar,
   CalendarRange,
   Download,
@@ -19,10 +20,12 @@ import {
   api,
   buildQuery,
   type AppConfig,
+  type FeedbackStatus,
   type FilterState,
   type IntegrationInfo,
   type PenetrationProgress,
   type StorageStatus,
+  type UpdateCheckResult,
   type VaultStats,
   type VideoItem,
 } from './lib/api';
@@ -47,6 +50,7 @@ import { PlatformHubModal } from './components/PlatformHubModal';
 import { ImportModal } from './components/ImportModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CreatorZoneView } from './components/CreatorZoneView';
+import { StarFeedbackDialog } from './components/StarFeedbackDialog';
 
 const DEFAULT_FILTERS: FilterState = {
   status: 'all',
@@ -109,6 +113,16 @@ export default function App() {
   const [creatorZoneInitId, setCreatorZoneInitId] = React.useState<number | null>(null);
   const [drawerListOverride, setDrawerListOverride] = React.useState<VideoItem[] | null>(null);
   const [progress, setProgress] = React.useState<PenetrationProgress | null>(null);
+  const [updateInfo, setUpdateInfo] = React.useState<UpdateCheckResult | null>(null);
+  const [updateBannerHidden, setUpdateBannerHidden] = React.useState(false);
+  const [feedbackStatus, setFeedbackStatus] = React.useState<FeedbackStatus | null>(null);
+  const [starDialogOpen, setStarDialogOpen] = React.useState(false);
+
+  const starPromptedRef = React.useRef(false);
+  const pendingStarPromptRef = React.useRef(false);
+  const lastTrackedOpenIdRef = React.useRef<number | null>(null);
+  const selectedIdRef = React.useRef<number | null>(null);
+  selectedIdRef.current = selectedId;
 
   // Sync theme to document root + meta color-scheme + localStorage
   React.useEffect(() => {
@@ -169,12 +183,55 @@ export default function App() {
     } catch {}
   }, []);
 
+  const refreshUpdate = React.useCallback(async (force = false) => {
+    try {
+      const info = await api.checkUpdate(force);
+      setUpdateInfo(info);
+      if (force) setUpdateBannerHidden(false);
+      return info;
+    } catch {
+      return null;
+    }
+  }, []);
+
   React.useEffect(() => {
     api.getConfig().then(setConfig).catch(() => {});
     api.getIntegration().then(setIntegration).catch(() => {});
     api.getProgress().then((p) => { if (p?.active) setProgress(p); }).catch(() => {});
     void refreshStorage();
-  }, [refreshStorage]);
+    void refreshUpdate(false);
+
+    let starTimer: number | null = null;
+    api
+      .getFeedbackStatus()
+      .then((fb) => {
+        setFeedbackStatus(fb);
+        if (fb.should_prompt && !starPromptedRef.current) {
+          starTimer = window.setTimeout(() => {
+            if (!starPromptedRef.current && selectedIdRef.current === null) {
+              starPromptedRef.current = true;
+              setStarDialogOpen(true);
+            } else if (!starPromptedRef.current) {
+              pendingStarPromptRef.current = true;
+            }
+          }, 1800);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      if (starTimer !== null) window.clearTimeout(starTimer);
+    };
+  }, [refreshStorage, refreshUpdate]);
+
+  const openExternalLink = React.useCallback((url: string) => {
+    const desktop = (window as unknown as { clipvaultDesktop?: { openExternal?: (u: string) => Promise<void> } }).clipvaultDesktop;
+    if (desktop?.openExternal) {
+      desktop.openExternal(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'));
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }, []);
 
   const openHubTab = React.useCallback((tab: 'strategy' | 'reports' | 'agent' = 'strategy') => {
     setHubTab(tab);
@@ -367,6 +424,22 @@ export default function App() {
     return activeDrawerList.find((x) => x.id === selectedId) ?? items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
   }, [activeDrawerList, items, selectedId, drawerFallbackItem]);
 
+  // Gently record real video opens for usage-milestone Star prompt (never interrupts reading)
+  React.useEffect(() => {
+    if (!selectedItem || selectedItem.is_demo) return;
+    if (lastTrackedOpenIdRef.current === selectedItem.id) return;
+    lastTrackedOpenIdRef.current = selectedItem.id;
+    api
+      .submitFeedbackAction({ action: 'opened_video' })
+      .then((fb) => {
+        setFeedbackStatus(fb);
+        if (fb.should_prompt && !starPromptedRef.current) {
+          pendingStarPromptRef.current = true;
+        }
+      })
+      .catch(() => {});
+  }, [selectedItem]);
+
   const selectedIdx = selectedId !== null ? activeDrawerList.findIndex((x) => x.id === selectedId) : -1;
   const positionLabel = selectedIdx >= 0 ? `${selectedIdx + 1} / ${activeDrawerList.length}` : '详情';
 
@@ -480,6 +553,7 @@ export default function App() {
         <Sidebar
           stats={stats}
           storage={storage}
+          hasUpdate={Boolean(updateInfo?.has_update)}
           filters={filters}
           theme={theme}
           onThemeChange={(t) => {
@@ -563,6 +637,72 @@ export default function App() {
               </Button>
             </div>
           </header>
+
+          {/* GitHub Release Update Notification Ribbon (Gentle, Skippable) */}
+          <AnimatePresence>
+            {updateInfo?.should_prompt && !updateBannerHidden && (
+              <motion.div
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: 'auto', opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                className="overflow-hidden border-b border-[var(--cv-done)]/28 bg-[var(--cv-done-soft)]/75 shrink-0"
+              >
+                <div className="px-6 py-2 flex items-center justify-between gap-3 flex-wrap text-[12px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ArrowUpCircle className="w-4 h-4 text-[var(--cv-done)] shrink-0" />
+                    <span className="font-bold text-[var(--cv-ink)] shrink-0">
+                      发现新版本 v{updateInfo.latest_version}
+                    </span>
+                    <span className="text-[var(--cv-ink-2)] truncate">
+                      当前 v{updateInfo.current_version}
+                      {updateInfo.release_name ? ` · ${updateInfo.release_name}` : ' · GitHub 已发布新安装包'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      className="h-7 px-2.5 text-[11.5px]"
+                      onClick={() => openExternalLink(updateInfo.release_url)}
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>去 GitHub 更新</span>
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTab('about');
+                        setSettingsOpen(true);
+                      }}
+                      className="text-[11.5px] font-semibold text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] px-1.5 py-1 cursor-pointer"
+                    >
+                      更新内容
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setUpdateBannerHidden(true);
+                        await api.dismissUpdate(updateInfo.latest_version).catch(() => {});
+                        setUpdateInfo((prev) => (prev ? { ...prev, should_prompt: false, dismissed_version: prev.latest_version } : prev));
+                        toast.info(`已跳过 v${updateInfo.latest_version} 提醒，之后仍可在设置里手动检查更新`);
+                      }}
+                      className="text-[11.5px] text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] px-1.5 py-1 cursor-pointer"
+                    >
+                      跳过此版本
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="本次收起更新提示"
+                      onClick={() => setUpdateBannerHidden(true)}
+                      className="p-1 rounded text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {/* Live Penetration Progress Ribbon (Only visible while Agent is actively penetrating) */}
           <AnimatePresence>
@@ -1045,6 +1185,11 @@ export default function App() {
           setSelectedId(null);
           setDrawerFallbackItem(null);
           if (!creatorZoneOpen) setDrawerListOverride(null);
+          if (pendingStarPromptRef.current && !starPromptedRef.current) {
+            pendingStarPromptRef.current = false;
+            starPromptedRef.current = true;
+            window.setTimeout(() => setStarDialogOpen(true), 450);
+          }
         }}
         onStep={handleStepDrawer}
         onPatch={handlePatchItem}
@@ -1123,6 +1268,21 @@ export default function App() {
         onSaveConfig={handleSaveConfig}
         onRefreshStorage={refreshStorage}
         integration={integration}
+        updateInfo={updateInfo}
+        onCheckUpdate={refreshUpdate}
+        feedbackStatus={feedbackStatus}
+        onOpenStarDialog={() => {
+          setSettingsOpen(false);
+          window.setTimeout(() => setStarDialogOpen(true), 120);
+        }}
+      />
+
+      {/* Native <dialog> + <input type="range"> 1-5 Star Rating & GitHub Star / Complaint Modal */}
+      <StarFeedbackDialog
+        open={starDialogOpen}
+        onOpenChange={setStarDialogOpen}
+        feedback={feedbackStatus}
+        onFeedbackUpdated={setFeedbackStatus}
       />
     </>
   );

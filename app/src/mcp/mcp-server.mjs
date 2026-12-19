@@ -5,6 +5,7 @@
  * 不仅能在自己的对话框里查视频、看关键帧/热评/逐字稿，还能全权维护 ClipVault 的日常运维：
  * 重点关注博主管理、1年内15精品专区查阅、卡片内容编辑与风格学习、穿透配置与策略管理。
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +20,63 @@ const APP_ROOT = path.resolve(__dirname, '../..');
 const RUNTIME = resolveRuntimePaths(APP_ROOT);
 const DB_PATH = RUNTIME.dbPath;
 const CONFIG_PATH = RUNTIME.configPath;
+const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json');
+
+const APP_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
+    return String(pkg.version || '2.1.0');
+  } catch {
+    return '2.1.0';
+  }
+})();
+
+function readPendingBatchSummary() {
+  try {
+    if (!fs.existsSync(BATCH_MANIFEST_PATH)) return null;
+    const manifest = JSON.parse(fs.readFileSync(BATCH_MANIFEST_PATH, 'utf8'));
+    if (!manifest || !Array.isArray(manifest.batches) || manifest.batches.length === 0) return null;
+    const pending = manifest.batches.filter((b) => b.status !== 'completed');
+    return {
+      total_batches: manifest.total_batches || manifest.batches.length,
+      pending_count: pending.length,
+      next_batch_index: pending[0]?.batch_index || null,
+      manifest,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildAgentReminder(store) {
+  const reminders = [];
+  const batchInfo = readPendingBatchSummary();
+  if (batchInfo && batchInfo.pending_count > 0) {
+    reminders.push(
+      `当前还有 ${batchInfo.pending_count}/${batchInfo.total_batches} 批待提炼入库（下一批：第 ${batchInfo.next_batch_index} 批），请调用 clipvault_next_batch 领取并逐批提交，勿半途遗漏。`
+    );
+  }
+  const missingCreators = store
+    .listFollowedCreators()
+    .filter((c) => !c.sec_uid && !c.profile_url)
+    .map((c) => c.nickname);
+  if (missingCreators.length > 0) {
+    reminders.push(`重点关注博主 ${missingCreators.join('、')} 还缺主页链接，请用大白话顺手向主人要链接后用 clipvault_follow_creator 补全。`);
+  }
+  const st = computeStorageStatus({ appRoot: APP_ROOT, dataDir: RUNTIME.dataDir, mediaDir: RUNTIME.mediaDir, store });
+  if (st.over_limit || st.should_notify) {
+    reminders.push(
+      `本地视频+软件共占 ${st.total_label}（上限 ${st.max_limit_gb}G${st.over_limit ? '，已触发上限' : `，已达 ${st.crossed_threshold_gb}G 提醒线`}），可用大白话告知主人或按指示调大上限/清理旧缓存。`
+    );
+  }
+  const l1Count = store.listItems({ status: 'all' }).filter((it) => !it.is_demo && it.penetration_level === 'L1').length;
+  if (l1Count > 0) {
+    reminders.push(
+      `库内有 ${l1Count} 条此前下载失败降级为 L1 的视频，可调用 clipvault_repair_queue(action="repair") 自动补录校验。`
+    );
+  }
+  return reminders;
+}
 
 const TOOLS = [
   {
@@ -155,8 +213,45 @@ const TOOLS = [
     },
   },
   {
+    name: 'clipvault_extract_frames',
+    description: '【Agent 自主定点抽帧】当自动关键帧没截到真正重要的页面（或读完逐字稿后发现更值钱的演示/代码/结论时刻）时，由 Agent 亲自指定 timestamps（如 ["00:18","00:54","01:35"]）与可选 captions/cover_index，引擎在每个时刻 ±1.2s 窗口内挑最清晰无糊帧并实时更新卡片关键帧、宫格图与封面；不传 timestamps 则重跑 PySceneDetect + 5 信号智能抽帧。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: '视频条目 ID' },
+        timestamps: { type: 'array', items: { type: 'string' }, description: 'Agent 亲自选定的关键时间点数组（如 ["00:15", "00:48", "01:22"]）；留空则自动重跑多信号场景抽帧' },
+        captions: { type: 'array', items: { type: 'string' }, description: '可选：与 timestamps 一一对应的画面说明' },
+        cover_index: { type: 'number', description: '可选：1-based 整数，指定第几帧设为卡片封面' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'clipvault_repair_queue',
+    description: '【失败自动补录与时长错配修复】扫描或自动修复库内的异常视频（下载失败降级 L1、本地 MP4 时长与原片严重不符、缺失本地缓存、或长片仅有 1 张弱关键帧），严格启用 ffprobe 时长校验防止错片入库。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['inspect', 'repair'], description: 'inspect 仅查看待修复清单；repair 执行自动补录并刷新异常关键帧（默认 inspect）' },
+        ids: { type: 'array', items: { type: 'number' }, description: '可选：只修复指定 ID 列表' },
+        limit: { type: 'number', description: '单次最多补录条数（默认 5，最多 20）' },
+        re_extract_frames: { type: 'boolean', description: '补录后是否同步用 PySceneDetect + 5 信号引擎重抽关键帧' },
+      },
+    },
+  },
+  {
+    name: 'clipvault_next_batch',
+    description: '【2.1 分批强制注入】领取下一批（每批 ≤3 条）待提炼入库的视频素材包，响应中强制内联硬质检红线、主人风格记忆、逐条必填清单与精确 commit --batch 命令，防止长对话遗忘规则或偷懒漏条。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batch: { type: 'number', description: '可选：指定查看第 N 批（默认自动返回下一批待处理批次）' },
+      },
+    },
+  },
+  {
     name: 'clipvault_stats',
-    description: '查看本地 ClipVault 知识库总览、领域分布、L1-L4 穿透等级统计、重点关注博主状态、本地存储占用、最新批次战报与关键文件路径。',
+    description: '查看本地 ClipVault 知识库总览、领域分布、L1-L4 穿透等级统计、重点关注博主状态、本地存储占用、待提交批次数、最新批次战报与关键文件路径。',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -192,6 +287,38 @@ async function handleToolCall(name, args = {}) {
     } else {
       const lim = Math.max(1, Math.min(15, Number(args.missing_limit) || 3));
       cliArgs.push('--missing', '--limit', String(lim));
+    }
+    return runPipelineCacheCli(cliArgs);
+  }
+
+  if (name === 'clipvault_extract_frames') {
+    const id = Number(args.id || 0);
+    if (!id) return { error: '请提供有效的视频条目 id' };
+    const cliArgs = ['extract-frames', '--id', String(id)];
+    if (Array.isArray(args.timestamps) && args.timestamps.length > 0) {
+      cliArgs.push('--timestamps', args.timestamps.map((t) => String(t || '').trim()).filter(Boolean).join(','));
+    }
+    if (Array.isArray(args.captions) && args.captions.length > 0) {
+      cliArgs.push('--captions-json', JSON.stringify(args.captions.map((c) => String(c || ''))));
+    }
+    if (args.cover_index) {
+      cliArgs.push('--cover-index', String(Number(args.cover_index)));
+    }
+    return runPipelineCacheCli(cliArgs);
+  }
+
+  if (name === 'clipvault_repair_queue') {
+    const action = String(args.action || 'inspect');
+    const cliArgs = ['repair'];
+    if (action === 'inspect') {
+      cliArgs.push('--dry-run');
+    } else {
+      if (Array.isArray(args.ids) && args.ids.length > 0) {
+        cliArgs.push('--id', args.ids.map(Number).filter(Boolean).join(','));
+      }
+      const lim = Math.max(1, Math.min(20, Number(args.limit) || 5));
+      cliArgs.push('--limit', String(lim));
+      if (args.re_extract_frames) cliArgs.push('--re-extract-frames');
     }
     return runPipelineCacheCli(cliArgs);
   }
@@ -275,6 +402,7 @@ async function handleToolCall(name, args = {}) {
       const creators = store.listFollowedCreators();
       const missing = creators.filter((c) => !c.sec_uid && !c.profile_url).map((c) => c.nickname);
       const pendingInit = creators.filter((c) => !c.initial_completed).map((c) => c.nickname);
+      const reminder = buildAgentReminder(store);
       return {
         count: creators.length,
         creators,
@@ -284,6 +412,7 @@ async function handleToolCall(name, args = {}) {
           missing.length > 0
             ? `发现以下重点关注博主还缺主页链接：${missing.join('、')}。请用一句自然大白话向主人要主页分享链接后再继续。`
             : '所有重点关注博主链接齐全。',
+        ...(reminder.length > 0 ? { _agent_reminder: reminder } : {}),
       };
     }
 
@@ -350,6 +479,7 @@ async function handleToolCall(name, args = {}) {
 
     if (name === 'clipvault_storage') {
       const action = String(args.action || 'status');
+      const reminder = buildAgentReminder(store);
       if (action === 'prune' || action === 'clear_all_videos') {
         return {
           ok: true,
@@ -370,23 +500,78 @@ async function handleToolCall(name, args = {}) {
           mediaDir: RUNTIME.mediaDir,
           store,
         }),
+        ...(reminder.length > 0 ? { _agent_reminder: reminder } : {}),
+      };
+    }
+
+    if (name === 'clipvault_next_batch') {
+      const batchInfo = readPendingBatchSummary();
+      if (!batchInfo) {
+        return {
+          ok: true,
+          all_done: true,
+          total_batches: 0,
+          message: '当前没有待处理的穿透批次，请先执行 pipeline plan 与 prepare。',
+          _agent_reminder: buildAgentReminder(store),
+        };
+      }
+      const { manifest } = batchInfo;
+      let targetEntry = null;
+      if (args.batch !== undefined) {
+        targetEntry = manifest.batches.find((b) => b.batch_index === Number(args.batch)) || null;
+        if (!targetEntry) return { error: `批次 ${args.batch} 不存在（共 ${manifest.total_batches} 批）` };
+      } else {
+        targetEntry = manifest.batches.find((b) => b.status !== 'completed') || null;
+      }
+      if (!targetEntry) {
+        return {
+          ok: true,
+          all_done: true,
+          total_batches: manifest.total_batches,
+          completed_batches: manifest.batches.length,
+          message: '全部批次均已通过硬质检并入库完成！',
+          _agent_reminder: buildAgentReminder(store),
+        };
+      }
+      if (!fs.existsSync(targetEntry.file)) {
+        return { error: `批次文件缺失：${targetEntry.file}，请重新执行 prepare` };
+      }
+      const batchDoc = JSON.parse(fs.readFileSync(targetEntry.file, 'utf8'));
+      const completed = manifest.batches.filter((b) => b.status === 'completed').length;
+      return {
+        ...batchDoc,
+        all_done: false,
+        batch_file: targetEntry.file,
+        batch_status: targetEntry.status,
+        progress: {
+          completed_batches: completed,
+          pending_batches: manifest.batches.length - completed,
+          total_batches: manifest.total_batches,
+        },
+        _agent_reminder: buildAgentReminder(store),
       };
     }
 
     if (name === 'clipvault_stats') {
       const stats = store.getStats();
       const storage = computeStorageStatus({ appRoot: APP_ROOT, dataDir: RUNTIME.dataDir, mediaDir: RUNTIME.mediaDir, store });
+      const batchInfo = readPendingBatchSummary();
+      const reminder = buildAgentReminder(store);
       return {
+        version: APP_VERSION,
         counts: stats.counts,
         levels: stats.levels,
         categories: stats.categories,
         followed_creators: stats.followed_creators,
         creator_zone_count: stats.creator_zone_count,
+        pending_batches: batchInfo ? batchInfo.pending_count : 0,
+        total_batches: batchInfo ? batchInfo.total_batches : 0,
         storage,
         recent_runs: stats.recent_runs.slice(0, 5),
         catalog_index_path: store.catalogIndexPath,
         style_memory_path: store.styleMemoryMirrorPath,
         pipeline_cli: path.resolve(APP_ROOT, 'src', 'server', 'pipeline.mjs'),
+        ...(reminder.length > 0 ? { _agent_reminder: reminder } : {}),
       };
     }
 
@@ -415,7 +600,7 @@ rl.on('line', (line) => {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'clipvault-mcp', version: '2.0.0' },
+        serverInfo: { name: 'clipvault-mcp', version: APP_VERSION },
       },
     });
   }

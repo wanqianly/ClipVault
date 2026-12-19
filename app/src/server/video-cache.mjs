@@ -290,8 +290,10 @@ export function enforceStorageGuard({ appRoot, dataDir, mediaDir, store, clearAl
 
     const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
     const abs = path.resolve(mediaDir, rel);
+    const relCheck = path.relative(path.resolve(mediaDir), abs);
+    const insideMedia = relCheck !== '' && !relCheck.startsWith('..') && !path.isAbsolute(relCheck);
     let fsize = 0;
-    if (abs.startsWith(path.resolve(mediaDir)) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+    if (insideMedia && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
       fsize = fs.statSync(abs).size;
       try {
         fs.unlinkSync(abs);

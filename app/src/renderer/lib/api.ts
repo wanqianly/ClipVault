@@ -296,6 +296,45 @@ export interface IntegrationInfo {
   agent_prompt: string;
 }
 
+export interface HealthInfo {
+  ok: boolean;
+  service: string;
+  version: string;
+  port: number;
+  data_dir: string;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  should_prompt: boolean;
+  dismissed_version: string;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  repo_url: string;
+  published_at: string;
+  assets: Array<{ name: string; size: number; url: string }>;
+  checked_at: string;
+  error?: string;
+}
+
+export interface FeedbackStatus {
+  state: 'pending' | 'snoozed' | 'starred';
+  never_prompt_again: boolean;
+  rating: number;
+  real_item_count: number;
+  opened_videos: number;
+  days_used: number;
+  milestone_reached: boolean;
+  should_prompt: boolean;
+  repo_url: string;
+  issues_new_url: string;
+  version: string;
+}
+
 export interface FilterState {
   status: string;
   platform: string;
@@ -447,6 +486,28 @@ export const api = {
     reqJson<StyleMemory>(`/api/style-memory/examples/${idx}`, { method: 'DELETE' }),
   clearStyleMemory: () =>
     reqJson<StyleMemory>('/api/style-memory/clear', { method: 'POST' }),
+  getHealth: () => reqJson<HealthInfo>('/api/health'),
+  checkUpdate: (force = false) =>
+    reqJson<UpdateCheckResult>(`/api/update-check${force ? '?force=1' : ''}`),
+  dismissUpdate: (version: string) =>
+    reqJson<{ ok: boolean; dismissed_version: string }>('/api/update-check/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version }),
+    }),
+  getFeedbackStatus: () => reqJson<FeedbackStatus>('/api/feedback/status'),
+  submitFeedbackAction: (payload: {
+    action: 'opened_video' | 'already_starred' | 'star_clicked' | 'snooze' | 'complain';
+    rating?: number;
+    note?: string;
+    tags?: string[];
+    days?: number;
+  }) =>
+    reqJson<FeedbackStatus>('/api/feedback/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   loadDemo: () => reqJson<{ ok: boolean; inserted: number }>('/api/demo/load', { method: 'POST' }),
   clearDemo: () => reqJson<{ ok: boolean; deleted: number }>('/api/demo/clear', { method: 'POST' }),
 };

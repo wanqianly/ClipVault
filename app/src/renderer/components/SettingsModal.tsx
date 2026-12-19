@@ -3,21 +3,34 @@ import { Dialog, Tabs } from 'radix-ui';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   BookOpen,
   Check,
   Copy,
+  ExternalLink,
   Film,
   FolderOpen,
   HardDrive,
   Info,
+  MessageSquareHeart,
   Palette,
   Plus,
+  RefreshCw,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, type AppConfig, type IntegrationInfo, type StorageStatus, type StyleMemory } from '@/lib/api';
+import {
+  api,
+  type AppConfig,
+  type FeedbackStatus,
+  type IntegrationInfo,
+  type StorageStatus,
+  type StyleMemory,
+  type UpdateCheckResult,
+} from '@/lib/api';
 import { cn, copyToClipboard, type ThemeId } from '@/lib/utils';
 import { Button } from './ui/button';
 
@@ -25,6 +38,7 @@ interface DesktopBridge {
   isDesktop?: boolean;
   getAppInfo?: () => Promise<{ version: string; dataDir: string; isPackaged: boolean }>;
   openDataDir?: () => Promise<void>;
+  openExternal?: (url: string) => Promise<void>;
   getAutoLaunch?: () => Promise<boolean>;
   setAutoLaunch?: (enabled: boolean) => Promise<boolean>;
 }
@@ -40,6 +54,10 @@ interface SettingsModalProps {
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onRefreshStorage: () => Promise<void>;
   integration: IntegrationInfo | null;
+  updateInfo?: UpdateCheckResult | null;
+  onCheckUpdate?: (force?: boolean) => Promise<UpdateCheckResult | null>;
+  feedbackStatus?: FeedbackStatus | null;
+  onOpenStarDialog?: () => void;
 }
 
 const THEMES: Array<{
@@ -79,19 +97,35 @@ export function SettingsModal({
   onSaveConfig,
   onRefreshStorage,
   integration,
+  updateInfo,
+  onCheckUpdate,
+  feedbackStatus,
+  onOpenStarDialog,
 }: SettingsModalProps) {
   const [tab, setTab] = React.useState<'appearance' | 'storage' | 'guide' | 'memory' | 'about'>(defaultTab);
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('2.0.0');
+  const [appVersion, setAppVersion] = React.useState('2.1.0');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
+  const [checkingUpdate, setCheckingUpdate] = React.useState(false);
   const [customLimitInput, setCustomLimitInput] = React.useState('10');
 
   const desktop = (window as unknown as { clipvaultDesktop?: DesktopBridge }).clipvaultDesktop;
   const isDesktop = Boolean(desktop?.isDesktop);
+
+  const openExternal = React.useCallback(
+    (url: string) => {
+      if (desktop?.openExternal) {
+        desktop.openExternal(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'));
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [desktop]
+  );
 
   const loadStyleMemory = React.useCallback(async () => {
     try {
@@ -113,11 +147,35 @@ export function SettingsModal({
         if (info?.version) setAppVersion(info.version);
         if (info?.dataDir) setDataDir(info.dataDir);
       }).catch(() => {});
+    } else {
+      api.getHealth().then((h) => {
+        if (h?.version) setAppVersion(h.version);
+        if (h?.data_dir) setDataDir(h.data_dir);
+      }).catch(() => {});
     }
     if (desktop?.getAutoLaunch) {
       desktop.getAutoLaunch().then((v) => setAutoLaunch(Boolean(v))).catch(() => {});
     }
   }, [open, defaultTab, loadStyleMemory, onRefreshStorage, config?.storage?.max_limit_gb, desktop]);
+
+  const handleManualUpdateCheck = async () => {
+    if (!onCheckUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await onCheckUpdate(true);
+      if (!info) {
+        toast.error('检查更新失败，请检查网络连接');
+      } else if (!info.ok && info.error) {
+        toast.error(`暂时无法连接 GitHub：${info.error}`);
+      } else if (info.has_update) {
+        toast.success(`发现新版本 v${info.latest_version}！可点击下方按钮直接下载更新`);
+      } else {
+        toast.success(`当前 v${info.current_version} 已是 GitHub 最新正式版`);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const storageCfg = config?.storage ?? {
     video_cache_enabled: true,
@@ -662,7 +720,7 @@ export function SettingsModal({
                               一键教会你的 Agent 干活（发给豆包 / Claude / Codex / OpenClaw 等）
                             </h3>
                             <p className="text-[11.5px] text-[var(--cv-ink-2)] m-0 mt-0.5">
-                              已内置全部 2.0 规则：新视频必可播、带 [MM:SS] 同步时间码、评论热评、重点博主 1 年 15 精品+48h 新作与存储守护。
+                              已内置 2.1 分批强制注入（每批 3 条 + 服务端硬质检防偷懒）：新视频必可播、带 [MM:SS] 同步时间码、评论热评、重点博主 1 年 15 精品+48h 新作与存储守护。
                             </p>
                           </div>
                           <Button
@@ -671,11 +729,11 @@ export function SettingsModal({
                             className="shrink-0"
                             onClick={async () => {
                               await copyToClipboard(integration.agent_prompt);
-                              toast.success('已复制 ClipVault 2.0 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
+                              toast.success('已复制 ClipVault 2.1 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
                             }}
                           >
                             <Copy className="w-3.5 h-3.5" />
-                            <span>一键复制 2.0 指令</span>
+                            <span>一键复制 2.1 指令</span>
                           </Button>
                         </div>
                         <pre className="m-0 p-2.5 max-h-[112px] overflow-y-auto cv-scroller rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink-2)]">
@@ -708,14 +766,14 @@ export function SettingsModal({
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
-                          接入支持 MCP 的 Agent（12 个全权运维工具）
+                          接入支持 MCP 的 Agent（15 个全权运维工具）
                         </h3>
                         <Button
                           size="sm"
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault 2.0 MCP 配置 JSON');
+                            toast.success('已复制 ClipVault 2.1 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />
@@ -726,7 +784,7 @@ export function SettingsModal({
                         • <strong>任意 Agent 通用（如豆包）</strong>：直接让它读本地目录索引{' '}
                         <code className="font-mono text-[11px]">{integration?.catalog_index_path || 'data/catalog_index.md'}</code>{' '}
                         或运行 <code className="font-mono text-[11px]">node search-cli.mjs search "关键词"</code>。<br />
-                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 12 个全权工具（查库、重点博主管理、补缓存旧视频、查/清存储、改配置与风格记忆）。
+                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 15 个全权工具（分批领活 <code className="font-mono text-[11px]">clipvault_next_batch</code>、自主定点抽帧 <code className="font-mono text-[11px]">clipvault_extract_frames</code>、失败自动补录 <code className="font-mono text-[11px]">clipvault_repair_queue</code>、查库、重点博主、补缓存旧视频、查/清存储、改配置与风格记忆）。
                       </p>
                       <pre className="m-0 p-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] overflow-x-auto">
                         {mcpSnippet}
@@ -856,6 +914,93 @@ export function SettingsModal({
                         </p>
                       </div>
                     </div>
+
+                    {/* GitHub Release Update Checker Card */}
+                    <section className="p-4 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3">
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-[13px] font-bold text-[var(--cv-ink)]">GitHub 版本更新检测</span>
+                            {updateInfo?.has_update ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--cv-done-soft)] text-[var(--cv-done)]">
+                                <ArrowUpCircle className="w-3 h-3" /> 发现新版本 v{updateInfo.latest_version}
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
+                                当前 v{appVersion} 已是最新
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11.5px] text-[var(--cv-ink-muted)]">
+                            源仓库：https://github.com/wanqianly/ClipVault
+                            {updateInfo?.checked_at
+                              ? ` · 上次检查 ${new Date(updateInfo.checked_at).toLocaleString('zh-CN', { hour12: false })}`
+                              : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <Button
+                            size="sm"
+                            variant="subtle"
+                            disabled={checkingUpdate}
+                            onClick={() => void handleManualUpdateCheck()}
+                          >
+                            <RefreshCw className={cn('w-3.5 h-3.5', checkingUpdate && 'animate-spin')} />
+                            <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
+                          </Button>
+                          {updateInfo?.has_update && (
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              onClick={() => openExternal(updateInfo.release_url)}
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>前往下载 v{updateInfo.latest_version}</span>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      {updateInfo?.has_update && updateInfo.release_notes && (
+                        <div className="p-3 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink-2)] max-h-[110px] overflow-y-auto cv-scroller whitespace-pre-wrap leading-relaxed">
+                          {updateInfo.release_notes}
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Open Source Support: Rate 1-5 Stars / Go Star / Complaint */}
+                    <section className="p-4 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-3 flex-wrap">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <MessageSquareHeart className="w-4 h-4 text-[var(--cv-accent)] shrink-0" />
+                          <span className="text-[13px] font-bold text-[var(--cv-ink)]">喜欢 ClipVault 或有地方想吐槽？</span>
+                          {feedbackStatus?.never_prompt_again && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--cv-done-soft)] text-[var(--cv-done)]">
+                              <Check className="w-3 h-3" /> 感谢已点 Star
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[12px] text-[var(--cv-ink-muted)] m-0">
+                          给 1~5 星评价、跳转 GitHub 点个 Star，或直接打开吐槽框把卡点提给作者。
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {onOpenStarDialog && (
+                          <Button size="sm" variant="primary" onClick={onOpenStarDialog}>
+                            <Star className="w-3.5 h-3.5 fill-current" />
+                            <span>评分 / 点 Star / 我要吐槽</span>
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="subtle"
+                          onClick={() => openExternal(updateInfo?.repo_url || 'https://github.com/wanqianly/ClipVault')}
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>GitHub 主页</span>
+                        </Button>
+                      </div>
+                    </section>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px]">
                       <div className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-surface)] space-y-1">

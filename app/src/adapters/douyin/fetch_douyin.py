@@ -11,8 +11,11 @@ ClipVault Official Douyin Adapter (fetch_douyin.py)
 import argparse
 import asyncio
 import json
+import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -583,27 +586,155 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 300, m
         })
 
 
-def download_stream_http(stream_url: str, out_path: Path, cookie_header: str = "") -> int:
-    req = urllib.request.Request(
-        stream_url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Referer": "https://www.douyin.com/",
-            **({"Cookie": cookie_header} if cookie_header else {}),
-        },
-    )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(req, timeout=90) as resp, open(out_path, "wb") as f:
-        total = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
+def find_ffprobe() -> str:
+    env_p = os.environ.get("FFPROBE_PATH", "")
+    if env_p and os.path.exists(env_p):
+        return env_p
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    for common in (Path(r"C:\ffmpeg\bin\ffprobe.exe"), Path(r"C:\Program Files\ffmpeg\bin\ffprobe.exe")):
+        if common.exists():
+            return str(common)
+    return ""
+
+
+def probe_mp4_integrity(video_path: Path, expected_dur_sec: float = 0.0, from_sniffed_fallback: bool = False) -> tuple[bool, float, str]:
+    """
+    严格校验下载的 MP4 文件完整性与时长匹配：
+    1. 拒绝 HTML/JSON 报错页与 <12KB 空壳
+    2. ffprobe 核实真实视频流、分辨率 >=120px 与有效时长
+    3. 严防错下 2 秒页面动效（如抖音小兔/引导片）或网络断流半截视频（如 69s 只下到 46s）
+    """
+    if not video_path.exists():
+        return False, 0.0, "文件不存在"
+    size = video_path.stat().st_size
+    if size < 12_000:
+        return False, 0.0, f"文件过小（{size} B）"
+    try:
+        head = video_path.read_bytes()[:64].lstrip().lower()
+        if head.startswith((b"<html", b"<!doc", b"<?xml", b'{"status', b'{"code', b'{"error')):
+            return False, 0.0, "返回内容为网页或接口错误文本而非视频流"
+    except Exception:
+        return False, 0.0, "无法读取文件头"
+
+    ffprobe_bin = find_ffprobe()
+    if not ffprobe_bin:
+        return True, expected_dur_sec, ""
+
+    try:
+        res = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+        if res.returncode != 0:
+            return False, 0.0, "ffprobe 无法解析该 MP4（文件损坏或格式非法）"
+        data = json.loads(res.stdout or "{}")
+        actual_dur = float((data.get("format") or {}).get("duration") or 0.0)
+        has_vid = False
+        w = h = 0
+        for s in data.get("streams") or []:
+            if s.get("codec_type") == "video":
+                has_vid = True
+                w = int(s.get("width") or 0)
+                h = int(s.get("height") or 0)
+                if actual_dur <= 0 and s.get("duration"):
+                    actual_dur = float(s.get("duration") or 0.0)
                 break
-            f.write(chunk)
-            total += len(chunk)
-            if total > 350 * 1024 * 1024:
-                raise RuntimeError("视频超过 350MB 安全上限")
-    return total
+        if not has_vid or w < 120 or h < 120 or actual_dur <= 0.6:
+            return False, actual_dur, f"缺少有效视频画面或时长异常（{w}x{h}, {actual_dur:.1f}s）"
+
+        # Anti-mascot / anti-truncation duration verification!
+        if expected_dur_sec >= 8.0:
+            min_ok = max(3.8, expected_dur_sec * 0.70)
+            max_ok = expected_dur_sec * 1.40 + 6.0
+            if actual_dur < min_ok or actual_dur > max_ok:
+                return (
+                    False,
+                    actual_dur,
+                    f"下载时长严重不匹配（实际 {actual_dur:.1f}s，原片应为 {expected_dur_sec:.1f}s，疑似抓到页面装饰小动画或网络半截流）",
+                )
+        elif from_sniffed_fallback and actual_dur < 4.5:
+            return False, actual_dur, f"页面嗅探到的短片段仅 {actual_dur:.1f}s，疑似非目标正片"
+
+        return True, actual_dur, ""
+    except Exception as e:
+        return False, 0.0, f"视频完整性校验异常: {str(e)[:100]}"
+
+
+def extract_detail_video_urls(vid_obj: dict) -> list[str]:
+    """从 aweme_detail.video 提取高兼容性 MP4 候选地址（优先 H.264 + bit_rate 列表，过滤纯音频流）。"""
+    out: list[str] = []
+    if not isinstance(vid_obj, dict):
+        return out
+
+    def add_url(u: str):
+        if isinstance(u, str) and u.startswith("http") and "tos-cn-ve-2774" not in u and u not in out:
+            out.append(u)
+
+    for addr_key in ("play_addr_h264", "play_addr", "download_addr"):
+        for vu in (vid_obj.get(addr_key) or {}).get("url_list") or []:
+            add_url(vu)
+
+    bit_rates = vid_obj.get("bit_rate") or []
+    if isinstance(bit_rates, list):
+        # Prefer H.264 (is_h265 == 0) first for maximum compatibility
+        sorted_br = sorted(
+            [b for b in bit_rates if isinstance(b, dict)],
+            key=lambda b: (1 if int(b.get("is_h265") or 0) == 0 else 0, int(b.get("bit_rate") or 0)),
+            reverse=True,
+        )
+        for br in sorted_br:
+            for vu in (br.get("play_addr") or {}).get("url_list") or []:
+                add_url(vu)
+    return out
+
+
+def download_stream_http(stream_url: str, out_path: Path, cookie_header: str = "", retries: int = 2) -> int:
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            req = urllib.request.Request(
+                stream_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Referer": "https://www.douyin.com/",
+                    **({"Cookie": cookie_header} if cookie_header else {}),
+                },
+            )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if any(bad in ct for bad in ("text/html", "application/json", "text/plain")):
+                    raise RuntimeError(f"非媒体响应 Content-Type={ct}")
+                expected_len = 0
+                try:
+                    expected_len = int(resp.headers.get("Content-Length") or 0)
+                except Exception:
+                    expected_len = 0
+
+                total = 0
+                with open(out_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        total += len(chunk)
+                        if total > 350 * 1024 * 1024:
+                            raise RuntimeError("视频超过 350MB 安全上限")
+                if expected_len > 10_000 and total < int(expected_len * 0.98):
+                    raise RuntimeError(f"下载不完整（收到 {total} / {expected_len} B，疑似中途断流）")
+                return total
+        except Exception as e:
+            last_err = e
+            out_path.unlink(missing_ok=True)
+            if attempt + 1 < retries:
+                time.sleep(1.2)
+    raise last_err or RuntimeError("下载流失败")
 
 
 def download_image_slides(image_urls: list[str], slides_dir: Path, cookie_header: str = "") -> list[str]:
@@ -802,6 +933,7 @@ async def do_download(
     with_comments: bool = True,
     slides_dir: Path | None = None,
     out_meta: Path | None = None,
+    expected_duration: float = 0.0,
 ):
     cookies = load_cookies(auth_file)
     cookie_header = "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("name"))
@@ -811,126 +943,147 @@ async def do_download(
             out_meta.parent.mkdir(parents=True, exist_ok=True)
             out_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Fast path only when comments are explicitly skipped AND stream_url is a real video (not BGM mp3)
+    # Fast path only when comments are explicitly skipped AND stream_url passes strict MP4 + duration integrity verification!
     if stream_url and not with_comments and "tos-cn-ve-2774" not in stream_url:
         try:
-            sz = download_stream_http(stream_url, out_path, cookie_header)
-            if sz > 10_000:
-                write_meta({"media_kind": "video", "comments": [], "article_text": "", "image_paths": []})
-                emit({"ok": True, "media_kind": "video", "path": str(out_path), "size_bytes": sz, "via": "direct_stream", "comments_count": 0})
+            sz = download_stream_http(stream_url, out_path, cookie_header, retries=2)
+            ok_vid, actual_dur, _ = probe_mp4_integrity(out_path, expected_dur_sec=expected_duration, from_sniffed_fallback=False)
+            if sz > 12_000 and ok_vid:
+                write_meta({
+                    "media_kind": "video",
+                    "comments": [],
+                    "article_text": "",
+                    "image_paths": [],
+                    "actual_duration_sec": round(actual_dur, 1),
+                    "expected_duration_sec": round(expected_duration, 1),
+                })
+                emit({
+                    "ok": True,
+                    "media_kind": "video",
+                    "path": str(out_path),
+                    "size_bytes": sz,
+                    "actual_duration_sec": round(actual_dur, 1),
+                    "via": "direct_stream",
+                    "comments_count": 0,
+                })
                 return
+            out_path.unlink(missing_ok=True)
         except Exception:
             out_path.unlink(missing_ok=True)
 
     from playwright.async_api import async_playwright
 
     target_url = url or f"https://www.douyin.com/video/{video_id}"
-    detail_urls: list[str] = []  # ONLY trusted video URLs from THIS exact aweme_detail
-    found_urls: list[str] = []
-    detail_obj: dict = {}
-    raw_comments: list = []
-    captcha_hit = False
 
-    async with async_playwright() as p:
-        browser = await launch_browser_with_fallback(p, headless=True)
-        context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
-        if cookies:
-            await context.add_cookies(cookies)
-        page = await context.new_page()
+    async def probe_video_page(headless: bool) -> dict:
+        detail_urls_local: list[str] = []
+        found_urls_local: list[str] = []
+        detail_local: dict = {}
+        comments_local: list = []
+        captcha_local = False
+        err_local = ""
 
-        async def on_resp(resp):
-            u = resp.url
-            ct = resp.headers.get("content-type", "")
-            if "/aweme/v1/web/aweme/detail/" in u:
-                try:
-                    data = await resp.json()
-                    detail = data.get("aweme_detail") or {}
-                    d_vid = str(detail.get("aweme_id") or "")
-                    if detail and (not video_id or not d_vid or d_vid == str(video_id)):
-                        detail_obj.update(detail)
-                        vid_obj = detail.get("video") or {}
-                        for addr_key in ("play_addr_h264", "play_addr"):
-                            urls = (vid_obj.get(addr_key) or {}).get("url_list") or []
-                            for vu in urls:
-                                if isinstance(vu, str) and vu.startswith("http") and "tos-cn-ve-2774" not in vu and vu not in detail_urls:
-                                    detail_urls.append(vu)
-                except Exception:
-                    pass
-            elif "/aweme/v1/web/comment/list/" in u:
-                try:
-                    if not video_id or f"aweme_id={video_id}" in u:
-                        data = await resp.json()
-                        cmts = data.get("comments") or []
-                        if isinstance(cmts, list):
-                            raw_comments.extend(cmts)
-                except Exception:
-                    pass
-            elif "video/mp4" in ct or ("douyinvod.com" in u and "mime_type=video_mp4" in u):
-                if u not in found_urls:
-                    found_urls.append(u)
+        async with async_playwright() as p:
+            browser = await launch_browser_with_fallback(p, headless=headless)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
+            if cookies:
+                await context.add_cookies(cookies)
+            page = await context.new_page()
 
-        page.on("response", on_resp)
-        try:
-            await page.goto(target_url, wait_until="commit", timeout=45000)
-            detail_arrived_sec = -1
-            for sec in range(42):
-                await asyncio.sleep(1.0)
-                has_detail = bool(detail_obj)
-                if has_detail and detail_arrived_sec < 0:
-                    detail_arrived_sec = sec
-                has_cmts = (not with_comments) or len(raw_comments) > 0
-                if has_detail and has_cmts:
-                    await asyncio.sleep(1.2)
-                    break
-                if has_detail and with_comments and int((detail_obj.get("statistics") or {}).get("comment_count") or 0) == 0:
-                    break
-                # 详情到达后再多等最多 7 秒让评论接口返回（避免 20s 详情到达时立刻 break 漏掉 22s 才回的评论）
-                if detail_arrived_sec >= 0 and (sec - detail_arrived_sec) >= 7:
-                    break
-                if sec % 4 == 3:
+            async def on_resp(resp):
+                u = resp.url
+                ct = resp.headers.get("content-type", "")
+                if "/aweme/v1/web/aweme/detail/" in u:
                     try:
-                        txt = await page.inner_text("body")
-                        if "验证" in txt and ("滑块" in txt or "拖动" in txt):
-                            captcha_hit = True
-                            break
+                        data = await resp.json()
+                        detail = data.get("aweme_detail") or {}
+                        d_vid = str(detail.get("aweme_id") or "")
+                        if detail and (not video_id or not d_vid or d_vid == str(video_id)):
+                            detail_local.update(detail)
+                            for vu in extract_detail_video_urls(detail.get("video") or {}):
+                                if vu not in detail_urls_local:
+                                    detail_urls_local.append(vu)
                     except Exception:
                         pass
-            # 如果是长文帖且接口只返回截断摘要，再顺手从已渲染页面提取完整长文正文
-            if detail_obj and int(detail_obj.get("aweme_type") or 0) == 163:
-                try:
-                    dom_article = await page.evaluate(
-                        """() => {
-                        const nodes = Array.from(document.querySelectorAll('article, [class*="article"], [class*="long-text"], [class*="note"]'));
-                        const texts = nodes.map(n => (n.innerText || '').trim()).filter(t => t.length > 120);
-                        texts.sort((a, b) => b.length - a.length);
-                        return texts[0] || '';
-                    }"""
-                    )
-                    if dom_article and len(dom_article) > len(extract_article_text(detail_obj)):
-                        detail_obj["_dom_article_text"] = dom_article[:12000]
-                except Exception:
-                    pass
-            if not detail_urls and not found_urls and not detail_obj:
-                try:
-                    src_val = await page.evaluate("() => document.querySelector('video source, video')?.src || ''")
-                    if src_val and src_val.startswith("http") and "tos-cn-ve-2774" not in src_val:
-                        found_urls.append(src_val)
-                except Exception:
-                    pass
-        except Exception as e:
-            await browser.close()
-            if stream_url and "tos-cn-ve-2774" not in stream_url:
-                try:
-                    sz = download_stream_http(stream_url, out_path, cookie_header)
-                    if sz > 10_000:
-                        write_meta({"media_kind": "video", "comments": [], "article_text": "", "image_paths": []})
-                        emit({"ok": True, "media_kind": "video", "path": str(out_path), "size_bytes": sz, "via": "direct_stream_fallback", "comments_count": 0})
-                        return
-                except Exception:
-                    out_path.unlink(missing_ok=True)
-            emit({"ok": False, "status": "video_unavailable", "reason": f"打开视频页失败: {str(e)[:120]}"})
-            return
-        await browser.close()
+                elif "/aweme/v1/web/comment/list/" in u:
+                    try:
+                        if not video_id or f"aweme_id={video_id}" in u:
+                            data = await resp.json()
+                            cmts = data.get("comments") or []
+                            if isinstance(cmts, list):
+                                comments_local.extend(cmts)
+                    except Exception:
+                        pass
+                elif ("video/mp4" in ct or ("douyinvod.com" in u and "mime_type=video_mp4" in u)):
+                    # Ignore tiny UI mascot/sticker/banner animations from unrelated CDN paths
+                    if "tos-cn-ve-2774" not in u and u not in found_urls_local:
+                        found_urls_local.append(u)
+
+            page.on("response", on_resp)
+            try:
+                await page.goto(target_url, wait_until="commit", timeout=45000)
+                detail_arrived_sec = -1
+                for sec in range(38):
+                    await asyncio.sleep(1.0)
+                    has_detail = bool(detail_local)
+                    if has_detail and detail_arrived_sec < 0:
+                        detail_arrived_sec = sec
+                    has_cmts = (not with_comments) or len(comments_local) > 0
+                    if has_detail and has_cmts:
+                        await asyncio.sleep(1.2)
+                        break
+                    if has_detail and with_comments and int((detail_local.get("statistics") or {}).get("comment_count") or 0) == 0:
+                        break
+                    if detail_arrived_sec >= 0 and (sec - detail_arrived_sec) >= 7:
+                        break
+                    if sec % 4 == 3:
+                        try:
+                            txt = await page.inner_text("body")
+                            if "验证" in txt and ("滑块" in txt or "拖动" in txt):
+                                captcha_local = True
+                                break
+                        except Exception:
+                            pass
+                if detail_local and int(detail_local.get("aweme_type") or 0) == 163:
+                    try:
+                        dom_article = await page.evaluate(
+                            """() => {
+                            const nodes = Array.from(document.querySelectorAll('article, [class*="article"], [class*="long-text"], [class*="note"]'));
+                            const texts = nodes.map(n => (n.innerText || '').trim()).filter(t => t.length > 120);
+                            texts.sort((a, b) => b.length - a.length);
+                            return texts[0] || '';
+                        }"""
+                        )
+                        if dom_article and len(dom_article) > len(extract_article_text(detail_local)):
+                            detail_local["_dom_article_text"] = dom_article[:12000]
+                    except Exception:
+                        pass
+            except Exception as e:
+                err_local = str(e)[:140]
+            finally:
+                await browser.close()
+
+        return {
+            "detail_urls": detail_urls_local,
+            "found_urls": found_urls_local,
+            "detail_obj": detail_local,
+            "raw_comments": comments_local,
+            "captcha_hit": captcha_local,
+            "error": err_local,
+        }
+
+    # Try headless first; if Douyin served a blank risk-control shell (no detail_obj & no captcha), auto-retry once with visible window!
+    page_res = await probe_video_page(headless=True)
+    if not page_res["detail_obj"] and not page_res["captcha_hit"]:
+        retry_res = await probe_video_page(headless=False)
+        if retry_res["detail_obj"] or len(retry_res["detail_urls"]) > len(page_res["detail_urls"]):
+            page_res = retry_res
+
+    detail_urls = page_res["detail_urls"]
+    found_urls = page_res["found_urls"]
+    detail_obj = page_res["detail_obj"]
+    raw_comments = page_res["raw_comments"]
+    captcha_hit = page_res["captcha_hit"]
 
     if captcha_hit and not detail_obj and not detail_urls:
         emit({"ok": False, "status": "captcha_blocked", "reason": "打开视频详情触发抖音安全验证，已熔断停止"})
@@ -946,6 +1099,11 @@ async def do_download(
     article_text = detail_obj.get("_dom_article_text") or extract_article_text(detail_obj)
     image_urls = extract_image_urls(detail_obj)
     cover_urls = ((detail_obj.get("video") or {}).get("origin_cover") or (detail_obj.get("video") or {}).get("cover") or {}).get("url_list") or []
+
+    # Ground-truth expected duration from aweme_detail (ms -> sec), fallback to CLI --expected-duration
+    raw_detail_ms = float((detail_obj.get("video") or {}).get("duration") or detail_obj.get("duration") or 0.0)
+    detail_dur_sec = (raw_detail_ms / 1000.0) if raw_detail_ms > 1000 else raw_detail_ms
+    strict_expected_dur = detail_dur_sec if detail_dur_sec >= 1.0 else expected_duration
 
     is_article = aweme_type == 163 or len(article_text) >= 30
     is_image_note = (aweme_type == 68 or (len(image_urls) > 0 and not detail_urls)) and not is_article
@@ -980,21 +1138,31 @@ async def do_download(
             emit({"ok": True, "media_kind": "image_note", "path": "", "slides_count": len(saved_imgs), "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "image_slides"})
             return
 
-    # Strictly prefer THIS video's detail_urls, then catalog stream_url, and only last sniffed found_urls
-    candidates: list[str] = []
+    # Strictly try verified aweme_detail URLs FIRST, then catalog stream_url, and ONLY last sniffed found_urls (with anti-mascot duration check!)
+    candidates: list[tuple[str, bool]] = []
+    seen_cands: set[str] = set()
     for u in detail_urls:
-        if u not in candidates:
-            candidates.append(u)
-    if stream_url and "tos-cn-ve-2774" not in stream_url and stream_url not in candidates:
-        candidates.append(stream_url)
+        if u not in seen_cands:
+            seen_cands.add(u)
+            candidates.append((u, False))
+    if stream_url and "tos-cn-ve-2774" not in stream_url and stream_url not in seen_cands:
+        seen_cands.add(stream_url)
+        candidates.append((stream_url, False))
     for u in found_urls:
-        if u not in candidates:
-            candidates.append(u)
+        if u not in seen_cands:
+            seen_cands.add(u)
+            candidates.append((u, True))
 
-    for candidate in candidates:
+    reject_reasons: list[str] = []
+    for candidate, is_sniffed in candidates:
         try:
-            sz = download_stream_http(candidate, out_path, cookie_header)
-            if sz > 10_000:
+            sz = download_stream_http(candidate, out_path, cookie_header, retries=2)
+            ok_vid, actual_dur, reason = probe_mp4_integrity(
+                out_path,
+                expected_dur_sec=strict_expected_dur,
+                from_sniffed_fallback=is_sniffed,
+            )
+            if ok_vid:
                 meta = {
                     "media_kind": "video",
                     "article_text": article_text,
@@ -1002,16 +1170,37 @@ async def do_download(
                     "comments": top_comments,
                     "author_sec_uid": author_sec_uid,
                     "author_avatar": author_avatar,
+                    "actual_duration_sec": round(actual_dur, 1),
+                    "expected_duration_sec": round(strict_expected_dur, 1),
                 }
                 write_meta(meta)
-                emit({"ok": True, "media_kind": "video", "path": str(out_path), "size_bytes": sz, "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "page_intercept"})
+                emit({
+                    "ok": True,
+                    "media_kind": "video",
+                    "path": str(out_path),
+                    "size_bytes": sz,
+                    "actual_duration_sec": round(actual_dur, 1),
+                    "expected_duration_sec": round(strict_expected_dur, 1),
+                    "comments_count": len(top_comments),
+                    "meta_path": str(out_meta) if out_meta else "",
+                    "via": "page_detail" if not is_sniffed else "page_sniff_verified",
+                })
                 return
-        except Exception:
+            reject_reasons.append(reason)
+            out_path.unlink(missing_ok=True)
+        except Exception as e:
+            reject_reasons.append(str(e)[:80])
             out_path.unlink(missing_ok=True)
 
     if top_comments or author_sec_uid:
         write_meta({"media_kind": "unavailable", "article_text": article_text, "image_paths": [], "comments": top_comments, "author_sec_uid": author_sec_uid, "author_avatar": author_avatar})
-    emit({"ok": False, "status": "video_unavailable", "comments_count": len(top_comments), "reason": "视频可能已删除、设为私密或受地区/防盗链限制，建议降级为 L1 元数据穿透"})
+    err_summary = reject_reasons[0] if reject_reasons else (page_res["error"] or "视频可能已删除、设为私密或受限流影响")
+    emit({
+        "ok": False,
+        "status": "duration_mismatch" if any("时长" in r for r in reject_reasons) else "video_unavailable",
+        "comments_count": len(top_comments),
+        "reason": f"未能获取到通过时长与完整性校验的正片（{err_summary}），已拒绝错片/残片入库，可稍后通过 repair 自动补录",
+    })
 
 
 def main():
@@ -1029,6 +1218,7 @@ def main():
     parser.add_argument("--out", default="")
     parser.add_argument("--slides-dir", default="")
     parser.add_argument("--out-meta", default="")
+    parser.add_argument("--expected-duration", type=float, default=0.0)
     parser.add_argument("--no-comments", action="store_true")
     args = parser.parse_args()
 
@@ -1056,6 +1246,7 @@ def main():
                 with_comments=not args.no_comments,
                 slides_dir=Path(args.slides_dir) if args.slides_dir else None,
                 out_meta=Path(args.out_meta) if args.out_meta else None,
+                expected_duration=max(0.0, float(args.expected_duration or 0.0)),
             )
         )
 

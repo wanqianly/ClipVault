@@ -70,7 +70,7 @@ function checkPythonStack() {
 import json, importlib, os
 from pathlib import Path
 mods = {}
-for m in ['cv2', 'PIL', 'numpy', 'faster_whisper', 'playwright']:
+for m in ['cv2', 'PIL', 'numpy', 'scenedetect', 'faster_whisper', 'playwright']:
     try:
         importlib.import_module(m)
         mods[m] = True

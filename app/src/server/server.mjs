@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,11 +25,226 @@ const INBOX_DIR = RUNTIME.inboxDir;
 const PROCESSED_DIR = path.join(INBOX_DIR, '_processed');
 const FAILED_DIR = path.join(INBOX_DIR, '_failed');
 
-let APP_VERSION = '2.0.0';
-try {
-  const pkgPath = path.join(APP_ROOT, 'package.json');
-  if (fs.existsSync(pkgPath)) APP_VERSION = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || APP_VERSION;
-} catch {}
+const REPO_SLUG = 'wanqianly/ClipVault';
+const REPO_URL = `https://github.com/${REPO_SLUG}`;
+const REPO_RELEASES_URL = `${REPO_URL}/releases`;
+const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
+
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '2.1.0';
+if (!process.env.CLIPVAULT_APP_VERSION) {
+  try {
+    const pkgPath = path.join(APP_ROOT, 'package.json');
+    if (fs.existsSync(pkgPath)) APP_VERSION = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || APP_VERSION;
+  } catch {}
+}
+
+function isInsideDir(targetAbs, baseDirAbs) {
+  const rel = path.relative(path.resolve(baseDirAbs), path.resolve(targetAbs));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function safeDecodeUri(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+}
+
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number(n) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number(n) || 0);
+  const len = Math.max(3, pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+function fetchHttpsJson(urlStr, timeoutMs = 5500) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      urlStr,
+      {
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': `ClipVault/${APP_VERSION} (Windows; Local-First)`,
+          Accept: 'application/vnd.github+json',
+        },
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          fetchHttpsJson(res.headers.location, timeoutMs).then(resolve, reject);
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            resolve({ status: res.statusCode || 0, data: parsed });
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('检查更新超时'));
+    });
+  });
+}
+
+async function checkGithubUpdate(force = false) {
+  const now = Date.now();
+  const cacheTtlMs = 6 * 60 * 60 * 1000;
+  const dismissedVersion = String(store.getSetting('update_dismissed_version') || '');
+  const cachedRaw = store.getSetting('update_check_cache');
+  let cached = null;
+  if (cachedRaw) {
+    try { cached = JSON.parse(cachedRaw); } catch {}
+  }
+
+  if (!force && cached && cached.checked_at && now - Number(cached.checked_at) < cacheTtlMs) {
+    const hasUpdate = compareSemver(cached.latest_version, APP_VERSION) > 0;
+    return {
+      ok: true,
+      cached: true,
+      offline: Boolean(cached.offline),
+      current_version: APP_VERSION,
+      latest_version: cached.latest_version || APP_VERSION,
+      has_update: hasUpdate,
+      should_prompt: hasUpdate && dismissedVersion !== cached.latest_version,
+      dismissed_version: dismissedVersion,
+      release_name: cached.release_name || '',
+      release_url: cached.release_url || REPO_RELEASES_URL,
+      repo_url: REPO_URL,
+      published_at: cached.published_at || '',
+      release_notes: cached.release_notes || '',
+      assets: Array.isArray(cached.assets) ? cached.assets : [],
+      checked_at: new Date(Number(cached.checked_at)).toISOString(),
+    };
+  }
+
+  try {
+    const resp = await fetchHttpsJson(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`, 5500);
+    if (resp.status !== 200 || !resp.data?.tag_name) {
+      throw new Error(`GitHub API HTTP ${resp.status}`);
+    }
+    const d = resp.data;
+    const latest = String(d.tag_name || '').replace(/^v/i, '').trim() || APP_VERSION;
+    const assets = Array.isArray(d.assets)
+      ? d.assets.map((a) => ({
+          name: String(a.name || ''),
+          size: Number(a.size || 0),
+          size_mb: Number(((Number(a.size || 0)) / (1024 * 1024)).toFixed(2)),
+          url: String(a.browser_download_url || ''),
+        }))
+      : [];
+    const notes = String(d.body || '').replace(/\r\n/g, '\n').trim().slice(0, 1200);
+    const snapshot = {
+      checked_at: now,
+      offline: false,
+      latest_version: latest,
+      release_name: String(d.name || `ClipVault v${latest}`),
+      release_url: String(d.html_url || `${REPO_RELEASES_URL}/tag/v${latest}`),
+      published_at: String(d.published_at || ''),
+      release_notes: notes,
+      assets,
+    };
+    store.setSetting('update_check_cache', JSON.stringify(snapshot));
+    const hasUpdate = compareSemver(latest, APP_VERSION) > 0;
+    return {
+      ok: true,
+      cached: false,
+      offline: false,
+      current_version: APP_VERSION,
+      latest_version: latest,
+      has_update: hasUpdate,
+      should_prompt: hasUpdate && dismissedVersion !== latest,
+      dismissed_version: dismissedVersion,
+      release_name: snapshot.release_name,
+      release_url: snapshot.release_url,
+      repo_url: REPO_URL,
+      published_at: snapshot.published_at,
+      release_notes: snapshot.release_notes,
+      assets: snapshot.assets,
+      checked_at: new Date(now).toISOString(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      cached: false,
+      offline: true,
+      error: String(err?.message || '网络不可达'),
+      current_version: APP_VERSION,
+      latest_version: cached?.latest_version || APP_VERSION,
+      has_update: false,
+      should_prompt: false,
+      dismissed_version: dismissedVersion,
+      release_name: cached?.release_name || '',
+      release_url: cached?.release_url || REPO_RELEASES_URL,
+      repo_url: REPO_URL,
+      published_at: cached?.published_at || '',
+      release_notes: cached?.release_notes || '',
+      assets: Array.isArray(cached?.assets) ? cached.assets : [],
+      checked_at: new Date(now).toISOString(),
+    };
+  }
+}
+
+function getFeedbackStatus() {
+  const today = getBeijingDateString();
+  const firstSeen = store.getSetting('usage_first_seen_at') || today;
+  if (!store.getSetting('usage_first_seen_at')) store.setSetting('usage_first_seen_at', firstSeen);
+
+  let daysArr = [];
+  try { daysArr = JSON.parse(store.getSetting('usage_active_days') || '[]'); } catch {}
+  if (!Array.isArray(daysArr)) daysArr = [];
+  if (!daysArr.includes(today)) {
+    daysArr.push(today);
+    if (daysArr.length > 365) daysArr = daysArr.slice(-365);
+    store.setSetting('usage_active_days', JSON.stringify(daysArr));
+  }
+
+  const openedCount = Number(store.getSetting('usage_opened_videos') || 0);
+  const state = String(store.getSetting('star_prompt_state') || 'pending'); // pending | starred | snoozed
+  const snoozeUntil = Number(store.getSetting('star_prompt_snooze_until') || 0);
+  const lastRating = Number(store.getSetting('star_user_rating') || 0);
+  const stats = store.getStats();
+  const allActive = Number(stats?.counts?.all ?? 0);
+  const demoCount = Number(stats?.counts?.demo ?? 0);
+  const realVideoCount = Math.max(0, allActive - demoCount);
+
+  const now = Date.now();
+  const milestoneReached =
+    (realVideoCount >= 12 && openedCount >= 3) ||
+    (daysArr.length >= 3 && openedCount >= 2);
+  const shouldPrompt =
+    state !== 'starred' &&
+    milestoneReached &&
+    (state !== 'snoozed' || now >= snoozeUntil);
+
+  return {
+    ok: true,
+    repo_url: REPO_URL,
+    issues_new_url: REPO_ISSUES_NEW_URL,
+    version: APP_VERSION,
+    state,
+    never_prompt_again: state === 'starred',
+    should_prompt: shouldPrompt,
+    milestone_reached: milestoneReached,
+    rating: lastRating,
+    real_item_count: realVideoCount,
+    opened_videos: openedCount,
+    days_used: Math.max(1, daysArr.length),
+  };
+}
 
 function resolveDocPath(localRel, repoRel) {
   const localAbs = path.resolve(APP_ROOT, localRel);
@@ -264,9 +480,11 @@ const server = http.createServer(async (req, res) => {
 
     // Serve local keyframe images & optional saved MP4 videos safely (with HTTP Range for instant seeking!)
     if (method === 'GET' && pathname.startsWith('/api/media/')) {
-      const rel = decodeURIComponent(pathname.slice('/api/media/'.length)).replace(/^\/+/, '');
+      const decoded = safeDecodeUri(pathname.slice('/api/media/'.length));
+      if (decoded === null) return sendJson(res, 400, { error: '无效的媒体路径编码' });
+      const rel = decoded.replace(/^\/+/, '');
       const resolved = path.resolve(MEDIA_DIR, rel);
-      if (!resolved.startsWith(MEDIA_DIR) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      if (!isInsideDir(resolved, MEDIA_DIR) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
         return sendJson(res, 404, { error: '媒体文件不存在' });
       }
       const stat = fs.statSync(resolved);
@@ -275,8 +493,15 @@ const server = http.createServer(async (req, res) => {
       if (range && stat.size > 0) {
         const match = range.match(/bytes=(\d+)-(\d*)/);
         if (match) {
-          const start = Math.min(Number(match[1]), stat.size - 1);
-          const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+          const rawStart = Number(match[1]);
+          const rawEnd = match[2] ? Number(match[2]) : stat.size - 1;
+          if (!Number.isFinite(rawStart) || rawStart >= stat.size) {
+            res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+            res.end();
+            return;
+          }
+          const start = Math.max(0, rawStart);
+          const end = Math.min(stat.size - 1, Math.max(start, Number.isFinite(rawEnd) ? rawEnd : stat.size - 1));
           res.writeHead(206, {
             'Content-Range': `bytes ${start}-${end}/${stat.size}`,
             'Accept-Ranges': 'bytes',
@@ -414,9 +639,9 @@ const server = http.createServer(async (req, res) => {
         agent_operations_path: agentOperationsPath,
         editorial_spec_path: editorialSpecPath,
         adapter_spec_path: adapterSpecPath,
-        cli_command: `node "${pipelinePath}" plan && node "${pipelinePath}" prepare && node "${pipelinePath}" commit "<summaries.json>"`,
+        cli_command: `node "${pipelinePath}" plan && node "${pipelinePath}" prepare --batch-size 3 && node "${pipelinePath}" next-batch && node "${pipelinePath}" commit "<batch_summaries.json>" --batch 1`,
         api_endpoint: `http://${HOST}:${PORT}/api/import`,
-        agent_prompt: `你是主人 ClipVault 2.0 本地短视频知识库的全权专属管家（日常穿透、保证新视频全部可播、重点博主追更、配置与存储上限调整、漏片补穿全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词）。\n\n请严格按以下步骤干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录抖音则提醒主人扫码一次）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n}，之后新增全量穿透；同时自动检查「重点关注博主」：近 1 年内 15 个历史精品由你结合主人记忆挑选 + 最近 48 小时新作全收；如果发现有博主缺主页链接或拿不准偏好，立刻用大白话问主人，严禁默默跳过）。\n3. 执行穿透与本地可播压制：node "${pipelinePath}" prepare --ids <video_key列表>（引擎已默认开启 H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护，自动抓取视频/图文/长文/高赞热评，并确保每条新视频都在放映室里直接秒播，切勿清空 local_video_path）。\n4. 严格按排版规范（${editorialSpecPath}）并对齐主人风格记忆（${store.styleMemoryMirrorPath}）产出 summaries.json：\n   - 卡片正面：8~18 字干净标题 + ≤2 行记忆钩子 + 自然人话分类 + 精选关键帧封面 cover_frame_index；\n   - 2.0 放映室同步必备：每条 key_points 开头务必带真实 [MM:SS] 时间码（从逐字稿/关键帧取，绝不编造），这样播放视频时进度条重点节点与右侧高亮才能精准联动；\n   - 抽屉完整信息：步骤 steps、工具 resources、避坑 pitfalls、评论区精华 comment_highlights、大白话补充 plain_explainer。\n5. 提交入库并汇报：node "${pipelinePath}" commit "<summaries.json>"，用简短人话汇报「成功穿透条数、L4/L3/L2/L1 等级、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/加博主/缓存旧视频/改定时或空间上限直接对你开口就行。\n\n全权维护指令：creators / follow / unfollow / config / cache-video / storage（也可通过 12 工具 MCP Server：${mcpPath} 直接操作）。`,
+        agent_prompt: `你是主人 ClipVault ${APP_VERSION} 本地短视频知识库的全权专属管家（日常穿透、保证新视频全部可播、时长校验与失败自动补录、关键帧按需定点重抽、重点博主追更、配置与存储上限调整全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词）。\n\n请严格按「分批强制注入 + 硬门禁质检」流水线干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录抖音则提醒主人扫码一次）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n}，之后新增全量穿透；同时检查「重点关注博主」：近 1 年内 15 个历史精品由你结合主人记忆挑选 + 最近 48 小时新作全收；若 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，顺手执行 node "${pipelinePath}" repair 或 MCP clipvault_repair_queue 自动补录）。\n3. 准备素材并自动切分为小批次（每批 3 条防止偷懒与上下文遗忘）：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（引擎已内置 ffprobe 时长防错片校验、ASR 语音先导 + PySceneDetect 5 信号智能抽帧、H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护）。\n4. 逐批领活、逐批提交（服务端硬门禁校验，不达标会被自动拒收打回！）：\n   - 执行 node "${pipelinePath}" next-batch（或 MCP clipvault_next_batch）领取当前 1 批（≤3 条）素材与内联红线契约；\n   - 若你读完逐字稿发现自动关键帧没截到真正重要的演示/代码/结论时刻，可随时调用 node "${pipelinePath}" extract-frames --id <ID> --timestamps "00:18,00:54,..."（或 MCP clipvault_extract_frames）亲自定点抽取最清晰无糊帧并更新封面；\n   - 严格按该批内联要求与主人风格记忆（${store.styleMemoryMirrorPath}）产出本批 summaries JSON，执行 node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>（若返回 rejected: true 必须按 violations 逐条修到通过），循环直到全部批次完成。\n5. 全部入库后用简短大白话汇报「成功条数、L4/L3/L2/L1 分布、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/加博主/重抽关键帧/补录失败视频/改定时或空间上限直接对你开口就行。\n\n全权维护指令：next-batch / extract-frames / repair / creators / follow / unfollow / config / cache-video / storage（也可直接通过 15 工具 MCP Server：${mcpPath} 操作）。`,
       });
     }
 
@@ -552,6 +777,70 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...result });
     }
 
+    // GitHub Release Update Check & Dismiss
+    if (method === 'GET' && pathname === '/api/update-check') {
+      const force = urlObj.searchParams.get('force') === '1' || urlObj.searchParams.get('force') === 'true';
+      const result = await checkGithubUpdate(force);
+      return sendJson(res, 200, result);
+    }
+    if (method === 'POST' && pathname === '/api/update-check/dismiss') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const ver = String(body.version || '').replace(/^v/i, '').trim();
+      if (ver) store.setSetting('update_dismissed_version', ver);
+      return sendJson(res, 200, { ok: true, dismissed_version: ver });
+    }
+
+    // Usage Milestone & Gentle Star / Rating / Feedback Prompt
+    if (method === 'GET' && pathname === '/api/feedback/status') {
+      return sendJson(res, 200, getFeedbackStatus());
+    }
+    if (method === 'POST' && pathname === '/api/feedback/action') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const action = String(body.action || '').trim();
+      const rating = Number(body.rating || 0);
+      if (rating >= 1 && rating <= 5) {
+        store.setSetting('star_user_rating', String(Math.round(rating)));
+      }
+      const prevState = String(store.getSetting('star_prompt_state') || 'pending');
+      if (action === 'opened_video') {
+        const cur = Number(store.getSetting('usage_opened_videos') || 0);
+        store.setSetting('usage_opened_videos', String(cur + 1));
+      } else if (action === 'already_starred') {
+        store.setSetting('star_prompt_state', 'starred');
+        store.setSetting('star_prompt_snooze_until', '0');
+      } else if (action === 'star_clicked') {
+        if (prevState !== 'starred') {
+          store.setSetting('star_prompt_state', 'snoozed');
+          store.setSetting('star_prompt_snooze_until', String(Date.now() + 30 * 86400_000));
+        }
+      } else if (action === 'snooze') {
+        if (prevState !== 'starred') {
+          const days = Math.max(1, Math.min(90, Number(body.days) || 14));
+          store.setSetting('star_prompt_state', 'snoozed');
+          store.setSetting('star_prompt_snooze_until', String(Date.now() + days * 86400_000));
+        }
+      } else if (action === 'complain') {
+        const note = String(body.note || '').trim().slice(0, 1500);
+        const tags = Array.isArray(body.tags) ? body.tags.map((x) => String(x || '').slice(0, 24)).filter(Boolean).slice(0, 6) : [];
+        let logs = [];
+        try { logs = JSON.parse(store.getSetting('user_feedback_logs') || '[]'); } catch {}
+        if (!Array.isArray(logs)) logs = [];
+        logs.unshift({
+          at: new Date().toISOString(),
+          version: APP_VERSION,
+          rating: rating || Number(store.getSetting('star_user_rating') || 0),
+          tags,
+          note,
+        });
+        store.setSetting('user_feedback_logs', JSON.stringify(logs.slice(0, 30)));
+        if (prevState !== 'starred') {
+          store.setSetting('star_prompt_state', 'snoozed');
+          store.setSetting('star_prompt_snooze_until', String(Date.now() + 30 * 86400_000));
+        }
+      }
+      return sendJson(res, 200, getFeedbackStatus());
+    }
+
     // Storage footprint (App + Cached Videos + Knowledge DB) & Threshold Guard APIs
     if (method === 'GET' && pathname === '/api/storage') {
       return sendJson(res, 200, computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }));
@@ -587,7 +876,7 @@ const server = http.createServer(async (req, res) => {
       if (item.local_video_path) {
         const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
         const abs = path.resolve(MEDIA_DIR, rel);
-        if (abs.startsWith(path.resolve(MEDIA_DIR)) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
+        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
           return sendJson(res, 200, {
             ok: true,
             already_cached: true,
@@ -614,6 +903,11 @@ const server = http.createServer(async (req, res) => {
       fs.mkdirSync(tmpDir, { recursive: true });
       const tmpMp4 = path.join(tmpDir, `cache_${id}_${Date.now()}.mp4`);
       const tmpMeta = path.join(tmpDir, `cache_${id}_${Date.now()}_meta.json`);
+      const durParts = String(item.duration || '').split(':').map(Number).filter((n) => Number.isFinite(n));
+      const expectedDurSec =
+        durParts.length === 2 ? durParts[0] * 60 + durParts[1]
+          : durParts.length === 3 ? durParts[0] * 3600 + durParts[1] * 60 + durParts[2]
+            : 0;
       const dlArgs = [
         '--action', 'download',
         '--auth-file', authFile,
@@ -623,11 +917,12 @@ const server = http.createServer(async (req, res) => {
         '--out-meta', tmpMeta,
         '--no-comments',
       ];
+      if (expectedDurSec > 0) dlArgs.push('--expected-duration', String(expectedDurSec));
 
       try {
-        const dlRes = await runAdapter(platformId, dlArgs, 130_000);
+        const dlRes = await runAdapter(platformId, dlArgs, 150_000);
         if (!dlRes.ok) {
-          return sendJson(res, 502, { ok: false, error: dlRes.reason || dlRes.error || '拉取原视频失败（可能已删除、私密或登录过期）' });
+          return sendJson(res, 502, { ok: false, error: dlRes.reason || dlRes.error || '拉取原视频失败（可能已删除、私密或时长校验未通过）' });
         }
         if (dlRes.media_kind === 'article' || dlRes.media_kind === 'image_note' || !fs.existsSync(tmpMp4)) {
           return sendJson(res, 422, { ok: false, error: '该条目为图文/长文笔记，没有独立视频流，可直接在左侧翻看高清图文帧' });
@@ -644,7 +939,20 @@ const server = http.createServer(async (req, res) => {
         }
 
         const relUrl = `/api/media/${safeFolder}/video.mp4`;
-        const updatedItem = store.setLocalVideoPath(id, relUrl);
+        let syncedDuration;
+        if (Number(dlRes.actual_duration_sec) > 0) {
+          const secs = Math.round(Number(dlRes.actual_duration_sec));
+          const h = Math.floor(secs / 3600);
+          const m = Math.floor((secs % 3600) / 60);
+          const s = secs % 60;
+          syncedDuration = h > 0
+            ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+            : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        }
+        const updatedItem = store.updateVideoMediaMeta(id, {
+          local_video_path: relUrl,
+          ...(syncedDuration ? { duration: syncedDuration } : {}),
+        });
         const guard = enforceStorageGuard({
           appRoot: APP_ROOT,
           dataDir: DATA_DIR,
@@ -680,7 +988,17 @@ const server = http.createServer(async (req, res) => {
         return upd ? sendJson(res, 200, upd) : sendJson(res, 404, { error: '条目不存在' });
       }
       if (method === 'DELETE') {
-        return store.deleteItem(id) ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '条目不存在' });
+        const existing = store.getItemById(id);
+        const deleted = store.deleteItem(id);
+        if (deleted && existing?.local_video_path) {
+          const rel = String(existing.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+          const abs = path.resolve(MEDIA_DIR, rel);
+          if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            try { fs.unlinkSync(abs); } catch {}
+          }
+          broadcast('vault_updated', { reason: 'storage_pruned', id });
+        }
+        return deleted ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '条目不存在' });
       }
     }
 
@@ -691,9 +1009,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && fs.existsSync(DIST_RENDERER)) {
-      const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+      const decoded = pathname === '/' ? 'index.html' : safeDecodeUri(pathname);
+      if (decoded === null) return sendJson(res, 400, { error: 'Bad Request' });
+      const rel = decoded.replace(/^\/+/, '');
       const resolved = path.resolve(DIST_RENDERER, rel);
-      const target = resolved.startsWith(DIST_RENDERER) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
+      const target = isInsideDir(resolved, DIST_RENDERER) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
         ? resolved
         : path.join(DIST_RENDERER, 'index.html');
       if (fs.existsSync(target)) {

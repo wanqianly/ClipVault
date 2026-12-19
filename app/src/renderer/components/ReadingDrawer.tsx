@@ -191,6 +191,7 @@ export function ReadingDrawer({
   const [slideIdx, setSlideIdx] = React.useState(0);
   const [cachingVideo, setCachingVideo] = React.useState(false);
   const [hoverMarker, setHoverMarker] = React.useState<{ pct: number; tc: string; label: string; thumb?: string } | null>(null);
+  const [hoverNorm, setHoverNorm] = React.useState<number | null>(null);
   const tabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Edit mode state
@@ -625,6 +626,7 @@ export function ReadingDrawer({
     if (!track || totalDurationSec <= 0) return;
     const rect = track.getBoundingClientRect();
     const norm = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    setHoverNorm(norm);
     const sec = norm * totalDurationSec;
     const pct = norm * 100;
 
@@ -1060,13 +1062,13 @@ export function ReadingDrawer({
                       )}
                     </div>
 
-                    {/* CHAPTER-MARKED PROGRESS BAR DIRECTLY BELOW VIDEO */}
+                    {/* PRECISION OPTICAL WAVEFORM PROGRESS RULER (3-Bar Rich Amber Keypoints + Tallest Crimson Active Zone) */}
                     <div className="space-y-2 shrink-0">
                       <div className="relative pt-1 pb-0.5 select-none">
                         {/* Hover Chapter Thumbnail & Title Preview */}
                         {hoverMarker && (
                           <div
-                            className="pointer-events-none absolute bottom-5 -translate-x-1/2 z-30 flex items-center gap-2 p-1.5 pr-2.5 rounded-[10px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-xl whitespace-nowrap max-w-[280px]"
+                            className="pointer-events-none absolute bottom-[52px] -translate-x-1/2 z-30 flex items-center gap-2 p-1.5 pr-2.5 rounded-[10px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-xl whitespace-nowrap max-w-[290px]"
                             style={{ left: `${Math.max(16, Math.min(84, hoverMarker.pct))}%` }}
                           >
                             {hoverMarker.thumb && (
@@ -1077,7 +1079,7 @@ export function ReadingDrawer({
                               />
                             )}
                             <div className="min-w-0">
-                              <div className="font-mono-num text-[10.5px] font-bold text-[var(--cv-accent)]">
+                              <div className="font-mono-num text-[10.5px] font-bold text-[var(--cv-ruler-amber-core)]">
                                 {hoverMarker.tc}
                               </div>
                               <div className="text-[11.5px] text-[var(--cv-ink)] truncate font-medium">
@@ -1087,72 +1089,186 @@ export function ReadingDrawer({
                           </div>
                         )}
 
-                        <div
-                          ref={scrubberTrackRef}
-                          role="slider"
-                          aria-label="播放进度与章节节点"
-                          aria-valuemin={0}
-                          aria-valuemax={Math.round(totalDurationSec)}
-                          aria-valuenow={Math.round(effectiveTimeSec)}
-                          tabIndex={0}
-                          onPointerDown={(e) => {
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                            handleScrubClientX(e.clientX);
-                            handleTrackHover(e.clientX);
-                          }}
-                          onPointerMove={(e) => {
-                            handleTrackHover(e.clientX);
-                            if (e.buttons === 1) handleScrubClientX(e.clientX);
-                          }}
-                          onPointerLeave={() => setHoverMarker(null)}
-                          className="relative h-2.5 rounded-full bg-[var(--cv-border-strong)]/55 cursor-pointer"
-                        >
-                          {/* Buffered Track Indicator */}
-                          {localVideoSrc && bufferedPct > 0 && (
+                        {(() => {
+                          const TICK_COUNT = 92;
+                          const activeTickFloat = (progressPct / 100) * (TICK_COUNT - 1);
+                          const activeIdx = Math.round(activeTickFloat);
+                          const hoverIdx = hoverNorm !== null ? hoverNorm * (TICK_COUNT - 1) : null;
+
+                          // Map each AI chapter keypoint to its 3-bar rich amber cluster [c-1, c, c+1]
+                          const chapterCoreSet = new Set<number>();
+                          const chapterWingSet = new Set<number>();
+                          const frameTickSet = new Set<number>();
+                          const chapterMarkers = timelineMarkers.filter((m) => m.kind === 'chapter');
+                          for (const mk of timelineMarkers) {
+                            const norm = totalDurationSec > 0 ? Math.max(0, Math.min(1, mk.timeSec / totalDurationSec)) : 0;
+                            const idx = Math.round(norm * (TICK_COUNT - 1));
+                            if (mk.kind === 'chapter') {
+                              chapterCoreSet.add(idx);
+                              if (idx - 1 >= 0) chapterWingSet.add(idx - 1);
+                              if (idx + 1 < TICK_COUNT) chapterWingSet.add(idx + 1);
+                            } else {
+                              frameTickSet.add(idx);
+                            }
+                          }
+
+                          return (
                             <div
-                              className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-[var(--cv-ink)]/18 transition-[width] duration-200"
-                              style={{ width: `${bufferedPct}%` }}
-                            />
-                          )}
+                              ref={scrubberTrackRef}
+                              role="slider"
+                              aria-label="光学刻度播放进度与重点节点"
+                              aria-valuemin={0}
+                              aria-valuemax={Math.round(totalDurationSec)}
+                              aria-valuenow={Math.round(effectiveTimeSec)}
+                              aria-valuetext={`${formatClock(effectiveTimeSec)} / ${formatClock(totalDurationSec)}`}
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowRight') {
+                                  e.preventDefault();
+                                  seekToSeconds(effectiveTimeSec + 5, isPlaying);
+                                } else if (e.key === 'ArrowLeft') {
+                                  e.preventDefault();
+                                  seekToSeconds(effectiveTimeSec - 5, isPlaying);
+                                } else if (e.key === 'Home') {
+                                  e.preventDefault();
+                                  seekToSeconds(0, isPlaying);
+                                } else if (e.key === 'End') {
+                                  e.preventDefault();
+                                  seekToSeconds(totalDurationSec, false);
+                                }
+                              }}
+                              onPointerDown={(e) => {
+                                e.currentTarget.setPointerCapture(e.pointerId);
+                                handleScrubClientX(e.clientX);
+                                handleTrackHover(e.clientX);
+                              }}
+                              onPointerMove={(e) => {
+                                handleTrackHover(e.clientX);
+                                if (e.buttons === 1) handleScrubClientX(e.clientX);
+                              }}
+                              onPointerLeave={() => {
+                                setHoverMarker(null);
+                                setHoverNorm(null);
+                              }}
+                              style={{
+                                background: `radial-gradient(84px 36px at ${progressPct}% 75%, color-mix(in oklab, var(--cv-ruler-red) 15%, transparent), transparent 72%), var(--cv-surface)`,
+                              }}
+                              className="cv-chrome relative h-[44px] px-3 rounded-[13px] border border-[var(--cv-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_4px_14px_-10px_rgba(15,23,42,0.18)] flex items-end pb-[7px] cursor-pointer overflow-visible"
+                            >
+                              {/* Precision Tick Array */}
+                              <div className="relative w-full h-[30px] flex items-end justify-between pointer-events-none">
+                                {Array.from({ length: TICK_COUNT }, (_, tIdx) => {
+                                  const norm = tIdx / (TICK_COUNT - 1);
+                                  const distActive = Math.abs(tIdx - activeIdx);
+                                  const isCoreChapter = chapterCoreSet.has(tIdx);
+                                  const isWingChapter = !isCoreChapter && chapterWingSet.has(tIdx);
+                                  const isFrameTick = !isCoreChapter && !isWingChapter && frameTickSet.has(tIdx);
+                                  const isMajorGrad = tIdx % 8 === 0;
+                                  const isWatched = tIdx < activeIdx;
+                                  const isBuffered = localVideoSrc && norm * 100 <= bufferedPct;
 
-                          <div
-                            className="absolute inset-y-0 left-0 rounded-full bg-[var(--cv-accent)] transition-[width] duration-75"
-                            style={{ width: `${progressPct}%` }}
-                          />
+                                  // Tactile optical hover wave (+4px smooth lens lift)
+                                  const hoverDist = hoverIdx !== null ? Math.abs(tIdx - hoverIdx) : 99;
+                                  const hoverLift = hoverDist < 3.2 ? Math.cos((hoverDist / 3.2) * (Math.PI / 2)) * 4.2 : 0;
 
-                          {/* AI Chapter & Keyframe Dots */}
-                          {timelineMarkers.map((mk, i) => {
-                            const pct = totalDurationSec > 0 ? Math.max(0, Math.min(100, (mk.timeSec / totalDurationSec) * 100)) : 0;
-                            return (
-                              <button
-                                key={`${mk.tc}-${i}`}
-                                type="button"
-                                aria-label={`跳至 ${mk.tc} ${mk.label}`}
-                                onMouseEnter={(e) => {
-                                  e.stopPropagation();
-                                  setHoverMarker({ pct, tc: mk.tc, label: mk.label, thumb: mk.thumb });
-                                }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  seekToSeconds(mk.timeSec, true);
-                                }}
-                                style={{ left: `${pct}%` }}
-                                className={cn(
-                                  'absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full border-2 border-[var(--cv-surface-elevated)] cursor-pointer transition-transform hover:scale-135 z-10',
-                                  mk.kind === 'chapter'
-                                    ? 'w-3.5 h-3.5 bg-amber-400 shadow-xs'
-                                    : 'w-2.5 h-2.5 bg-sky-400/90'
-                                )}
-                              />
-                            );
-                          })}
+                                  // Layer hierarchy: Crimson Active Peak (tallest) > 3-Bar Rich Amber Keypoints > Keyframe Cut > Base Ruler
+                                  let heightPx = isMajorGrad ? 11 : 7.5;
+                                  let widthPx = isMajorGrad ? 1.8 : 1.3;
+                                  let bg = isWatched ? 'var(--cv-ink)' : 'var(--cv-ink-muted)';
+                                  let opacity = isWatched ? 0.56 : isBuffered ? 0.34 : 0.2;
+                                  let glow = 'none';
 
-                          {/* Playhead */}
-                          <div
-                            className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-[var(--cv-surface-elevated)] border-2 border-[var(--cv-accent)] shadow-md z-20"
-                            style={{ left: `${progressPct}%` }}
-                          />
-                        </div>
+                                  if (isFrameTick) {
+                                    heightPx = 13.5;
+                                    widthPx = 2;
+                                    bg = 'var(--cv-ruler-frame)';
+                                    opacity = 0.68;
+                                  }
+
+                                  // 3-bar rich amber cluster for key moments (clearly taller & saturated!)
+                                  if (isWingChapter) {
+                                    heightPx = 18;
+                                    widthPx = 2.6;
+                                    bg = 'var(--cv-ruler-amber-wing)';
+                                    opacity = 0.94;
+                                    glow = '0 0 6px color-mix(in oklab, var(--cv-ruler-amber-wing) 42%, transparent)';
+                                  }
+                                  if (isCoreChapter) {
+                                    heightPx = 23;
+                                    widthPx = 3;
+                                    bg = 'var(--cv-ruler-amber-core)';
+                                    opacity = 1;
+                                    glow = '0 0 9px color-mix(in oklab, var(--cv-ruler-amber-core) 52%, transparent)';
+                                  }
+
+                                  // Current active playhead zone: TALLEST vivid crimson peak!
+                                  if (distActive === 2 && !isCoreChapter && !isWingChapter) {
+                                    heightPx = Math.max(heightPx, 15.5);
+                                    widthPx = 2.2;
+                                    bg = 'var(--cv-ruler-red-soft)';
+                                    opacity = 0.62;
+                                  } else if (distActive === 1) {
+                                    heightPx = Math.max(heightPx, 22);
+                                    widthPx = 2.6;
+                                    bg = isCoreChapter ? 'var(--cv-ruler-amber-core)' : 'var(--cv-ruler-red-soft)';
+                                    opacity = 0.92;
+                                    glow = isCoreChapter
+                                      ? '0 0 9px color-mix(in oklab, var(--cv-ruler-amber-core) 55%, transparent)'
+                                      : '0 0 7px color-mix(in oklab, var(--cv-ruler-red) 40%, transparent)';
+                                  } else if (distActive === 0) {
+                                    heightPx = 30;
+                                    widthPx = 3.4;
+                                    bg = 'var(--cv-ruler-red)';
+                                    opacity = 1;
+                                    glow = '0 0 12px color-mix(in oklab, var(--cv-ruler-red) 62%, transparent)';
+                                  }
+
+                                  const finalHeight = Math.min(31, Number((heightPx + (distActive === 0 ? 0 : hoverLift)).toFixed(1)));
+                                  if (hoverDist < 1.2 && distActive > 1 && !isCoreChapter && !isWingChapter) {
+                                    opacity = Math.min(0.9, opacity + 0.32);
+                                  }
+
+                                  return (
+                                    <span
+                                      key={tIdx}
+                                      className="rounded-full transition-[height,opacity] duration-75 ease-out"
+                                      style={{
+                                        width: `${widthPx}px`,
+                                        height: `${finalHeight}px`,
+                                        backgroundColor: bg,
+                                        opacity,
+                                        boxShadow: glow,
+                                      }}
+                                    />
+                                  );
+                                })}
+                              </div>
+
+                              {/* Clickable Precision Hit Targets Directly Over Each 3-Bar Amber Keypoint Cluster */}
+                              {chapterMarkers.map((mk, i) => {
+                                const pct = totalDurationSec > 0 ? Math.max(0, Math.min(100, (mk.timeSec / totalDurationSec) * 100)) : 0;
+                                return (
+                                  <button
+                                    key={`${mk.tc}-${i}`}
+                                    type="button"
+                                    aria-label={`跳至重点 ${mk.tc} ${mk.label}`}
+                                    onMouseEnter={(e) => {
+                                      e.stopPropagation();
+                                      setHoverNorm(pct / 100);
+                                      setHoverMarker({ pct, tc: mk.tc, label: mk.label, thumb: mk.thumb });
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      seekToSeconds(mk.timeSec, true);
+                                    }}
+                                    style={{ left: `calc(12px + (100% - 24px) * ${pct / 100})` }}
+                                    className="absolute inset-y-0 -translate-x-1/2 w-5 bg-transparent cursor-pointer z-10 focus-visible:outline-2 focus-visible:outline-[var(--cv-ruler-amber-core)] rounded"
+                                  />
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {/* Playback Controls Row */}

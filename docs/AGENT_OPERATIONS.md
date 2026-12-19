@@ -1,6 +1,6 @@
-# ClipVault 2.0 Agent 全权运维手册（AGENT_OPERATIONS.md）
+# ClipVault 2.1 Agent 全权运维手册（AGENT_OPERATIONS.md）
 
-> 当主人日常使用 ClipVault 2.0 时，**一切运维、播放缓存、策略调整、博主追更、空间守护与内容维护都由接入的 AI Agent 全权兜底**。主人只负责看卡片、放视频、提需求，不需要懂命令行、翻配置文件，也不需要联系软件开发者（除非主人要升级软件版本）。
+> 当主人日常使用 ClipVault 2.1 时，**一切运维、分批硬质检穿透、播放缓存、策略调整、博主追更、空间守护与内容维护都由接入的 AI Agent 全权兜底**。主人只负责看卡片、放视频、提需求，不需要懂命令行、翻配置文件，也不需要联系软件开发者（除非主人要升级软件版本）。
 
 ---
 
@@ -13,10 +13,13 @@
 
 ---
 
-## 2. 主人常见口语 → Agent 后台执行对照表（12 工具 MCP 优先，CLI 全通用）
+## 2. 主人常见口语 → Agent 后台执行对照表（15 工具 MCP 优先，CLI 全通用）
 
 | 主人常见一句话 | Agent 后台执行的工具（MCP 优先，CLI 通用） |
 |---|---|
+| “继续把剩下还没整理完的批次跑完” | MCP `clipvault_next_batch` 或 `node pipeline.mjs next-batch` → 逐批 `commit --batch <N>` |
+| “这条视频的关键帧没截到重点，按你总结的重点时间重抽几张” | MCP `clipvault_extract_frames(id, timestamps=[...], cover_index=...)` 或 `node pipeline.mjs extract-frames --id <ID> --timestamps "00:18,00:54"` |
+| “帮我查查有没有下载失败、时长对不上或没缓存的视频，顺手补录好” | MCP `clipvault_repair_queue(action="inspect" / "repair")` 或 `node pipeline.mjs repair --dry-run` / `repair --limit 5 --re-extract-frames` |
 | “帮我把最近没缓存的 5 条旧视频也弄成能直接播放” | MCP `clipvault_cache_video(missing_limit=5)` 或 `node pipeline.mjs cache-video --missing --limit 5` |
 | “把第 12 号视频缓存到本地播放” | MCP `clipvault_cache_video(ids=[12])` 或 `node pipeline.mjs cache-video --id 12` |
 | “现在视频加软件一共占了多少硬盘空间？” | MCP `clipvault_storage(action="status")` 或 `node pipeline.mjs storage` |
@@ -36,11 +39,13 @@
 
 ---
 
-## 3. 2.0 放映室可播放与时间码联动铁律
+## 3. 2.1 分批强制注入 + 服务端硬质检闸门 + 放映室时间码联动铁律
 
-1. **新视频默认 100% 本地可播**：`storage.video_cache_enabled` 默认开启，`prepare` 自动将下载视频做 H.264 视觉无损精压（短边上限 720p + `+faststart` 秒播秒拖），`commit` 具备双保险自动绑定 `local_video_path`。
-2. **旧视频随时可按需补缓存**：用户既可在放映室左上角点「一键缓存本片播放」，也可以直接让 Agent 调用 `clipvault_cache_video` 或 `node pipeline.mjs cache-video --missing` 批量补齐。
-3. **每条 `key_points` 必带 `[MM:SS]`**：2.0 放映室进度条上的琥珀色重点圆点、底部「正在讲到这里」实时条以及右侧伴读高亮全靠 `key_points` 开头的 `[MM:SS]` 时间码驱动；请务必从真实逐字稿或关键帧中提取准确时间点，绝不编造。
+1. **分批强制注入（防上下文稀释与偷懒）**：`prepare` 默认每批 3 条自动切片，每批通过 `next-batch` / `clipvault_next_batch` 领取时都随包强注入 `mandatory_rules_inline`、主人风格记忆和逐条必填清单，不靠长对话里 Agent “凭记忆自觉”。
+2. **服务端硬门禁质检（不达标直接打回）**：`commit` 默认开启 `validateEditorialBatch` 校验，凡发现漏提交 `required_video_keys`、标题残留 `#话题`、`tldr` 含套话或超长、L3/L4 缺少 `[MM:SS]` 真实时间码、存在 ≥2 条有效高赞评论却漏写 `comment_highlights`、动手教程缺 `steps` 或 L3/L4 缺 `plain_explainer`，均拒绝入库并返回 `exit code 2` 与逐条 `violations`，必须改好重交。
+3. **新视频默认 100% 本地可播**：`storage.video_cache_enabled` 默认开启，`prepare` 自动将下载视频做 H.264 视觉无损精压（短边上限 720p + `+faststart` 秒播秒拖），`commit` 具备双保险自动绑定 `local_video_path`。
+4. **旧视频随时可按需补缓存**：用户既可在放映室左上角点「一键缓存本片播放」，也可以直接让 Agent 调用 `clipvault_cache_video` 或 `node pipeline.mjs cache-video --missing` 批量补齐。
+5. **每条 `key_points` 必带 `[MM:SS]`**：放映室进度条上的琥珀色重点圆点、底部「正在讲到这里」实时条以及右侧伴读高亮全靠 `key_points` 开头的 `[MM:SS]` 时间码驱动；请务必从真实逐字稿或关键帧中提取准确时间点，绝不编造。
 
 ---
 

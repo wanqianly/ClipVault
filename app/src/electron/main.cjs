@@ -37,6 +37,13 @@ const PLATFORM_DOMAINS = {
   youtube: 'youtube.com',
 };
 
+const PLATFORM_LOGIN_URLS = {
+  douyin: 'https://www.douyin.com/',
+  bilibili: 'https://www.bilibili.com/',
+  xiaohongshu: 'https://www.xiaohongshu.com/',
+  youtube: 'https://www.youtube.com/',
+};
+
 let mainWindow = null;
 let tray = null;
 let serverProc = null;
@@ -187,6 +194,7 @@ async function ensureBackendRunning() {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       CLIPVAULT_DATA_DIR: PATHS.dataDir,
+      CLIPVAULT_APP_VERSION: app.getVersion(),
       CLIPVAULT_HOST: HOST,
       CLIPVAULT_PORT: String(PORT),
     },
@@ -308,8 +316,15 @@ function convertToPlaywrightCookies(electronCookies) {
 
 async function openNativePlatformLogin({ platformId = 'douyin', loginUrl = '', displayName = '抖音' }) {
   const id = String(platformId || 'douyin').toLowerCase();
-  const targetUrl = loginUrl || (id === 'douyin' ? 'https://www.douyin.com/' : 'https://www.douyin.com/');
-  const domain = PLATFORM_DOMAINS[id] || new URL(targetUrl).hostname.replace(/^www\./, '');
+  const targetUrl = loginUrl || PLATFORM_LOGIN_URLS[id] || 'https://www.douyin.com/';
+  let domain = PLATFORM_DOMAINS[id] || '';
+  if (!domain) {
+    try {
+      domain = new URL(targetUrl).hostname.replace(/^www\./, '');
+    } catch {
+      domain = 'douyin.com';
+    }
+  }
   const hints = LOGIN_COOKIE_HINTS[id] || ['sessionid', 'sid_tt', 'SESSDATA', 'web_session'];
   const authFile = path.join(PATHS.authDir, `${id}_cookies.json`);
 

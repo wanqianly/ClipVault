@@ -1042,6 +1042,46 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     return getItemById(id);
   }
 
+  function updateVideoMediaMeta(id, patch = {}) {
+    const existing = getItemById(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const sets = ['updated_at = ?'];
+    const vals = [now];
+    if (patch.local_video_path !== undefined) {
+      sets.push('local_video_path = ?');
+      vals.push(String(patch.local_video_path || ''));
+    }
+    if (patch.duration !== undefined && String(patch.duration).trim()) {
+      sets.push('duration = ?');
+      vals.push(String(patch.duration).trim());
+    }
+    if (Array.isArray(patch.keyframes)) {
+      sets.push('keyframes_json = ?');
+      vals.push(JSON.stringify(patch.keyframes));
+    }
+    if (patch.contact_sheet_path !== undefined) {
+      sets.push('contact_sheet_path = ?');
+      vals.push(String(patch.contact_sheet_path || ''));
+    }
+    if (patch.cover_url !== undefined && String(patch.cover_url).trim()) {
+      sets.push('cover_url = ?');
+      vals.push(String(patch.cover_url).trim());
+    }
+    if (patch.penetration_level !== undefined && String(patch.penetration_level).trim()) {
+      sets.push('penetration_level = ?');
+      vals.push(String(patch.penetration_level).trim());
+    }
+    if (patch.penetration_note !== undefined) {
+      sets.push('penetration_note = ?');
+      vals.push(String(patch.penetration_note || ''));
+    }
+    vals.push(Number(id));
+    db.prepare(`UPDATE videos SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    syncCatalogIndex();
+    return getItemById(id);
+  }
+
   function getSetting(key, fallback = null) {
     const row = db.prepare('SELECT value_json FROM app_settings WHERE key = ?').get(String(key));
     return row ? safeJsonParse(row.value_json, fallback) : fallback;
@@ -1056,13 +1096,14 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   function getKnownVideoKeys(platform = '') {
     const p = String(platform || '').trim();
     const penetratedRows = p
-      ? db.prepare('SELECT video_key FROM videos WHERE is_demo = 0 AND platform = ?').all(p)
-      : db.prepare('SELECT video_key FROM videos WHERE is_demo = 0').all();
+      ? db.prepare('SELECT video_key, penetration_level FROM videos WHERE is_demo = 0 AND platform = ?').all(p)
+      : db.prepare('SELECT video_key, penetration_level FROM videos WHERE is_demo = 0').all();
     const coldRows = p
       ? db.prepare('SELECT video_key FROM cold_archive WHERE platform = ?').all(p)
       : db.prepare('SELECT video_key FROM cold_archive').all();
     return {
       penetrated: new Set(penetratedRows.map((r) => r.video_key)),
+      l1Failed: new Set(penetratedRows.filter((r) => r.penetration_level === 'L1').map((r) => r.video_key)),
       cold: new Set(coldRows.map((r) => r.video_key)),
     };
   }
@@ -1635,6 +1676,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     getItemById,
     updateItem,
     setLocalVideoPath,
+    updateVideoMediaMeta,
     deleteItem,
     getPlatforms,
     listFollowedCreators,

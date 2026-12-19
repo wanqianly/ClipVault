@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ClipVault Local Video Penetration Engine (clipvault_penetrate.py)
+ClipVault 2.1 Multi-Signal Intelligent Video Penetration Engine (clipvault_penetrate.py)
 
-把一段本地视频高效、低耗地「穿透」为任何普通多模态 Agent 都能无损看懂的资料包：
-1. 场景切分 + 清晰度过滤（防糊帧） + 感知哈希/直方图去重（防同脸口播刷屏）
-2. 纯口播视频智能短路：画面无实质变化时只保留 1 张代表帧，提速 3x 且省 80% 视觉 Token（自动判 L3）
-3. 信息密度排序：优先保住含 PPT / 代码 / 网页界面 / 表格的高边缘密度画面，精选 4~12 帧
-4. 左上角烧录清晰 [MM:SS] 时间码 + 合成模型友好分辨率的 Contact Sheet 宫格拼图（1 次看图通览全片）
-5. faster-whisper + VAD 静音过滤产出带 [MM:SS] 时间码的高保真逐字稿
-6. 客观判定真实穿透等级（L4 全息 / L3 音文 / L2 视觉 / L1 轻量）并支持自动清理原 MP4 省磁盘
+5 信号融合智能关键帧 + 语音先导语义对齐 + Agent 自主定点抽帧引擎：
+1. 【语音先导 ASR-First】先用 faster-whisper + VAD 产出带真实 [MM:SS] 时间码的逐字稿与语义重点锚点（步骤/结论/工具/数据/避坑/演示切换）
+2. 【开源镜头切分 PySceneDetect】集成 PySceneDetect AdaptiveDetector（抗手持抖动）+ ContentDetector，结合语音锚点在镜头稳定内部（避开淡入淡出与切镜糊帧）精准采样
+3. 【5 信号画面价值评分】拉普拉斯+Tenengrad 清晰度 × 文字/UI/代码/图表结构密度 × 画面整洁度 × 人脸占比去噪 × 语音语义对齐加权 + 感知哈希/HSV 双重去重
+4. 【Agent 自主定点抽帧】支持 --extract-only --timestamps "00:15,00:48,..."（±1.2s 窗口自动挑最清晰无糊帧），让读完逐字稿的 Agent 亲自决定最值得留存的画面时刻
+5. 【双保险时长校验】输出真实 ffprobe 时长、分辨率与客观穿透等级（L4 全息 / L3 音文 / L2 视觉 / L1 轻量）
 """
 
 import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +32,14 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
+
+
+SEMANTIC_HIGH_CUES = re.compile(
+    r"(?:第[一二三四五六七八九十\d]+[步点个条招]|首先|其次|接下来|然后|最后|总结|核心|关键|重点|注意|避坑|千万别|缺点|前提|局限|"
+    r"推荐|开源|免费|工具|神器|软件|网站|网址|官网|仓库|GitHub|API|MCP|Skill|Prompt|命令|代码|配置|参数|教程|演示|实操|"
+    r"打开|点击|输入|运行|安装|对比|红黑榜|结论|方法|技巧|原理|框架|模型|案例|实测|效果|看屏幕|看这里|如图|表格|界面|"
+    r"\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|GB|MB|ms|fps|元|块|分钟|小时))"
+)
 
 
 def find_binary(name: str) -> str:
@@ -55,8 +63,26 @@ def format_ts(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
+def parse_ts_to_seconds(raw: str) -> float:
+    s = str(raw or "").strip().strip("[]【】()")
+    if not s:
+        return -1.0
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    parts = s.split(":")
+    try:
+        nums = [float(p) for p in parts]
+        if len(nums) == 2:
+            return nums[0] * 60.0 + nums[1]
+        if len(nums) == 3:
+            return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+    except Exception:
+        pass
+    return -1.0
+
+
 def probe_video(ffprobe_bin: str, video_path: Path) -> dict:
-    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False}
+    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False, "fps": 25.0}
     if not ffprobe_bin:
         return info
     cmd = [
@@ -79,6 +105,13 @@ def probe_video(ffprobe_bin: str, video_path: Path) -> dict:
                 info["has_video"] = True
                 info["width"] = int(s.get("width") or 0)
                 info["height"] = int(s.get("height") or 0)
+                rfr = str(s.get("avg_frame_rate") or s.get("r_frame_rate") or "25/1")
+                if "/" in rfr:
+                    a, b = rfr.split("/", 1)
+                    if float(b) > 0:
+                        fps_val = float(a) / float(b)
+                        if 1.0 <= fps_val <= 120.0:
+                            info["fps"] = fps_val
             elif ctype == "audio":
                 info["has_audio"] = True
     except Exception:
@@ -96,28 +129,89 @@ def hamming_dist(h1: np.ndarray, h2: np.ndarray) -> int:
 
 
 def score_frame_visual(bgr: np.ndarray) -> dict:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(gray, (320, 180), interpolation=cv2.INTER_AREA)
-    # 1. Sharpness (Laplacian variance — rejects motion blur & dark fade transitions)
-    sharpness = float(cv2.Laplacian(small, cv2.CV_64F).var())
-    # 2. Brightness sanity (rejects pure black / pure white flash frames)
-    mean_lum = float(small.mean())
-    std_lum = float(small.std())
-    # 3. Information density (Canny edges — high for slides, UI, code, charts, subtitles)
-    edges = cv2.Canny(small, 80, 180)
-    edge_density = float(np.count_nonzero(edges)) / float(edges.size)
-    # 4. Color histogram for scene similarity check
-    hsv = cv2.cvtColor(cv2.resize(bgr, (160, 90)), cv2.COLOR_BGR2HSV)
-    hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
-    cv2.normalize(hist, hist)
-    dhash = compute_dhash(small)
+    """
+    5 信号中的前 4 项视觉评估（专为教程/PPT/代码/网页界面/图文讲解优化）：
+    1. 清晰度（Laplacian + Tenengrad 梯度能量，严拒糊帧/黑场/过渡帧）
+    2. 文字/UI/代码结构密度（聚焦画面中上核心区，过滤底部抖音水印字幕噪音）
+    3. 界面整洁度（高对比文字块 + 干净卡片背景，区分真干货界面与杂乱空镜）
+    4. 人脸皮肤主导度抑制（同时有口播人脸与实操屏幕时，稳定让屏幕/PPT 胜出）
+    """
+    small_bgr = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
-    is_usable = (14.0 <= mean_lum <= 245.0) and (std_lum >= 12.0) and (sharpness >= 18.0)
-    # Composite value score: prioritize high visual/text density + crisp sharpness
-    value_score = min(edge_density * 400.0, 60.0) + min(math.log1p(max(sharpness, 0.0)) * 6.0, 40.0)
+    # Focus ROI: skip top 8% status bar & bottom 16% platform caption/watermark noise
+    h, w = gray.shape
+    roi_gray = gray[int(h * 0.08):int(h * 0.84), int(w * 0.04):int(w * 0.96)]
+    roi_bgr = small_bgr[int(h * 0.08):int(h * 0.84), int(w * 0.04):int(w * 0.96)]
+
+    # 1. Sharpness (Laplacian + Tenengrad)
+    lap_var = float(cv2.Laplacian(roi_gray, cv2.CV_64F).var())
+    gx = cv2.Sobel(roi_gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(roi_gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = cv2.magnitude(gx, gy)
+    tenengrad = float(np.mean(grad_mag ** 2))
+
+    # 2. Brightness & contrast sanity
+    mean_lum = float(roi_gray.mean())
+    std_lum = float(roi_gray.std())
+
+    # 3. Structured text / UI / slide / code detector (grid-level horizontal stroke + clean background ratio)
+    edges = cv2.Canny(roi_gray, 75, 175)
+    edge_density = float(np.count_nonzero(edges)) / float(edges.size)
+
+    # Text strokes exhibit strong vertical edges (gx) organized in horizontal bands
+    abs_gx = np.abs(gx)
+    abs_gy = np.abs(gy)
+    text_mask = (abs_gx > 55.0) & (abs_gx > abs_gy * 0.75)
+    gh, gw = text_mask.shape
+    rows_g, cols_g = 6, 8
+    ch, cw = max(1, gh // rows_g), max(1, gw // cols_g)
+    text_tiles = 0
+    clean_tiles = 0
+    total_tiles = rows_g * cols_g
+    for r in range(rows_g):
+        for c in range(cols_g):
+            tile_txt = text_mask[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
+            tile_lum = roi_gray[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
+            td = float(np.mean(tile_txt))
+            if 0.06 <= td <= 0.45:
+                text_tiles += 1
+            if float(tile_lum.std()) < 16.0:
+                clean_tiles += 1
+    text_tile_ratio = text_tiles / float(total_tiles)
+    clean_tile_ratio = clean_tiles / float(total_tiles)
+    # Slides / code / dashboards have BOTH structured text tiles AND clean flat panels
+    ui_structure_score = min(text_tile_ratio * 58.0, 42.0) + (
+        min(clean_tile_ratio * 24.0, 14.0) if text_tile_ratio >= 0.14 else 0.0
+    )
+
+    # 4. Talking-head close-up skin dominance detector (center crop)
+    hsv_small = cv2.cvtColor(cv2.resize(roi_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+    cy0, cy1, cx0, cx1 = 15, 78, 36, 124
+    center_hsv = hsv_small[cy0:cy1, cx0:cx1]
+    skin_mask = (
+        (center_hsv[:, :, 0] <= 25)
+        & (center_hsv[:, :, 1] >= 35) & (center_hsv[:, :, 1] <= 190)
+        & (center_hsv[:, :, 2] >= 65)
+    )
+    skin_ratio = float(np.mean(skin_mask))
+    talking_face_penalty = 11.0 if (skin_ratio > 0.26 and text_tile_ratio < 0.22) else 0.0
+
+    # Color histogram + dHash for scene uniqueness
+    hist = cv2.calcHist([hsv_small], [0, 1], None, [16, 8], [0, 180, 0, 256])
+    cv2.normalize(hist, hist)
+    dhash = compute_dhash(gray)
+
+    is_usable = (14.0 <= mean_lum <= 246.0) and (std_lum >= 11.0) and (lap_var >= 16.0)
+    sharp_score = min(math.log1p(max(lap_var, 0.0)) * 4.5 + math.log1p(max(tenengrad, 0.0)) * 1.4, 34.0)
+    edge_score = min(edge_density * 220.0, 22.0)
+    value_score = max(0.0, ui_structure_score + sharp_score + edge_score - talking_face_penalty)
+
     return {
-        "sharpness": sharpness,
+        "sharpness": lap_var,
         "edge_density": edge_density,
+        "text_tile_ratio": round(text_tile_ratio, 3),
+        "skin_ratio": round(skin_ratio, 3),
         "mean_lum": mean_lum,
         "is_usable": is_usable,
         "score": value_score,
@@ -126,15 +220,85 @@ def score_frame_visual(bgr: np.ndarray) -> dict:
     }
 
 
+def extract_transcript_anchors(segments: list[dict], duration: float) -> list[dict]:
+    """从 faster-whisper 分段逐字稿中提取高价值语义锚点（步骤/结论/工具/数据/避坑/屏幕演示）。"""
+    if not segments:
+        return []
+    anchors = []
+    for seg in segments:
+        txt = (seg.get("text") or "").strip()
+        if len(txt) < 4:
+            continue
+        start_s = float(seg.get("start") or 0.0)
+        end_s = float(seg.get("end") or start_s)
+        hits = SEMANTIC_HIGH_CUES.findall(txt)
+        if not hits:
+            continue
+        # Weight grows with unique cue hits and informative sentence length
+        weight = min(26.0, 10.0 + len(set(hits)) * 5.5 + (3.0 if len(txt) >= 14 else 0.0))
+        # Aim slightly into the segment where visual illustration / slide usually settles
+        target_t = min(max(0.4, start_s + min(1.0, max(0.25, (end_s - start_s) * 0.35))), max(0.5, duration - 0.4))
+        anchors.append({
+            "t": target_t,
+            "weight": weight,
+            "snippet": txt[:32],
+        })
+
+    # Merge anchors closer than 3.0s keeping the higher-weight one
+    anchors.sort(key=lambda a: a["t"])
+    merged = []
+    for anc in anchors:
+        if merged and abs(anc["t"] - merged[-1]["t"]) < 3.0:
+            if anc["weight"] > merged[-1]["weight"]:
+                merged[-1] = anc
+        else:
+            merged.append(anc)
+    return merged
+
+
+def detect_scenes_pyscenedetect(video_path: Path, duration: float, mode: str = "standard") -> tuple[list[tuple[float, float]], str]:
+    """
+    使用开源 PySceneDetect (AdaptiveDetector + ContentDetector 兜底) 检测真实镜头边界；
+    若环境尚未安装 scenedetect，则无缝降级为内置快速采样切分。
+    """
+    try:
+        from scenedetect import open_video, SceneManager
+        from scenedetect.detectors import AdaptiveDetector, ContentDetector
+
+        video = open_video(str(video_path))
+        fps = float(video.frame_rate or 25.0)
+        frame_skip = 1 if mode == "deep" else (2 if fps >= 24 else 1)
+        min_len = max(8, int(fps * 0.65))
+
+        sm = SceneManager()
+        sm.add_detector(AdaptiveDetector(adaptive_threshold=2.6, min_scene_len=min_len))
+        sm.detect_scenes(video=video, frame_skip=frame_skip)
+        raw_scenes = sm.get_scene_list(start_in_scene=True)
+
+        # If AdaptiveDetector found only 1 continuous shot on a longer video, try ContentDetector for subtle slide switches
+        if len(raw_scenes) <= 1 and duration >= 18.0:
+            video2 = open_video(str(video_path))
+            sm2 = SceneManager()
+            sm2.add_detector(ContentDetector(threshold=18.0, min_scene_len=min_len))
+            sm2.detect_scenes(video=video2, frame_skip=frame_skip)
+            alt_scenes = sm2.get_scene_list(start_in_scene=True)
+            if len(alt_scenes) > len(raw_scenes):
+                raw_scenes = alt_scenes
+
+        scenes = []
+        for s_start, s_end in raw_scenes:
+            a = float(s_start.get_seconds())
+            b = float(s_end.get_seconds())
+            if b > a + 0.15:
+                scenes.append((a, b))
+        if scenes:
+            return scenes, "pyscenedetect"
+    except Exception:
+        pass
+    return [], "opencv_fallback"
+
+
 def compute_adaptive_frame_budget(duration: float, requested_max: int, mode: str) -> int:
-    """
-    自适应关键帧率预算（requested_max == 0 时启用）：
-    - 短视频 (<=35s): 最多 4 帧（不废帧）
-    - 常规短片 (35s~120s): 最多 6 帧
-    - 中长讲解 (2~5min): 最多 9 帧
-    - 长教程 (5~10min): 最多 12 帧
-    - 超长深度教程 (>10min): 最多 15 帧（保证长教程不漏关键步骤）
-    """
     if requested_max > 0:
         return max(2, min(16, requested_max))
     if duration <= 35:
@@ -152,139 +316,123 @@ def compute_adaptive_frame_budget(duration: float, requested_max: int, mode: str
     return budget
 
 
-def extract_smart_keyframes(
-    video_path: Path,
+def build_candidate_timestamps(
     duration: float,
-    max_frames: int,
+    scenes: list[tuple[float, float]],
+    anchors: list[dict],
+    mode: str,
+) -> list[float]:
+    """
+    合并三路采样时刻（严防漏掉重要画面，又避开切镜黑场/糊帧）：
+    1. PySceneDetect 每个真实镜头的内部稳定区（25% / 55% / 80%，避开首尾 0.35s 转场）
+    2. 逐字稿高价值语义锚点（讲到关键步骤/工具/数字后的 +0.4s 与 +1.3s 画面稳定点）
+    3. 兜底均匀时间栅格（保证长镜头内缓慢翻页/滚动页面也能被捕捉）
+    """
+    if duration <= 0:
+        return [0.5]
+
+    times: list[float] = []
+    margin = min(0.5, duration * 0.025)
+    max_t = max(margin + 0.1, duration - margin)
+
+    # 1. Shot interiors from PySceneDetect
+    for s_start, s_end in scenes[:65]:
+        seg_len = s_end - s_start
+        if seg_len < 0.5:
+            continue
+        pad = min(0.35, seg_len * 0.18)
+        lo = max(margin, s_start + pad)
+        hi = min(max_t, s_end - pad)
+        if hi <= lo:
+            times.append(min(max_t, max(margin, (s_start + s_end) * 0.5)))
+        elif seg_len <= 4.5:
+            times.append((lo + hi) * 0.5)
+        elif seg_len <= 14.0:
+            times.append(lo + (hi - lo) * 0.32)
+            times.append(lo + (hi - lo) * 0.72)
+        else:
+            for frac in (0.20, 0.50, 0.80):
+                times.append(lo + (hi - lo) * frac)
+
+    # 2. Transcript semantic anchors
+    for anc in anchors[:40]:
+        t0 = min(max_t, max(margin, anc["t"]))
+        times.append(t0)
+        if t0 + 0.9 < max_t:
+            times.append(t0 + 0.9)
+
+    # 3. Baseline coverage grid (guarantees screen scrolling / continuous tutorials never miss content)
+    grid_n = min(90 if mode == "deep" else 65, max(12, int(duration / (2.0 if mode == "deep" else 3.2))))
+    span = max(0.4, max_t - margin)
+    for i in range(grid_n):
+        times.append(margin + span * i / max(1, grid_n - 1))
+
+    # Deduplicate close timestamps (< 0.45s) while respecting total cap
+    times.sort()
+    deduped: list[float] = []
+    for t in times:
+        if not deduped or (t - deduped[-1]) >= 0.45:
+            deduped.append(round(t, 2))
+    max_cap = 150 if mode == "deep" else 115
+    if len(deduped) > max_cap:
+        step = len(deduped) / float(max_cap)
+        deduped = [deduped[min(len(deduped) - 1, int(i * step))] for i in range(max_cap)]
+    return deduped
+
+
+def save_selected_frames(
+    selected: list[dict],
     out_media_dir: Path,
     media_rel_prefix: str,
     build_contact_sheet: bool = True,
     mode: str = "standard",
+    clean_old_frames: bool = True,
 ) -> dict:
-    """
-    智能抽帧算法：
-    - 按时长自适应关键帧率（max_frames=0）与候选采样密度，短视频不冗余、10分钟长教程不漏干货
-    - 清晰度过滤 + 感知哈希/直方图去重 + 纯口播智能 1 帧短路
-    - 烧录 [MM:SS] 时间码、自动推选最佳视觉封面帧 best_cover_index、合成 Contact Sheet 宫格拼图
-    """
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        return {"keyframes": [], "contact_sheet_rel": "", "contact_sheet_abs": "", "is_talking_head": False, "unique_scenes": 0, "best_cover_index": 0, "frame_budget": 0}
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    if duration <= 0 and total_frames > 0 and fps > 0:
-        duration = total_frames / fps
-
-    frame_budget = compute_adaptive_frame_budget(duration, max_frames, mode)
-
-    # Adaptive candidate sampling: fast & scales cleanly for 10+ min tutorials
-    if duration <= 0:
-        sample_times = [0.5]
-    else:
-        if mode == "deep":
-            target_samples = min(140, max(20, int(duration / 1.5)))
-        else:
-            target_samples = min(110, max(12, int(duration / 2.2)))
-        margin = min(0.8, duration * 0.03)
-        span = max(0.5, duration - margin * 2)
-        sample_times = [margin + (span * i / max(1, target_samples - 1)) for i in range(target_samples)]
-
-    candidates = []
-    for t in sample_times:
-        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            continue
-        metrics = score_frame_visual(frame)
-        candidates.append({"t": t, "frame": frame, **metrics})
-    cap.release()
-
-    if not candidates:
-        return {"keyframes": [], "contact_sheet_rel": "", "contact_sheet_abs": "", "is_talking_head": False, "unique_scenes": 0}
-
-    usable = [c for c in candidates if c["is_usable"]] or candidates
-
-    # Cluster temporally & visually similar frames (keep sharpest / highest-density frame per unique scene)
-    unique_clusters = []
-    hist_corrs = []
-    for i, c in enumerate(usable):
-        if i > 0:
-            corr = float(cv2.compareHist(usable[i - 1]["hist"], c["hist"], cv2.HISTCMP_CORREL))
-            hist_corrs.append(corr)
-        matched = False
-        for idx, rep in enumerate(unique_clusters):
-            corr = float(cv2.compareHist(rep["hist"], c["hist"], cv2.HISTCMP_CORREL))
-            hdist = hamming_dist(rep["dhash"], c["dhash"])
-            # Same visual scene if both histogram correlation high and perceptual hash close
-            if corr >= 0.87 and hdist <= 11:
-                matched = True
-                if c["score"] > rep["score"]:
-                    unique_clusters[idx] = c
-                break
-        if not matched:
-            unique_clusters.append(c)
-
-    avg_corr = float(np.mean(hist_corrs)) if hist_corrs else 1.0
-    avg_edge = float(np.mean([c["edge_density"] for c in usable]))
-    # Talking-head short-circuit: single repetitive scene without slide/screen changes
-    is_talking_head = (len(unique_clusters) <= 1) or (len(unique_clusters) == 2 and avg_corr >= 0.93 and avg_edge < 0.085)
-
-    if is_talking_head and mode != "deep":
-        best_single = max(usable, key=lambda x: x["score"])
-        selected = [best_single]
-    else:
-        # Keep top frame_budget by information density score, then sort chronologically!
-        limit = max(2, frame_budget)
-        if len(unique_clusters) <= limit:
-            selected = sorted(unique_clusters, key=lambda x: x["t"])
-        else:
-            scored = sorted(unique_clusters, key=lambda x: x["score"], reverse=True)
-            picked = []
-            min_gap = max(1.5, duration / (limit * 2.1))
-            for cand in scored:
-                if all(abs(cand["t"] - p["t"]) >= min_gap for p in picked):
-                    picked.append(cand)
-                if len(picked) >= limit:
-                    break
-            if len(picked) < min(limit, len(unique_clusters)):
-                for cand in scored:
-                    if cand not in picked:
-                        picked.append(cand)
-                    if len(picked) >= limit:
-                        break
-            selected = sorted(picked, key=lambda x: x["t"])
+    out_media_dir.mkdir(parents=True, exist_ok=True)
+    if clean_old_frames:
+        for old in out_media_dir.glob("frame_*.jpg"):
+            try:
+                old.unlink()
+            except Exception:
+                pass
+        try:
+            (out_media_dir / "contact_sheet.jpg").unlink(missing_ok=True)
+        except Exception:
+            pass
 
     best_cover_index = 1
     if selected:
-        best_idx = max(range(len(selected)), key=lambda i: selected[i]["score"])
+        best_idx = max(range(len(selected)), key=lambda i: selected[i].get("total_score", selected[i].get("score", 0.0)))
         best_cover_index = best_idx + 1
 
-    out_media_dir.mkdir(parents=True, exist_ok=True)
     saved_frames = []
     pil_frames = []
+    max_w = 1280 if mode == "deep" else 960
 
     for idx, item in enumerate(selected, start=1):
         ts_label = format_ts(item["t"])
         pil_img = Image.fromarray(cv2.cvtColor(item["frame"], cv2.COLOR_BGR2RGB))
-        # Resize cleanly to max 960px wide (sharp for code/slides, light on disk & tokens)
-        max_w = 1280 if mode == "deep" else 960
         if pil_img.width > max_w:
             ratio = max_w / float(pil_img.width)
             pil_img = pil_img.resize((max_w, max(1, int(pil_img.height * ratio))), Image.Resampling.LANCZOS)
 
-        # Burn crisp high-contrast timestamp pill onto top-left corner
         stamped = burn_timestamp_badge(pil_img.copy(), ts_label, idx)
         fname = f"frame_{idx:02d}_{ts_label.replace(':', '-')}.jpg"
         fpath = out_media_dir / fname
-        stamped.save(fpath, format="JPEG", quality=84, optimize=True)
+        stamped.save(fpath, format="JPEG", quality=85, optimize=True)
         pil_frames.append((ts_label, stamped))
+
+        caption = item.get("custom_caption") or ""
+        if not caption:
+            hint = item.get("anchor_hint") or ""
+            caption = f"{hint}" if hint else f"关键画面 #{idx} ({ts_label})"
+
         saved_frames.append({
             "timestamp": ts_label,
-            "seconds": round(item["t"], 1),
+            "seconds": round(float(item["t"]), 1),
             "src": f"/api/media/{media_rel_prefix}/{fname}",
             "abs_path": str(fpath),
-            "caption": f"关键画面 #{idx} ({ts_label})",
+            "caption": caption[:60],
         })
 
     contact_sheet_rel = ""
@@ -300,11 +448,258 @@ def extract_smart_keyframes(
         "keyframes": saved_frames,
         "contact_sheet_rel": contact_sheet_rel,
         "contact_sheet_abs": contact_sheet_abs,
+        "best_cover_index": best_cover_index,
+    }
+
+
+def extract_smart_keyframes(
+    video_path: Path,
+    duration: float,
+    max_frames: int,
+    out_media_dir: Path,
+    media_rel_prefix: str,
+    build_contact_sheet: bool = True,
+    mode: str = "standard",
+    transcript_segments: list[dict] | None = None,
+) -> dict:
+    """
+    2.1 多信号融合智能抽帧：
+    PySceneDetect 真实镜头切分 + 逐字稿高价值语义锚点 + 5 信号清晰度/文字UI结构/去人脸/去重排序。
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return {
+            "keyframes": [],
+            "contact_sheet_rel": "",
+            "contact_sheet_abs": "",
+            "is_talking_head": False,
+            "unique_scenes": 0,
+            "best_cover_index": 1,
+            "frame_budget": 0,
+            "scene_engine": "none",
+        }
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if duration <= 0 and total_frames > 0 and fps > 0:
+        duration = total_frames / fps
+
+    frame_budget = compute_adaptive_frame_budget(duration, max_frames, mode)
+    anchors = extract_transcript_anchors(transcript_segments or [], duration)
+    scenes, scene_engine = detect_scenes_pyscenedetect(video_path, duration, mode=mode)
+    sample_times = build_candidate_timestamps(duration, scenes, anchors, mode=mode)
+
+    candidates = []
+    for t in sample_times:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        metrics = score_frame_visual(frame)
+        # Apply transcript semantic alignment boost if near a high-value spoken anchor
+        sem_boost = 0.0
+        anchor_hint = ""
+        for anc in anchors:
+            dist = abs(t - anc["t"])
+            if dist <= 2.6:
+                decay = max(0.25, 1.0 - dist / 3.0)
+                cand_boost = anc["weight"] * decay
+                if cand_boost > sem_boost:
+                    sem_boost = cand_boost
+                    anchor_hint = anc["snippet"]
+        candidates.append({
+            "t": t,
+            "frame": frame,
+            **metrics,
+            "semantic_boost": round(sem_boost, 2),
+            "anchor_hint": anchor_hint,
+            "total_score": metrics["score"] + sem_boost,
+        })
+    cap.release()
+
+    if not candidates:
+        return {
+            "keyframes": [],
+            "contact_sheet_rel": "",
+            "contact_sheet_abs": "",
+            "is_talking_head": False,
+            "unique_scenes": 0,
+            "best_cover_index": 1,
+            "frame_budget": frame_budget,
+            "scene_engine": scene_engine,
+        }
+
+    usable = [c for c in candidates if c["is_usable"]] or candidates
+
+    # Cluster visually duplicate frames (preserving sharpest / highest semantic+UI score frame per distinct visual state)
+    unique_clusters = []
+    hist_corrs = []
+    for i, c in enumerate(usable):
+        if i > 0:
+            corr = float(cv2.compareHist(usable[i - 1]["hist"], c["hist"], cv2.HISTCMP_CORREL))
+            hist_corrs.append(corr)
+        matched = False
+        for idx, rep in enumerate(unique_clusters):
+            corr = float(cv2.compareHist(rep["hist"], c["hist"], cv2.HISTCMP_CORREL))
+            hdist = hamming_dist(rep["dhash"], c["dhash"])
+            # Tighter deduplication threshold so subtle slide/code switches are NOT merged away!
+            if corr >= 0.90 and hdist <= 9:
+                matched = True
+                if c["total_score"] > rep["total_score"]:
+                    unique_clusters[idx] = c
+                break
+        if not matched:
+            unique_clusters.append(c)
+
+    avg_corr = float(np.mean(hist_corrs)) if hist_corrs else 1.0
+    max_text_tile = max((c["text_tile_ratio"] for c in usable), default=0.0)
+    # Talking-head short-circuit ONLY for short (<55s) genuinely static face-only clips without slides/UI
+    is_talking_head = (
+        duration < 55.0
+        and len(unique_clusters) <= 1
+        and avg_corr >= 0.94
+        and max_text_tile < 0.16
+    )
+
+    if is_talking_head and mode != "deep":
+        best_single = max(usable, key=lambda x: x["total_score"])
+        selected = [best_single]
+    else:
+        limit = max(2, frame_budget)
+        # If talking-head is long (>=55s) and collapsed into <=2 clusters, pick transcript-aligned spaced frames instead of 1 frame!
+        pool = unique_clusters
+        if len(pool) < min(3, limit) and duration >= 55.0 and len(usable) >= 3:
+            pool = usable
+
+        if len(pool) <= limit:
+            selected = sorted(pool, key=lambda x: x["t"])
+        else:
+            # Ensure chronological coverage across the full video while strongly preferring top-scored frames!
+            scored = sorted(pool, key=lambda x: x["total_score"], reverse=True)
+            picked = []
+            min_gap = max(1.8, duration / (limit * 1.9))
+            for cand in scored:
+                if all(abs(cand["t"] - p["t"]) >= min_gap for p in picked):
+                    picked.append(cand)
+                if len(picked) >= limit:
+                    break
+            if len(picked) < min(limit, len(pool)):
+                for cand in scored:
+                    if cand not in picked and all(abs(cand["t"] - p["t"]) >= 1.0 for p in picked):
+                        picked.append(cand)
+                    if len(picked) >= limit:
+                        break
+            selected = sorted(picked, key=lambda x: x["t"])
+
+    saved = save_selected_frames(
+        selected=selected,
+        out_media_dir=out_media_dir,
+        media_rel_prefix=media_rel_prefix,
+        build_contact_sheet=build_contact_sheet,
+        mode=mode,
+        clean_old_frames=True,
+    )
+
+    return {
+        **saved,
         "is_talking_head": is_talking_head,
         "unique_scenes": len(unique_clusters),
+        "detected_shots": len(scenes),
+        "transcript_anchors": len(anchors),
+        "scene_engine": scene_engine,
         "avg_scene_correlation": round(avg_corr, 3),
-        "best_cover_index": best_cover_index,
         "frame_budget": frame_budget,
+    }
+
+
+def extract_frames_at_timestamps(
+    video_path: Path,
+    duration: float,
+    timestamps_raw: list[str],
+    captions_raw: list[str],
+    out_media_dir: Path,
+    media_rel_prefix: str,
+    jitter_sec: float = 1.2,
+    build_contact_sheet: bool = True,
+    mode: str = "deep",
+) -> dict:
+    """
+    Agent 自主定点抽帧模式：
+    按 Agent 读完逐字稿后指定的精确时间点列表，在每个目标时刻 ±jitter_sec 窗口内自动挑选最清晰、
+    无动态模糊、文字/UI 结构最锐利的一帧，重新生成关键帧与宫格图。
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return {"ok": False, "error": f"无法打开视频文件: {video_path}", "keyframes": []}
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if duration <= 0 and total_frames > 0 and fps > 0:
+        duration = total_frames / fps
+
+    selected = []
+    seen_t = []
+    for idx, ts_str in enumerate(timestamps_raw[:16]):
+        t_req = parse_ts_to_seconds(ts_str)
+        if t_req < 0:
+            continue
+        if duration > 0:
+            t_req = min(max(0.2, t_req), max(0.2, duration - 0.15))
+        if any(abs(t_req - prev) < 0.6 for prev in seen_t):
+            continue
+        seen_t.append(t_req)
+
+        # Sweep ±jitter_sec to dodge motion blur / fade cuts and pick the crispest frame
+        offsets = [0.0]
+        if jitter_sec > 0.1:
+            step = 0.3
+            k = 1
+            while k * step <= jitter_sec + 1e-6:
+                offsets.extend([k * step, -k * step])
+                k += 1
+
+        best = None
+        for off in offsets:
+            t_probe = t_req + off
+            if t_probe < 0.05 or (duration > 0 and t_probe > duration - 0.1):
+                continue
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_probe * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            m = score_frame_visual(frame)
+            # Mildly prefer frames closest to the exact requested timestamp when quality is close
+            proximity_bonus = max(0.0, (1.0 - abs(off) / max(0.5, jitter_sec + 0.3)) * 5.0)
+            cand_score = m["score"] + proximity_bonus + (12.0 if m["is_usable"] else 0.0)
+            if best is None or cand_score > best["total_score"]:
+                best = {
+                    "t": t_probe,
+                    "frame": frame,
+                    **m,
+                    "total_score": cand_score,
+                    "custom_caption": captions_raw[idx].strip() if idx < len(captions_raw) else "",
+                }
+        if best is not None:
+            selected.append(best)
+
+    cap.release()
+    if not selected:
+        return {"ok": False, "error": "未能从指定时间点提取到有效画面", "keyframes": []}
+
+    selected.sort(key=lambda x: x["t"])
+    saved = save_selected_frames(
+        selected=selected,
+        out_media_dir=out_media_dir,
+        media_rel_prefix=media_rel_prefix,
+        build_contact_sheet=build_contact_sheet,
+        mode=mode,
+        clean_old_frames=True,
+    )
+    return {
+        "ok": True,
+        "duration_sec": round(duration, 1),
+        "duration": format_ts(duration) if duration > 0 else "",
+        **saved,
     }
 
 
@@ -342,9 +737,7 @@ def compose_contact_sheet(images: list[Image.Image]) -> Image.Image:
     n = len(images)
     cols = 2 if n <= 4 else 3 if n <= 9 else 4
     rows = math.ceil(n / cols)
-    # Model-friendly tile width so full sheet stays ~1536px wide (optimal for Claude/Gemini/GPT vision tiles)
     tile_w = 512 if cols <= 3 else 420
-    # Compute uniform tile height preserving aspect ratio cleanly (capped for vertical 9:16 Douyin videos!)
     sample_ratio = images[0].height / max(1, images[0].width)
     tile_h = int(tile_w * min(max(sample_ratio, 0.52), 1.35))
     gap = 8
@@ -356,7 +749,6 @@ def compose_contact_sheet(images: list[Image.Image]) -> Image.Image:
 
     for i, im in enumerate(images):
         r, c = divmod(i, cols)
-        # Fit inside tile preserving aspect ratio with dark letterboxing
         copy = im.copy()
         copy.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
         tx = pad + c * (tile_w + gap) + (tile_w - copy.width) // 2
@@ -366,7 +758,6 @@ def compose_contact_sheet(images: list[Image.Image]) -> Image.Image:
 
 
 def load_wav_float32(wav_path: Path) -> np.ndarray:
-    """Read 16kHz mono PCM16 WAV directly into float32 numpy array (bypasses PyAV version bugs cleanly!)."""
     with wave.open(str(wav_path), "rb") as wf:
         frames = wf.readframes(wf.getnframes())
     pcm = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
@@ -380,7 +771,6 @@ def process_image_slides(
     build_contact_sheet: bool = True,
     mode: str = "standard",
 ) -> dict:
-    """将抖音图文轮播笔记或长文配图转为标准关键帧画廊与 Contact Sheet 宫格图。"""
     imgs = sorted([p for p in slides_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")])
     if not imgs:
         return {"keyframes": [], "contact_sheet_rel": "", "contact_sheet_abs": "", "is_talking_head": False, "unique_scenes": 0, "best_cover_index": 1, "frame_budget": 0}
@@ -442,7 +832,7 @@ def process_image_slides(
 
 def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "small") -> dict:
     if not ffmpeg_bin:
-        return {"transcript": "", "language": "", "device": "", "error": "ffmpeg 缺失，无法抽取音轨"}
+        return {"transcript": "", "segments": [], "language": "", "device": "", "error": "ffmpeg 缺失，无法抽取音轨"}
 
     with tempfile.TemporaryDirectory(prefix="cv_asr_") as td:
         wav_path = Path(td) / "audio.wav"
@@ -453,13 +843,13 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=300)
         if res.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size < 1600:
-            return {"transcript": "", "language": "", "device": "", "error": "无可用人声音轨"}
+            return {"transcript": "", "segments": [], "language": "", "device": "", "error": "无可用人声音轨"}
 
         try:
             audio_np = load_wav_float32(wav_path)
             audio_dur = audio_np.size / 16000.0
             if audio_np.size < 800:
-                return {"transcript": "", "language": "", "device": "", "error": "音轨过短"}
+                return {"transcript": "", "segments": [], "language": "", "device": "", "error": "音轨过短"}
 
             from faster_whisper import WhisperModel
 
@@ -477,7 +867,6 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
             for device, compute_type in attempts:
                 try:
                     model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
-                    # 首轮：温和 VAD 阈值（0.30），避免背景音乐稍大时误杀清晰口播
                     segments, info = model.transcribe(
                         audio_np,
                         beam_size=5,
@@ -486,13 +875,14 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
                         initial_prompt=prompt_zh,
                     )
                     lines = []
+                    seg_objs = []
                     for seg in segments:
                         txt = (seg.text or "").strip()
                         if txt:
                             lines.append(f"[{format_ts(seg.start)}] {txt}")
+                            seg_objs.append({"start": round(float(seg.start), 2), "end": round(float(seg.end), 2), "text": txt})
                     joined = "\n".join(lines).strip()
 
-                    # 自动兜底：若音频 >= 4 秒且 <= 180 秒，VAD 漏掉全部人声时用快速 greedy(beam_size=1) 二次探测并滤除静音幻觉
                     if len(joined) < 15 and 4.0 <= audio_dur <= 180.0:
                         fb_segments, fb_info = model.transcribe(
                             audio_np,
@@ -503,6 +893,7 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
                             initial_prompt=prompt_zh,
                         )
                         fb_lines = []
+                        fb_objs = []
                         for seg in fb_segments:
                             txt = (seg.text or "").strip()
                             if not txt:
@@ -512,13 +903,16 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
                             if "请使用简体中文和规范标点" in txt:
                                 continue
                             fb_lines.append(f"[{format_ts(seg.start)}] {txt}")
+                            fb_objs.append({"start": round(float(seg.start), 2), "end": round(float(seg.end), 2), "text": txt})
                         fb_joined = "\n".join(fb_lines).strip()
                         if len(fb_joined) > len(joined):
                             joined = fb_joined
+                            seg_objs = fb_objs
                             info = fb_info
 
                     return {
                         "transcript": joined,
+                        "segments": seg_objs,
                         "language": getattr(info, "language", "") or "",
                         "device": device,
                         "error": "",
@@ -527,9 +921,9 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
                     last_err = f"{device}/{compute_type}: {e}"
                     continue
 
-            return {"transcript": "", "language": "", "device": "", "error": f"转写失败: {last_err}"}
+            return {"transcript": "", "segments": [], "language": "", "device": "", "error": f"转写失败: {last_err}"}
         except Exception as e:
-            return {"transcript": "", "language": "", "device": "", "error": f"转写失败: {e}"}
+            return {"transcript": "", "segments": [], "language": "", "device": "", "error": f"转写失败: {e}"}
 
 
 def determine_level(transcript: str, keyframes: list, is_talking_head: bool, media_kind: str = "video") -> tuple[str, str]:
@@ -546,10 +940,10 @@ def determine_level(transcript: str, keyframes: list, is_talking_head: bool, med
         if kf_count >= 1:
             return "L2", f"图文轮播全页穿透：已完整提取 {kf_count} 页高清图文幻灯片"
     if clean_len >= 20 and kf_count >= 2:
-        return "L4", f"音画全息穿透：完整逐字稿（{clean_len} 字）+ {kf_count} 张高价值关键帧"
+        return "L4", f"音画全息穿透：完整逐字稿（{clean_len} 字）+ {kf_count} 张语义/场景对齐关键帧"
     if clean_len >= 20:
         if is_talking_head:
-            return "L3", f"纯口播智能短路：完整逐字稿（{clean_len} 字）+ 1 张代表帧（已省 80% 视觉消耗）"
+            return "L3", f"纯口播智能短路：完整逐字稿（{clean_len} 字）+ 1 张代表帧"
         return "L3", f"音文深度穿透：完整逐字稿（{clean_len} 字）"
     if kf_count >= 2:
         return "L2", f"视觉关键帧穿透：无口播音频，已提取 {kf_count} 张高价值画面关键帧"
@@ -559,22 +953,27 @@ def determine_level(transcript: str, keyframes: list, is_talking_head: bool, med
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ClipVault Local Video Penetration Engine")
+    parser = argparse.ArgumentParser(description="ClipVault 2.1 Multi-Signal Video Penetration Engine")
     parser.add_argument("--video", default="", help="本地视频文件路径 (.mp4/.mov/.mkv)")
     parser.add_argument("--slides-dir", default="", help="图文轮播笔记/长文配图目录")
     parser.add_argument("--article-text-file", default="", help="抖音长文正文文本文件")
     parser.add_argument("--media-kind", default="video", choices=["video", "image_note", "article"])
     parser.add_argument("--video-key", required=True, help="唯一键（用于归档关键帧子目录）")
     parser.add_argument("--media-root", required=True, help="ClipVault data/media 根目录")
-    parser.add_argument("--pack-out", required=True, help="穿透包输出 JSON 路径")
-    parser.add_argument("--max-frames", type=int, default=0, help="最多抽取关键帧数（0=按时长自动自适应，或 2-16 固定上限）")
+    parser.add_argument("--pack-out", default="", help="穿透包输出 JSON 路径")
+    parser.add_argument("--max-frames", type=int, default=0, help="最多抽取关键帧数（0=按时长自动自适应）")
     parser.add_argument("--contact-sheet", action="store_true", default=True, help="合成 AI 宫格拼图")
     parser.add_argument("--no-contact-sheet", action="store_true", help="禁用宫格拼图")
     parser.add_argument("--whisper-model", default="small", help="faster-whisper 模型名")
     parser.add_argument("--skip-whisper", action="store_true", help="跳过音频转写（仅视觉穿透）")
     parser.add_argument("--mode", choices=["standard", "deep"], default="standard", help="穿透精度模式")
     parser.add_argument("--delete-source", action="store_true", help="穿透完成后删除临时原视频释放硬盘")
-    parser.add_argument("--save-video", action="store_true", help="保留原视频到 media 目录供抽屉内置播放与时间码跳转")
+    parser.add_argument("--save-video", action="store_true", help="保留原视频到 media 目录")
+    # Agent-driven precision extraction mode
+    parser.add_argument("--extract-only", action="store_true", help="仅按指定时间点或重新跑多信号抽帧（不重跑 Whisper）")
+    parser.add_argument("--timestamps", default="", help="Agent 指定的精确时间点（逗号分隔，如 00:15,00:48,01:25）")
+    parser.add_argument("--captions-json", default="", help="与 --timestamps 对应的自定义说明数组 JSON")
+    parser.add_argument("--jitter-sec", type=float, default=1.2, help="定点抽帧防糊帧微调窗口半径（秒，默认 1.2）")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -588,10 +987,6 @@ def main():
     if article_file and article_file.exists():
         article_text = article_file.read_text(encoding="utf-8").strip()
 
-    if not has_video_file and not has_slides_dir and not article_text:
-        print(json.dumps({"ok": False, "error": f"缺少可穿透的本地视频/图文/长文输入"}, ensure_ascii=False))
-        sys.exit(1)
-
     safe_key = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in args.video_key)[:64]
     media_root = Path(args.media_root)
     out_media_dir = media_root / safe_key
@@ -599,8 +994,65 @@ def main():
     ffmpeg_bin = find_binary("ffmpeg")
     ffprobe_bin = find_binary("ffprobe")
     probe = probe_video(ffprobe_bin, video_path) if has_video_file else {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False}
-
     build_sheet = not args.no_contact_sheet
+
+    # Fast dedicated mode: Agent-driven precision timestamp frame extraction!
+    if args.extract_only:
+        if not has_video_file or not probe["has_video"]:
+            print(json.dumps({"ok": False, "error": "本地视频文件不存在或无可用视频流，无法抽帧"}, ensure_ascii=False))
+            sys.exit(1)
+        ts_list = [x.strip() for x in re.split(r"[,，\s]+", args.timestamps or "") if x.strip()]
+        cap_list = []
+        if args.captions_json:
+            try:
+                parsed_caps = json.loads(args.captions_json)
+                if isinstance(parsed_caps, list):
+                    cap_list = [str(x or "") for x in parsed_caps]
+            except Exception:
+                pass
+        if ts_list:
+            ex = extract_frames_at_timestamps(
+                video_path=video_path,
+                duration=probe["duration"],
+                timestamps_raw=ts_list,
+                captions_raw=cap_list,
+                out_media_dir=out_media_dir,
+                media_rel_prefix=safe_key,
+                jitter_sec=max(0.0, min(3.0, args.jitter_sec)),
+                build_contact_sheet=build_sheet,
+                mode="deep",
+            )
+        else:
+            vf = extract_smart_keyframes(
+                video_path=video_path,
+                duration=probe["duration"],
+                max_frames=args.max_frames,
+                out_media_dir=out_media_dir,
+                media_rel_prefix=safe_key,
+                build_contact_sheet=build_sheet,
+                mode=args.mode,
+            )
+            ex = {
+                "ok": len(vf["keyframes"]) > 0,
+                "duration_sec": round(probe["duration"], 1),
+                "duration": format_ts(probe["duration"]) if probe["duration"] > 0 else "",
+                **vf,
+            }
+        ex["elapsed_sec"] = round(time.time() - t0, 2)
+        print(json.dumps(ex, ensure_ascii=False))
+        sys.exit(0 if ex.get("ok") else 1)
+
+    if not has_video_file and not has_slides_dir and not article_text:
+        print(json.dumps({"ok": False, "error": "缺少可穿透的本地视频/图文/长文输入"}, ensure_ascii=False))
+        sys.exit(1)
+
+    # 1. ASR FIRST! So keyframe extraction knows WHERE the speaker explains high-value points!
+    if args.skip_whisper or not has_video_file or not probe["has_audio"]:
+        asr = {"transcript": "", "segments": [], "language": "", "device": "", "error": "" if not args.skip_whisper else "skip_whisper"}
+    else:
+        asr = transcribe_audio(ffmpeg_bin, video_path, args.whisper_model)
+
+    # 2. Multi-signal keyframe extraction (PySceneDetect + Transcript Semantic Alignment + 5-Signal Scoring)
     if has_slides_dir and (args.media_kind in ("image_note", "article") or not probe["has_video"]):
         vf = process_image_slides(
             slides_dir=slides_dir,
@@ -618,15 +1070,10 @@ def main():
             media_rel_prefix=safe_key,
             build_contact_sheet=build_sheet,
             mode=args.mode,
+            transcript_segments=asr.get("segments") or [],
         )
     else:
         vf = {"keyframes": [], "contact_sheet_rel": "", "contact_sheet_abs": "", "is_talking_head": False, "unique_scenes": 0, "best_cover_index": 1, "frame_budget": 0}
-
-    # 2. Audio transcription (only for real videos with audio)
-    if args.skip_whisper or not has_video_file or not probe["has_audio"]:
-        asr = {"transcript": "", "language": "", "device": "", "error": "" if not args.skip_whisper else "skip_whisper"}
-    else:
-        asr = transcribe_audio(ffmpeg_bin, video_path, args.whisper_model)
 
     final_transcript = asr["transcript"]
     if article_text:
@@ -635,7 +1082,6 @@ def main():
 
     level, note = determine_level(final_transcript, vf["keyframes"], vf["is_talking_head"], media_kind=args.media_kind)
 
-    # 3. Optional source video archival or cleanup
     deleted_source = False
     local_video_rel = ""
     if args.save_video and has_video_file and probe["has_video"]:
@@ -665,7 +1111,10 @@ def main():
         "resolution": f"{probe['width']}x{probe['height']}" if probe["width"] else "",
         "has_audio": probe["has_audio"],
         "is_talking_head": vf["is_talking_head"],
-        "unique_scenes": vf["unique_scenes"],
+        "unique_scenes": vf.get("unique_scenes", 0),
+        "detected_shots": vf.get("detected_shots", 0),
+        "transcript_anchors": vf.get("transcript_anchors", 0),
+        "scene_engine": vf.get("scene_engine", ""),
         "frame_budget": vf.get("frame_budget", 0),
         "best_cover_index": vf.get("best_cover_index", 1),
         "penetration_level": level,
@@ -682,9 +1131,10 @@ def main():
         "elapsed_sec": elapsed,
     }
 
-    pack_out = Path(args.pack_out)
-    pack_out.parent.mkdir(parents=True, exist_ok=True)
-    pack_out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.pack_out:
+        pack_out = Path(args.pack_out)
+        pack_out.parent.mkdir(parents=True, exist_ok=True)
+        pack_out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False))
 
 

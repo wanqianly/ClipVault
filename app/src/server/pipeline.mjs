@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createDatabase } from './db.mjs';
 import {
@@ -39,12 +39,381 @@ const CONFIG_PATH = RUNTIME.configPath;
 const MEDIA_DIR = RUNTIME.mediaDir;
 const AUTH_DIR = RUNTIME.authDir;
 const WORK_DIR = RUNTIME.workDir;
+const BATCHES_DIR = path.join(WORK_DIR, 'batches');
+const BATCH_MANIFEST_PATH = path.join(BATCHES_DIR, 'manifest.json');
 const TMP_VIDEO_DIR = path.join(WORK_DIR, 'tmp_videos');
 const PENETRATE_PY = path.join(APP_ROOT, 'tools', 'clipvault_penetrate.py');
 const PORT = Number(process.env.CLIPVAULT_PORT || 4688);
 const HOST = process.env.CLIPVAULT_HOST || '127.0.0.1';
 
 const LEVEL_RANK = { L4: 4, L3: 3, L2: 2, L1: 1, L0: 0 };
+
+function isInsideDir(targetAbs, baseDirAbs) {
+  const rel = path.relative(path.resolve(baseDirAbs), path.resolve(targetAbs));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function formatSecToClock(seconds) {
+  const secs = Math.max(0, Math.round(Number(seconds) || 0));
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  return h > 0
+    ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function probeLocalMp4DurationSec(absPath) {
+  if (!absPath || !fs.existsSync(absPath)) return -1;
+  try {
+    const out = execFileSync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', absPath],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }
+    ).trim();
+    const val = Number.parseFloat(out);
+    return Number.isFinite(val) && val > 0 ? Math.round(val * 10) / 10 : -2;
+  } catch {
+    return -2;
+  }
+}
+
+function scanRepairQueue(store) {
+  const all = store.listItems({ status: 'all', sort: 'collected_desc' }).filter((it) => !it.is_demo);
+  const l1Degraded = [];
+  const durationMismatch = [];
+  const missingVideo = [];
+  const weakKeyframes = [];
+
+  for (const it of all) {
+    const isNote = /图文轮播|长图文|文章/.test(it.penetration_note || '');
+    const metaSec = parseDurationSeconds(it.duration);
+    const kfCount = Array.isArray(it.keyframes) ? it.keyframes.length : 0;
+
+    if (it.penetration_level === 'L1') {
+      l1Degraded.push({
+        id: it.id,
+        video_key: it.video_key,
+        title: it.title,
+        url: it.url,
+        reason: it.penetration_note || '此前下载失败降级为 L1',
+      });
+    }
+
+    if (!isNote && it.url) {
+      if (!it.local_video_path) {
+        missingVideo.push({ id: it.id, video_key: it.video_key, title: it.title, duration: it.duration });
+      } else {
+        const rel = String(it.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        if (!isInsideDir(abs, MEDIA_DIR) || !fs.existsSync(abs) || fs.statSync(abs).size < 12_000) {
+          durationMismatch.push({
+            id: it.id,
+            video_key: it.video_key,
+            title: it.title,
+            meta_sec: metaSec,
+            actual_sec: -1,
+            reason: '本地视频文件缺失或损坏',
+          });
+        } else {
+          const actualSec = probeLocalMp4DurationSec(abs);
+          const mismatch =
+            actualSec < 0 ||
+            (metaSec >= 10 && actualSec <= 3.8) ||
+            (metaSec >= 15 && Math.abs(actualSec - metaSec) > Math.max(8, metaSec * 0.25));
+          if (mismatch) {
+            durationMismatch.push({
+              id: it.id,
+              video_key: it.video_key,
+              title: it.title,
+              meta_sec: metaSec,
+              actual_sec: actualSec,
+              reason: `本地视频时长 ${actualSec}s 与原片 ${metaSec}s 严重不符`,
+            });
+          } else if (['L3', 'L4'].includes(it.penetration_level) && kfCount <= 1 && Math.max(metaSec, actualSec) >= 35) {
+            weakKeyframes.push({
+              id: it.id,
+              video_key: it.video_key,
+              title: it.title,
+              duration_sec: Math.round(Math.max(metaSec, actualSec)),
+              keyframe_count: kfCount,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    l1_degraded: l1Degraded,
+    duration_mismatch: durationMismatch,
+    missing_video: missingVideo,
+    weak_keyframes: weakKeyframes,
+    counts: {
+      l1_degraded: l1Degraded.length,
+      duration_mismatch: durationMismatch.length,
+      missing_video: missingVideo.length,
+      weak_keyframes: weakKeyframes.length,
+    },
+  };
+}
+
+const LAZY_TLDR_RE = /^(?:本视频|这个视频|该视频|此视频|视频中?|博主|作者).{0,8}(?:主要)?(?:介绍|讲述|分享|讲解|展示|盘点)了|(?:非常实用|干货满满|建议收藏|值得一[看学]|强烈推荐|不容错过)/;
+const TIMECODE_RE = /(?:\[|【)?(\d{1,2}):([0-5]\d)(?::([0-5]\d))?(?:\]|】)?/;
+
+function countSubstantiveComments(comments) {
+  if (!Array.isArray(comments)) return 0;
+  let count = 0;
+  for (const c of comments) {
+    const txt = String(typeof c === 'string' ? c : (c?.text || c?.content || '')).replace(/[\s\p{P}\p{S}]+/gu, '');
+    if (txt.length >= 6) count += 1;
+  }
+  return count;
+}
+
+function buildCompactStyleMemory(styleMemory) {
+  const rules = Array.isArray(styleMemory?.rules) ? styleMemory.rules.slice(0, 12) : [];
+  const examples = Array.isArray(styleMemory?.examples)
+    ? styleMemory.examples.slice(0, 5).map((ex) => ({
+        field: ex.field,
+        before: String(ex.before || '').slice(0, 80),
+        after: String(ex.after || '').slice(0, 80),
+      }))
+    : [];
+  return { rules, recent_edit_examples: examples };
+}
+
+function buildPerItemChecklist(pack) {
+  const lvl = String(pack?.penetration_level || 'L1').toUpperCase();
+  const isDeep = lvl === 'L4' || lvl === 'L3';
+  const mediaKind = String(pack?.media_kind || 'video');
+  const durationSec = parseDurationSeconds(pack?.duration);
+  const validComments = countSubstantiveComments(pack?.top_comments);
+  const hasRichVideoEvidence =
+    isDeep &&
+    mediaKind === 'video' &&
+    (String(pack?.transcript || '').trim().length >= 60 || (Array.isArray(pack?.keyframes) && pack.keyframes.length >= 2));
+
+  return {
+    video_key: pack.video_key,
+    penetration_level: lvl,
+    media_kind: mediaKind,
+    duration_sec: durationSec,
+    keyframe_count: Array.isArray(pack?.keyframes) ? pack.keyframes.length : 0,
+    transcript_chars: String(pack?.transcript || '').trim().length,
+    valid_comments_count: validComments,
+    require_timestamps: hasRichVideoEvidence,
+    min_timestamps: hasRichVideoEvidence ? (durationSec > 0 && durationSec < 25 ? 1 : 2) : 0,
+    require_comment_highlights: validComments >= 2,
+    require_plain_explainer: isDeep,
+    require_steps_if_tutorial: true,
+  };
+}
+
+function buildInlineMandatoryRules(batchIdx, totalBatches) {
+  return {
+    batch_notice: `【第 ${batchIdx} / ${totalBatches} 批 · 硬质检契约】服务端 commit 会逐条强制校验，以下任何一条违规都会直接拒收打回（exit code 2），严禁偷懒或跳条！`,
+    hard_gates: [
+      '1. 严禁漏条：本批 required_video_keys 中的每一条都必须产出并提交，少一条直接拒收。',
+      '2. title：8~24 字干净事件/主题名，彻底删除 #话题 标签与空泛感叹修饰。',
+      '3. tldr：严格 10~48 字（卡片 ≤2 行记忆钩子），直击核心结论/数据/做法；严禁「本视频主要介绍了/非常实用/干货满满/建议收藏」等套话。',
+      '4. category：2~8 字自然人话分类（拒绝刻板四字八股，L3/L4 严禁填「未分类」）。',
+      '5. key_points 时间码：凡 require_timestamps=true 的视频，至少 2 条要点开头必须带真实 [MM:SS] 时间码（取自 transcript/keyframes，严禁编造），驱动 2.0 放映室进度条高亮联动。',
+      '6. comment_highlights：凡 require_comment_highlights=true（有效高赞评论 ≥2 条），必须提炼作者置顶/工具链接/网友实测避坑，严禁留空。',
+      '7. steps：当 content_type="动手教程" 且为 L3/L4 时，必须给出 ≥2 条完整有序实操步骤。',
+      '8. plain_explainer：L3/L4 视频必填 ≥12 字大白话补充解读，结合主人背景把难懂概念讲透。',
+    ],
+  };
+}
+
+function buildBatchFiles(readyPayload, packsPath, batchSizeInput = 3) {
+  const batchSize = Math.max(1, Math.min(5, Number(batchSizeInput) || 3));
+  const packs = Array.isArray(readyPayload.packs) ? readyPayload.packs : [];
+  fs.mkdirSync(BATCHES_DIR, { recursive: true });
+  // Clear old batch files so stale batches from previous runs never leak
+  for (const name of fs.readdirSync(BATCHES_DIR)) {
+    if (/^batch_\d+\.json$/.test(name) || name === 'manifest.json') {
+      try { fs.unlinkSync(path.join(BATCHES_DIR, name)); } catch {}
+    }
+  }
+
+  const totalBatches = Math.ceil(packs.length / batchSize);
+  const compactStyle = buildCompactStyleMemory(readyPayload.user_style_memory);
+  const manifestBatches = [];
+
+  for (let i = 0; i < totalBatches; i++) {
+    const batchIdx = i + 1;
+    const slice = packs.slice(i * batchSize, (i + 1) * batchSize);
+    const fileName = `batch_${String(batchIdx).padStart(2, '0')}.json`;
+    const fileAbs = path.join(BATCHES_DIR, fileName);
+    const requiredKeys = slice.map((p) => p.video_key);
+    const batchDoc = {
+      ok: true,
+      batch_index: batchIdx,
+      total_batches: totalBatches,
+      item_count: slice.length,
+      required_video_keys: requiredKeys,
+      mandatory_rules_inline: buildInlineMandatoryRules(batchIdx, totalBatches),
+      user_style_memory: compactStyle,
+      per_item_requirements: slice.map(buildPerItemChecklist),
+      commit_command: `node "${__filename}" commit "<本批summaries_${String(batchIdx).padStart(2, '0')}.json>" --batch ${batchIdx}`,
+      packs: slice,
+    };
+    fs.writeFileSync(fileAbs, JSON.stringify(batchDoc, null, 2), 'utf8');
+    manifestBatches.push({
+      batch_index: batchIdx,
+      file: fileAbs,
+      video_keys: requiredKeys,
+      status: 'pending',
+      committed_at: null,
+      committed_count: 0,
+      playable_count: 0,
+      levels: { L4: 0, L3: 0, L2: 0, L1: 0 },
+    });
+  }
+
+  const manifest = {
+    created_at: new Date().toISOString(),
+    packs_path: packsPath,
+    mode: readyPayload.run_meta?.mode || 'manual',
+    batch_size: batchSize,
+    total_items: packs.length,
+    total_batches: totalBatches,
+    finalized: packs.length === 0,
+    batches: manifestBatches,
+  };
+  fs.writeFileSync(BATCH_MANIFEST_PATH, JSON.stringify(manifest, null, 2), 'utf8');
+  return manifest;
+}
+
+function validateEditorialBatch(summaryList, packMap, expectedKeys = []) {
+  const violations = [];
+  const submittedKeySet = new Set();
+
+  for (let idx = 0; idx < summaryList.length; idx++) {
+    const s = summaryList[idx];
+    if (!s || typeof s !== 'object') {
+      violations.push({ index: idx, field: 'item', code: 'invalid_object', message: `第 ${idx + 1} 条不是合法对象` });
+      continue;
+    }
+    const pack = packMap.get(s.video_key) || (s.video_id ? packMap.get(s.video_id) : null);
+    const vKey = pack?.video_key || String(s.video_key || s.video_id || `item_${idx + 1}`);
+    if (pack?.video_key) submittedKeySet.add(pack.video_key);
+    if (s.video_key) submittedKeySet.add(String(s.video_key));
+    if (s.video_id) submittedKeySet.add(String(s.video_id));
+
+    const reqs = pack
+      ? buildPerItemChecklist(pack)
+      : {
+          penetration_level: String(s.penetration_level || 'L1').toUpperCase(),
+          duration_sec: parseDurationSeconds(s.duration),
+          require_timestamps: false,
+          min_timestamps: 0,
+          require_comment_highlights: false,
+          require_plain_explainer: ['L4', 'L3'].includes(String(s.penetration_level || '').toUpperCase()),
+          require_steps_if_tutorial: true,
+        };
+
+    // 1. Title hygiene
+    const title = String(s.title || '').trim();
+    if (!title || title.length < 4) {
+      violations.push({ video_key: vKey, field: 'title', code: 'title_too_short', message: '标题缺失或过短（需 8~24 字干净主题名）' });
+    } else if (title.length > 36) {
+      violations.push({ video_key: vKey, field: 'title', code: 'title_too_long', message: `标题过长（当前 ${title.length} 字，上限 36 字，建议 8~24 字）` });
+    } else if (/#[^\s#]+/.test(title)) {
+      violations.push({ video_key: vKey, field: 'title', code: 'title_has_hashtag', message: '标题中残留原始 #话题 标签，请彻底清理' });
+    }
+
+    // 2. TLDR conciseness & anti-boilerplate
+    const tldr = String(s.tldr || '').trim();
+    if (tldr.length < 8) {
+      violations.push({ video_key: vKey, field: 'tldr', code: 'tldr_too_short', message: '记忆钩子 tldr 缺失或过短（需 10~48 字直击核心结论）' });
+    } else if (tldr.length > 58) {
+      violations.push({ video_key: vKey, field: 'tldr', code: 'tldr_too_long', message: `记忆钩子 tldr 过长（当前 ${tldr.length} 字，会超出卡片 2 行，请精简到 48 字内）` });
+    } else if (LAZY_TLDR_RE.test(tldr)) {
+      violations.push({ video_key: vKey, field: 'tldr', code: 'tldr_boilerplate', message: 'tldr 含“本视频主要介绍了/干货满满/非常实用/建议收藏”等空洞套话，请改为直接输出最有价值的结论/做法/数字' });
+    }
+
+    // 3. Category
+    const category = String(s.category || '').trim();
+    if (!category || category.length < 2 || category.length > 14 || (reqs.require_plain_explainer && category === '未分类')) {
+      violations.push({ video_key: vKey, field: 'category', code: 'invalid_category', message: '请填写 2~8 字自然通俗的人话分类（L3/L4 严禁填「未分类」）' });
+    }
+
+    // 4. key_points & [MM:SS] timestamps for L3/L4 videos
+    const kps = Array.isArray(s.key_points)
+      ? s.key_points.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (reqs.require_timestamps) {
+      if (kps.length < 2) {
+        violations.push({ video_key: vKey, field: 'key_points', code: 'key_points_too_few', message: `L3/L4 视频至少需要 2 条核心要点（当前仅 ${kps.length} 条）` });
+      } else {
+        let validTc = 0;
+        let outOfBound = false;
+        for (const kp of kps) {
+          const m = kp.match(TIMECODE_RE);
+          if (m) {
+            const sec = m[3] !== undefined
+              ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
+              : Number(m[1]) * 60 + Number(m[2]);
+            if (reqs.duration_sec > 15 && sec > reqs.duration_sec + 25) {
+              outOfBound = true;
+            } else {
+              validTc += 1;
+            }
+          }
+        }
+        if (outOfBound) {
+          violations.push({ video_key: vKey, field: 'key_points', code: 'timecode_out_of_range', message: `检测到超出视频时长（${reqs.duration_sec}s）的异常时间码，请核对真实 transcript/keyframes 时间戳` });
+        }
+        if (validTc < reqs.min_timestamps) {
+          violations.push({ video_key: vKey, field: 'key_points', code: 'missing_timecodes', message: `缺少 [MM:SS] 真实时间码（至少需 ${reqs.min_timestamps} 条带时间码，当前仅 ${validTc} 条），否则 2.0 放映室无法边播边高亮` });
+        }
+      }
+    }
+
+    // 5. comment_highlights when substantive comments exist
+    const ch = String(s.comment_highlights || '').trim();
+    if (reqs.require_comment_highlights && ch.length < 8) {
+      violations.push({ video_key: vKey, field: 'comment_highlights', code: 'missing_comment_highlights', message: `该视频已抓到 ${reqs.valid_comments_count} 条有效高赞评论，必须提炼评论区精华（作者置顶/工具链接/避坑纠错），不可留空` });
+    }
+
+    // 6. steps required for 动手教程 (L3/L4)
+    const cType = String(s.content_type || '').trim();
+    const steps = Array.isArray(s.steps)
+      ? s.steps.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (reqs.require_plain_explainer && cType === '动手教程' && steps.length < 2) {
+      violations.push({ video_key: vKey, field: 'steps', code: 'missing_tutorial_steps', message: '体裁为「动手教程」的深度视频必须填写 ≥2 条可执行实操步骤 steps' });
+    }
+
+    // 7. plain_explainer required for L3/L4
+    const explainer = String(s.plain_explainer || '').trim();
+    if (reqs.require_plain_explainer && explainer.length < 12) {
+      violations.push({ video_key: vKey, field: 'plain_explainer', code: 'missing_plain_explainer', message: 'L3/L4 视频必填 ≥12 字大白话补充解读 plain_explainer，防止主人看不懂' });
+    }
+  }
+
+  // 8. Missing required video keys in batch
+  if (Array.isArray(expectedKeys) && expectedKeys.length > 0) {
+    const missingKeys = expectedKeys.filter((k) => {
+      if (submittedKeySet.has(k)) return false;
+      const p = packMap.get(k);
+      if (p?.video_id && submittedKeySet.has(String(p.video_id))) return false;
+      return true;
+    });
+    if (missingKeys.length > 0) {
+      violations.unshift({
+        field: 'required_video_keys',
+        code: 'missing_video_keys',
+        missing_keys: missingKeys,
+        message: `本批漏提交了 ${missingKeys.length} 条视频（${missingKeys.join(', ')}），严禁偷懒跳过！`,
+      });
+    }
+  }
+
+  return violations;
+}
 
 const LOCAL_SPEC_PATH = path.join(APP_ROOT, 'docs', 'CARD_EDITORIAL_SPEC.md');
 const EDITORIAL_CONTRACT = {
@@ -577,12 +946,22 @@ async function cmdPlan(args) {
     }
   }
 
+  const includeFailed = Boolean(args['include-failed']);
   const allScanned = [...byKey.values()];
   const newCandidates = [];
   let alreadyKnownCount = 0;
+  let requeuedFailedCount = 0;
 
   for (const item of allScanned) {
     if (known.penetrated.has(item.video_key)) {
+      // Allow previously L1-failed items to re-enter backfill queue when --include-failed is set!
+      if (includeFailed && known.l1Failed && known.l1Failed.has(item.video_key)) {
+        item.base_score = scoreCandidateObjective(item);
+        item._requeued_from_l1 = true;
+        newCandidates.push(item);
+        requeuedFailedCount += 1;
+        continue;
+      }
       alreadyKnownCount += 1;
       continue;
     }
@@ -608,6 +987,7 @@ async function cmdPlan(args) {
         .filter((x) => x.source_list !== '关注博主' || creatorSelectedKeys.has(x.video_key))
         .map((x) => x.video_key);
 
+  const repairSummary = scanRepairQueue(store);
   const plan = {
     ok: true,
     generated_at: new Date().toISOString(),
@@ -624,6 +1004,8 @@ async function cmdPlan(args) {
     creator_init_ids: creatorInitIds,
     creator_cold_archive: creatorColdArchive,
     already_known_count: alreadyKnownCount,
+    requeued_failed_count: requeuedFailedCount,
+    repair_queue_summary: repairSummary.counts,
     new_candidates_count: newCandidates.length,
     cold_archive_total: store.getColdArchiveCount(),
     recommended_top_n: recommendedIds,
@@ -631,7 +1013,7 @@ async function cmdPlan(args) {
     selection_guidance:
       mode === 'initial_top15'
         ? `当前为首次冷启动，共发现 ${newCandidates.length} 条未穿透视频。若你（Agent）拥有关于主人的长期记忆与兴趣偏好，请优先结合主人记忆从 candidates 中自选最有价值的 ${topN} 条 video_key 传给 prepare --ids；若无记忆，直接运行 prepare 即可使用客观综合分 Top ${topN}。其余历史条目将在 commit 时自动归入冷库，后续将全量穿透所有新增视频。`
-        : `当前为全量增量模式（不设上限），常规收藏/喜爱新增全量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。`,
+        : `当前为全量增量模式（不设上限），常规收藏/喜爱新增全量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。如 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，请顺手跑 node pipeline.mjs repair 自动补录！`,
     candidates: newCandidates,
   };
 
@@ -653,6 +1035,8 @@ async function cmdPlan(args) {
         creators_needing_agent_action: creatorsNeedingAgentAction,
         creator_selection_pools_count: creatorSelectionPools.length,
         already_known_count: plan.already_known_count,
+        requeued_failed_count: requeuedFailedCount,
+        repair_queue_summary: repairSummary.counts,
         new_candidates_count: plan.new_candidates_count,
         recommended_count: recommendedIds.length,
         recommended_top_n: recommendedIds,
@@ -760,6 +1144,7 @@ async function cmdPrepare(args) {
         await sleep(2500 + Math.floor(Math.random() * 2200));
       }
       const authFile = path.join(AUTH_DIR, `${item.platform}_cookies.json`);
+      const expectedSec = parseDurationSeconds(item.duration_raw ?? item.duration);
       const dlArgs = [
         '--action', 'download',
         '--auth-file', authFile,
@@ -769,9 +1154,10 @@ async function cmdPrepare(args) {
         '--slides-dir', tmpSlidesDir,
         '--out-meta', tmpMetaPath,
       ];
+      if (expectedSec > 0) dlArgs.push('--expected-duration', String(expectedSec));
       if (args['no-comments']) dlArgs.push('--no-comments');
       if (item.stream_url) dlArgs.push('--stream-url', item.stream_url);
-      const dlRes = await runAdapter(item.platform, dlArgs, 140_000);
+      const dlRes = await runAdapter(item.platform, dlArgs, 155_000);
       if (fs.existsSync(tmpMetaPath)) {
         try {
           const parsedMeta = JSON.parse(fs.readFileSync(tmpMetaPath, 'utf8'));
@@ -1023,11 +1409,18 @@ async function cmdPrepare(args) {
   const outPath = path.resolve(String(args.out || path.join(WORK_DIR, 'packs_ready.json')));
   fs.writeFileSync(outPath, JSON.stringify(readyPayload, null, 2), 'utf8');
 
+  // Auto-chunk into small forced-injection batches (default 3 videos/batch) so Agents never suffer context dilution or laziness
+  const batchSize = Math.max(1, Math.min(5, Number(args['batch-size']) || 3));
+  const manifest = buildBatchFiles(readyPayload, outPath, batchSize);
+
   console.log(
     JSON.stringify(
       {
         ok: true,
         packs_path: outPath,
+        batch_manifest_path: BATCH_MANIFEST_PATH,
+        batch_size: manifest.batch_size,
+        batch_count: manifest.total_batches,
         target_count: targets.length,
         video_target_count: videoTargetCount,
         cached_video_count: cachedVideoCount,
@@ -1038,7 +1431,107 @@ async function cmdPrepare(args) {
         storage_total_label: guardRes.storage.total_label,
         storage_max_limit_gb: guardRes.storage.max_limit_gb,
         storage_pruned_count: guardRes.pruned_count,
-        next_step: `请阅读 ${outPath}（看 contact_sheet_abs 选封面 + 读 transcript + 提炼 top_comments 热评），按 editorial_contract（每条 key_points 开头务必带真实 [MM:SS] 时间码以驱动 2.0 放映室同步高亮！）产出 summaries.json，最后执行 node "${__filename}" commit "<summaries.json>"`,
+        next_step:
+          manifest.total_batches > 0
+            ? `已自动切分为 ${manifest.total_batches} 批（每批最多 ${manifest.batch_size} 条，每批自带内联红线契约与风格记忆，commit 端启用服务端硬门禁质检）。请立即运行 node "${__filename}" next-batch（或 MCP 工具 clipvault_next_batch）领取第 1 批，逐批精炼并执行 commit --batch <批号> 直到全部完成！`
+            : '本次无可穿透目标视频，无需继续提炼。',
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function cmdNextBatch(args) {
+  let manifest = null;
+  if (fs.existsSync(BATCH_MANIFEST_PATH)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(BATCH_MANIFEST_PATH, 'utf8'));
+    } catch {}
+  }
+
+  // Backward compatibility: if packs_ready.json exists without a batch manifest, auto-build batches now
+  const packsPath = path.resolve(String(args.packs || path.join(WORK_DIR, 'packs_ready.json')));
+  if (!manifest && fs.existsSync(packsPath)) {
+    const ready = JSON.parse(fs.readFileSync(packsPath, 'utf8'));
+    manifest = buildBatchFiles(ready, packsPath, Number(args['batch-size']) || 3);
+  }
+
+  if (!manifest || !Array.isArray(manifest.batches) || manifest.batches.length === 0) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          all_done: true,
+          total_batches: 0,
+          message: '当前没有待处理的穿透批次，请先运行 plan 与 prepare。',
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const completedCount = manifest.batches.filter((b) => b.status === 'completed').length;
+  const pendingBatches = manifest.batches.filter((b) => b.status !== 'completed');
+
+  let targetEntry = null;
+  if (args.batch !== undefined) {
+    const reqIdx = Number(args.batch);
+    targetEntry = manifest.batches.find((b) => b.batch_index === reqIdx) || null;
+    if (!targetEntry) {
+      console.log(JSON.stringify({ ok: false, error: `批次 ${reqIdx} 不存在（总计 ${manifest.total_batches} 批）` }, null, 2));
+      process.exit(1);
+    }
+  } else {
+    targetEntry = pendingBatches[0] || null;
+  }
+
+  if (!targetEntry) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          all_done: true,
+          total_batches: manifest.total_batches,
+          completed_batches: completedCount,
+          total_items: manifest.total_items,
+          message: '所有批次均已通过服务端硬质检并入库完成！',
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (!fs.existsSync(targetEntry.file)) {
+    console.log(JSON.stringify({ ok: false, error: `批次文件丢失: ${targetEntry.file}，请重新运行 prepare` }, null, 2));
+    process.exit(1);
+  }
+
+  const batchDoc = JSON.parse(fs.readFileSync(targetEntry.file, 'utf8'));
+  await reportProgress({
+    active: true,
+    current: completedCount,
+    total: manifest.total_batches,
+    stage: `AI 正在精炼第 ${targetEntry.batch_index}/${manifest.total_batches} 批（硬质检护航）`,
+    current_title: (batchDoc.packs || []).map((p) => p.clean_title_hint || p.original_title || '').join(' / ').slice(0, 50),
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        ...batchDoc,
+        all_done: false,
+        batch_file: targetEntry.file,
+        batch_status: targetEntry.status,
+        progress: {
+          completed_batches: completedCount,
+          pending_batches: pendingBatches.length,
+          total_batches: manifest.total_batches,
+        },
       },
       null,
       2
@@ -1067,6 +1560,53 @@ async function cmdCommit(args) {
     : Array.isArray(rawSummaries.items)
       ? rawSummaries.items
       : [rawSummaries];
+
+  const isSingleIncremental = Boolean(args.single);
+  const batchNum = args.batch !== undefined ? Number(args.batch) : 0;
+  let manifest = null;
+  let batchEntry = null;
+  if (batchNum > 0) {
+    if (!fs.existsSync(BATCH_MANIFEST_PATH)) {
+      console.log(JSON.stringify({ ok: false, error: '未找到批次清单 work/batches/manifest.json，请先运行 prepare' }, null, 2));
+      process.exit(1);
+    }
+    manifest = JSON.parse(fs.readFileSync(BATCH_MANIFEST_PATH, 'utf8'));
+    batchEntry = (manifest.batches || []).find((b) => b.batch_index === batchNum) || null;
+    if (!batchEntry) {
+      console.log(JSON.stringify({ ok: false, error: `无效批号 --batch ${batchNum}（总计 ${manifest.total_batches} 批）` }, null, 2));
+      process.exit(1);
+    }
+  }
+
+  // Server-side hard quality gate (rejects lazy/incomplete/boilerplate/missing-timecode summaries before writing DB!)
+  if (!args.force) {
+    let expectedKeys = [];
+    if (batchEntry && Array.isArray(batchEntry.video_keys)) {
+      expectedKeys = batchEntry.video_keys;
+    } else if (!isSingleIncremental && Array.isArray(ready.packs) && ready.packs.length > 0) {
+      expectedKeys = ready.packs.map((p) => p.video_key);
+    }
+    const violations = validateEditorialBatch(summaryList, packMap, expectedKeys);
+    if (violations.length > 0) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            rejected: true,
+            retry_required: true,
+            batch: batchNum || null,
+            violation_count: violations.length,
+            violations,
+            how_to_proceed:
+              '服务端硬质检门禁未通过，本批数据未入库！请逐条修正上述 violations 列出的缺陷（补全漏条、去 # 清理标题、重写无套话 tldr、补全真实 [MM:SS] 时间码、提炼评论区热评或实操步骤）后，重新执行本批 commit 命令。',
+          },
+          null,
+          2
+        )
+      );
+      process.exit(2);
+    }
+  }
 
   const mergedRaw = [];
   const levelCounts = { L4: 0, L3: 0, L2: 0, L1: 0 };
@@ -1170,7 +1710,6 @@ async function cmdCommit(args) {
     process.exit(1);
   }
 
-  const isSingleIncremental = Boolean(args.single);
   const store = createDatabase(DB_PATH, CONFIG_PATH);
   const meta = ready.run_meta || {};
   const source = String(args.source || 'agent');
@@ -1181,8 +1720,39 @@ async function cmdCommit(args) {
   let durationSec = 1;
   let failedCount = 0;
   let summaryText = `已实时入库 ${items.length} 条卡片`;
+  let allBatchesDone = true;
+  let remainingBatches = 0;
+  let totalBatches = 1;
+  let aggSuccessCount = items.length;
+  let aggPlayableCount = playableVideoCount;
+  let aggLevels = { ...levelCounts };
 
-  if (!isSingleIncremental) {
+  if (batchEntry && manifest) {
+    batchEntry.status = 'completed';
+    batchEntry.committed_at = new Date().toISOString();
+    batchEntry.committed_count = items.length;
+    batchEntry.playable_count = playableVideoCount;
+    batchEntry.levels = { ...levelCounts };
+    totalBatches = manifest.total_batches || manifest.batches.length;
+    remainingBatches = manifest.batches.filter((b) => b.status !== 'completed').length;
+    allBatchesDone = remainingBatches === 0;
+    if (allBatchesDone) {
+      manifest.finalized = true;
+      aggSuccessCount = manifest.batches.reduce((acc, b) => acc + Number(b.committed_count || 0), 0);
+      aggPlayableCount = manifest.batches.reduce((acc, b) => acc + Number(b.playable_count || 0), 0);
+      aggLevels = { L4: 0, L3: 0, L2: 0, L1: 0 };
+      for (const b of manifest.batches) {
+        for (const k of ['L4', 'L3', 'L2', 'L1']) {
+          aggLevels[k] += Number(b.levels?.[k] || 0);
+        }
+      }
+    }
+    fs.writeFileSync(BATCH_MANIFEST_PATH, JSON.stringify(manifest, null, 2), 'utf8');
+  }
+
+  const shouldFinalizeRun = !isSingleIncremental && allBatchesDone;
+
+  if (shouldFinalizeRun) {
     const shouldArchiveRest = meta.mode === 'initial_top15' || Boolean(args['archive-rest']);
     if (shouldArchiveRest && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
       coldArchived += store.archiveColdItems(meta.cold_archive_candidates);
@@ -1193,7 +1763,7 @@ async function cmdCommit(args) {
     if (Array.isArray(meta.creator_init_ids) && meta.creator_init_ids.length > 0) {
       for (const cid of meta.creator_init_ids) store.markCreatorSynced(cid, true);
     }
-    if (meta.mode === 'initial_top15' && items.length > 0) {
+    if (meta.mode === 'initial_top15' && aggSuccessCount > 0) {
       store.saveConfig({ initial_completed: true });
     }
 
@@ -1203,13 +1773,13 @@ async function cmdCommit(args) {
       1,
       Math.round((new Date(finishedAt).getTime() - new Date(startedAt).getTime()) / 1000) || (meta.prepare_duration_sec || 1)
     );
-    const targetCount = meta.target_count || items.length;
-    failedCount = Math.max(0, targetCount - items.length);
+    const targetCount = meta.target_count || aggSuccessCount;
+    failedCount = Math.max(0, targetCount - aggSuccessCount);
     summaryText =
-      `本次穿透成功 ${items.length} / ${targetCount} 条` +
+      `本次穿透成功 ${aggSuccessCount} / ${targetCount} 条` +
       (failedCount > 0 ? `（失败 ${failedCount} 条）` : '') +
-      (playableVideoCount > 0 ? `｜本地可播 ${playableVideoCount} 条` : '') +
-      `｜穿透等级分布：L4全息 ${levelCounts.L4} · L3音文 ${levelCounts.L3} · L2视觉 ${levelCounts.L2} · L1轻量 ${levelCounts.L1}` +
+      (aggPlayableCount > 0 ? `｜本地可播 ${aggPlayableCount} 条` : '') +
+      `｜穿透等级分布：L4全息 ${aggLevels.L4} · L3音文 ${aggLevels.L3} · L2视觉 ${aggLevels.L2} · L1轻量 ${aggLevels.L1}` +
       (coldArchived > 0 ? `｜已将 ${coldArchived} 条历史未选视频归入冷库，后续仅穿透增量` : '');
 
     runId = store.recordPenetrationRun(
@@ -1218,15 +1788,15 @@ async function cmdCommit(args) {
         platforms: meta.platforms || ['douyin'],
         scopes: meta.scopes || ['favorite', 'like'],
         status: failedCount === 0 ? 'success' : 'partial',
-        scanned_count: meta.scanned_count || items.length,
+        scanned_count: meta.scanned_count || aggSuccessCount,
         target_count: targetCount,
-        success_count: items.length,
+        success_count: aggSuccessCount,
         failed_count: failedCount,
         skipped_count: (meta.already_known_count || 0) + coldArchived,
-        l4_count: levelCounts.L4,
-        l3_count: levelCounts.L3,
-        l2_count: levelCounts.L2,
-        l1_count: levelCounts.L1,
+        l4_count: aggLevels.L4,
+        l3_count: aggLevels.L3,
+        l2_count: aggLevels.L2,
+        l1_count: aggLevels.L1,
         duration_sec: durationSec,
         summary: summaryText,
         started_at: startedAt,
@@ -1237,24 +1807,36 @@ async function cmdCommit(args) {
 
     store.setSetting('last_scheduled_run_date', getBeijingDateString());
     store.setSetting('last_scheduled_run_at', finishedAt);
+  } else if (batchEntry) {
+    summaryText = `第 ${batchNum} / ${totalBatches} 批质检通过并已入库 ${items.length} 条，剩余 ${remainingBatches} 批待处理`;
   }
   const storageNow = computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store });
   store.close();
 
   const notified = await notifyLiveServer({
-    reason: isSingleIncremental ? 'pipeline_single' : 'pipeline_commit',
+    reason: isSingleIncremental ? 'pipeline_single' : (allBatchesDone ? 'pipeline_commit' : 'pipeline_batch'),
     run_id: runId,
     inserted: importRes.inserted,
     updated: importRes.updated,
     touched_ids: importRes.touched_ids,
     levels: levelCounts,
   });
-  if (!isSingleIncremental) {
+  if (shouldFinalizeRun) {
     await reportProgress({ active: false, current: 0, total: 0, stage: '', current_title: '' });
+  } else if (batchEntry) {
+    const doneBatches = totalBatches - remainingBatches;
+    await reportProgress({
+      active: true,
+      current: doneBatches,
+      total: totalBatches,
+      stage: `已完成 ${doneBatches}/${totalBatches} 批质检入库，继续下一批`,
+      current_title: '',
+    });
   }
 
-  const onboardingGuide =
-    meta.mode === 'initial_top15'
+  const onboardingGuide = !allBatchesDone
+    ? `【请勿停手，继续执行下一批】第 ${batchNum}/${totalBatches} 批已通过硬质检入库，还剩 ${remainingBatches} 批未完成。请立即执行 node "${__filename}" next-batch（或 MCP clipvault_next_batch）领取下一批！`
+    : meta.mode === 'initial_top15'
       ? `【请用自然大白话一并告知主人（绝不提 JSON/CLI/SQLite）】① 建议把当前对话“置顶”，以后每晚自动穿透战报与随时查收藏都在这里；② 本次所有新视频已压缩缓存到本地，点开卡片就能在双栏放映室里边播边看重点高亮与热评（当前软件+视频共占 ${storageNow.total_label} / ${storageNow.max_limit_gb}G 上限）；③ 告诉主人你已经接管她的视频知识库，随时可以直接这样使唤你：“帮我查之前藏的 XX 教程”、“把这个博主加进重点关注”、“把之前没缓存的旧视频也缓存成可播放”、“把每晚定时或空间上限改一下”。`
       : `【请用简短大白话汇报】告知主人本次穿透成功条数、本地可播放条数、L4/L3/L2/L1 分布以及当前总占用（${storageNow.total_label} / ${storageNow.max_limit_gb}G）；若 plan 发现有重点博主缺主页链接，顺手自然问一下主人。`;
 
@@ -1262,16 +1844,22 @@ async function cmdCommit(args) {
     JSON.stringify(
       {
         ok: true,
+        quality_gate_passed: !args.force,
+        batch: batchNum || null,
+        total_batches: batchEntry ? totalBatches : 1,
+        all_batches_done: allBatchesDone,
+        remaining_batches: remainingBatches,
+        next_batch_command: !allBatchesDone ? `node "${__filename}" next-batch` : null,
         run_id: runId,
         mode: meta.mode || 'manual',
-        success_count: items.length,
+        success_count: shouldFinalizeRun ? aggSuccessCount : items.length,
         failed_count: failedCount,
-        playable_video_count: playableVideoCount,
+        playable_video_count: shouldFinalizeRun ? aggPlayableCount : playableVideoCount,
         inserted: importRes.inserted,
         updated: importRes.updated,
         skipped: importRes.skipped,
         cold_archived: coldArchived,
-        levels: levelCounts,
+        levels: shouldFinalizeRun ? aggLevels : levelCounts,
         duration_sec: durationSec,
         storage: {
           total_label: storageNow.total_label,
@@ -1420,7 +2008,7 @@ async function cmdCacheVideo(args) {
       if (it.local_video_path) {
         const rel = String(it.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
         const abs = path.resolve(MEDIA_DIR, rel);
-        if (abs.startsWith(path.resolve(MEDIA_DIR)) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
+        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
           continue;
         }
       }
@@ -1456,13 +2044,12 @@ async function cmdCacheVideo(args) {
     });
 
     try {
-      const dlRes = await runAdapter(
-        platformId,
-        ['--action', 'download', '--auth-file', authFile, '--video-id', videoId, '--url', item.url || '', '--out', tmpMp4, '--out-meta', tmpMeta, '--no-comments'],
-        130_000
-      );
+      const expectedSec = parseDurationSeconds(item.duration);
+      const cacheDlArgs = ['--action', 'download', '--auth-file', authFile, '--video-id', videoId, '--url', item.url || '', '--out', tmpMp4, '--out-meta', tmpMeta, '--no-comments'];
+      if (expectedSec > 0) cacheDlArgs.push('--expected-duration', String(expectedSec));
+      const dlRes = await runAdapter(platformId, cacheDlArgs, 150_000);
       if (!dlRes.ok) {
-        results.push({ id: item.id, title: item.title, ok: false, reason: dlRes.reason || dlRes.error || '下载失败' });
+        results.push({ id: item.id, title: item.title, ok: false, reason: dlRes.reason || dlRes.error || '下载失败或时长校验未通过' });
         continue;
       }
       if (dlRes.media_kind === 'article' || dlRes.media_kind === 'image_note' || !fs.existsSync(tmpMp4)) {
@@ -1476,13 +2063,15 @@ async function cmdCacheVideo(args) {
         continue;
       }
       const relUrl = `/api/media/${safeFolder}/video.mp4`;
-      store.setLocalVideoPath(item.id, relUrl);
+      const syncedDur = Number(dlRes.actual_duration_sec) > 0 ? formatSecToClock(dlRes.actual_duration_sec) : undefined;
+      store.updateVideoMediaMeta(item.id, { local_video_path: relUrl, ...(syncedDur ? { duration: syncedDur } : {}) });
       cachedOk += 1;
       results.push({
         id: item.id,
         title: item.title,
         ok: true,
         local_video_path: relUrl,
+        duration: syncedDur || item.duration,
         original_label: comp.original_label,
         compressed_label: comp.compressed_label,
         saved_pct: comp.saved_pct,
@@ -1508,13 +2097,234 @@ async function cmdCacheVideo(args) {
   console.log(JSON.stringify({ ok: true, target_count: targets.length, cached_count: cachedOk, pruned_count: guard.pruned_count, storage: guard.storage, results }, null, 2));
 }
 
+async function cmdExtractFrames(args) {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  let item = null;
+  if (args.id) {
+    item = store.getItemById(Number(args.id));
+  } else if (args['video-key']) {
+    const key = String(args['video-key']).trim();
+    item = store.listItems({ status: 'all_inc_trash' }).find((x) => x.video_key === key) || null;
+  }
+
+  let videoAbs = '';
+  let videoKey = item?.video_key || String(args['video-key'] || '').trim();
+  if (args.video && fs.existsSync(path.resolve(String(args.video)))) {
+    videoAbs = path.resolve(String(args.video));
+  } else if (item?.local_video_path) {
+    const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+    const candidate = path.resolve(MEDIA_DIR, rel);
+    if (isInsideDir(candidate, MEDIA_DIR) && fs.existsSync(candidate)) videoAbs = candidate;
+  } else if (videoKey) {
+    const safeFolder = videoKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    const candidate = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
+    if (fs.existsSync(candidate)) videoAbs = candidate;
+  }
+
+  if (!videoAbs || !videoKey) {
+    store.close();
+    console.log(JSON.stringify({ ok: false, error: '未找到该条目的本地缓存视频文件，请先用 cache-video 缓存本片后再定点抽帧' }, null, 2));
+    process.exit(1);
+  }
+
+  const pyArgs = [
+    '--extract-only',
+    '--video', videoAbs,
+    '--video-key', videoKey,
+    '--media-root', MEDIA_DIR,
+    '--mode', args.mode === 'standard' ? 'standard' : 'deep',
+  ];
+  if (args.timestamps) pyArgs.push('--timestamps', String(args.timestamps));
+  if (args['captions-json']) pyArgs.push('--captions-json', String(args['captions-json']));
+  if (args['max-frames']) pyArgs.push('--max-frames', String(args['max-frames']));
+  if (args['jitter-sec']) pyArgs.push('--jitter-sec', String(args['jitter-sec']));
+
+  const res = await runPythonPenetrate(pyArgs, 180_000);
+  if (!res.ok || !Array.isArray(res.keyframes) || res.keyframes.length === 0) {
+    store.close();
+    console.log(JSON.stringify({ ok: false, error: res.error || '定点抽帧失败', raw: res }, null, 2));
+    process.exit(1);
+  }
+
+  let updatedItem = null;
+  if (item) {
+    const coverIdx = Math.max(1, Math.min(res.keyframes.length, Number(args['cover-index'] || res.best_cover_index || 1)));
+    const nextCover = res.keyframes[coverIdx - 1]?.src || item.cover_url;
+    const cleanFrames = res.keyframes.map((kf) => ({
+      timestamp: kf.timestamp,
+      src: kf.src,
+      caption: kf.caption || '',
+    }));
+    const nextLevel = item.transcript && item.transcript.trim().length >= 20 && cleanFrames.length >= 2 ? 'L4' : item.penetration_level;
+    updatedItem = store.updateVideoMediaMeta(item.id, {
+      keyframes: cleanFrames,
+      contact_sheet_path: res.contact_sheet_rel || '',
+      cover_url: nextCover,
+      duration: res.duration || item.duration,
+      penetration_level: nextLevel,
+    });
+  }
+  store.close();
+
+  if (updatedItem) {
+    await notifyLiveServer({ reason: 'keyframes_refreshed', updated: 1, touched_ids: [updatedItem.id] });
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        id: item?.id || null,
+        video_key: videoKey,
+        mode: args.timestamps ? 'agent_custom_timestamps' : 'auto_multi_signal',
+        scene_engine: res.scene_engine || 'agent_timestamps',
+        duration: res.duration || '',
+        keyframe_count: res.keyframes.length,
+        best_cover_index: res.best_cover_index || 1,
+        cover_url: updatedItem?.cover_url || '',
+        contact_sheet_path: res.contact_sheet_rel || '',
+        contact_sheet_abs: res.contact_sheet_abs || '',
+        keyframes: res.keyframes,
+        elapsed_sec: res.elapsed_sec || 0,
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function cmdRepair(args) {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  fs.mkdirSync(TMP_VIDEO_DIR, { recursive: true });
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const queue = scanRepairQueue(store);
+
+  if (args['dry-run'] || args.inspect) {
+    store.close();
+    console.log(JSON.stringify({ ok: true, dry_run: true, ...queue }, null, 2));
+    return;
+  }
+
+  const cfg = store.getConfig();
+  const preset =
+    cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off'
+      ? cfg.storage.video_codec_preset
+      : 'h264_balanced';
+  const limit = Math.max(1, Math.min(20, Number(args.limit) || 5));
+
+  // Prioritize: explicit --id > duration_mismatch > l1_degraded > missing_video
+  const targetIds = [];
+  const mismatchIdSet = new Set(queue.duration_mismatch.map((x) => x.id));
+  if (args.id) {
+    for (const id of String(args.id).split(/[,，\s]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0)) {
+      if (!targetIds.includes(id)) targetIds.push(id);
+    }
+  } else {
+    for (const list of [queue.duration_mismatch, queue.l1_degraded, queue.missing_video]) {
+      for (const entry of list) {
+        if (targetIds.length >= limit) break;
+        if (!targetIds.includes(entry.id)) targetIds.push(entry.id);
+      }
+      if (targetIds.length >= limit) break;
+    }
+  }
+
+  const results = [];
+  let fixedCount = 0;
+  for (let i = 0; i < targetIds.length; i++) {
+    const item = store.getItemById(targetIds[i]);
+    if (!item || !item.url) continue;
+    if (i > 0) await sleep(2400 + Math.floor(Math.random() * 1800));
+
+    const platformId = String(item.platform || 'douyin').toLowerCase();
+    const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
+    const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
+    const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
+    const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
+    const safeFolder = String(item.video_key || `item_${item.id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    const tmpMp4 = path.join(TMP_VIDEO_DIR, `repair_${item.id}_${Date.now()}.mp4`);
+    const tmpMeta = path.join(TMP_VIDEO_DIR, `repair_${item.id}_${Date.now()}_meta.json`);
+    const expectedSec = parseDurationSeconds(item.duration);
+
+    await reportProgress({
+      active: true,
+      current: i + 1,
+      total: targetIds.length,
+      stage: '正在自动补录与校验异常视频（防错片/时长对齐）',
+      current_title: String(item.title || '').slice(0, 40),
+    });
+
+    try {
+      const dlArgs = ['--action', 'download', '--auth-file', authFile, '--video-id', videoId, '--url', item.url, '--out', tmpMp4, '--out-meta', tmpMeta, '--no-comments'];
+      if (expectedSec > 0) dlArgs.push('--expected-duration', String(expectedSec));
+      const dlRes = await runAdapter(platformId, dlArgs, 155_000);
+      if (!dlRes.ok) {
+        results.push({ id: item.id, title: item.title, ok: false, reason: dlRes.reason || dlRes.error || '补录失败' });
+        continue;
+      }
+      if (dlRes.media_kind === 'article' || dlRes.media_kind === 'image_note' || !fs.existsSync(tmpMp4)) {
+        results.push({ id: item.id, title: item.title, ok: false, skipped: true, reason: '图文/长文笔记，无需视频缓存' });
+        continue;
+      }
+      const destAbs = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
+      const comp = await compressVideoForCache(tmpMp4, destAbs, preset);
+      if (!comp.ok) {
+        results.push({ id: item.id, title: item.title, ok: false, reason: comp.error || '压制失败' });
+        continue;
+      }
+      const relUrl = `/api/media/${safeFolder}/video.mp4`;
+      const syncedDur = Number(dlRes.actual_duration_sec) > 0 ? formatSecToClock(dlRes.actual_duration_sec) : item.duration;
+      const metaPatch = { local_video_path: relUrl, duration: syncedDur };
+
+      // Auto refresh keyframes for previously duration-mismatched items or when --re-extract-frames requested!
+      if (args['re-extract-frames'] || mismatchIdSet.has(item.id) || (item.keyframes || []).length <= 1) {
+        const kfRes = await runPythonPenetrate(
+          ['--extract-only', '--video', destAbs, '--video-key', item.video_key, '--media-root', MEDIA_DIR, '--mode', 'deep'],
+          160_000
+        );
+        if (kfRes.ok && Array.isArray(kfRes.keyframes) && kfRes.keyframes.length > 0) {
+          metaPatch.keyframes = kfRes.keyframes.map((k) => ({ timestamp: k.timestamp, src: k.src, caption: k.caption || '' }));
+          metaPatch.contact_sheet_path = kfRes.contact_sheet_rel || '';
+          const bestIdx = Math.max(1, Math.min(kfRes.keyframes.length, Number(kfRes.best_cover_index || 1)));
+          metaPatch.cover_url = kfRes.keyframes[bestIdx - 1]?.src || item.cover_url;
+        }
+      }
+
+      store.updateVideoMediaMeta(item.id, metaPatch);
+      fixedCount += 1;
+      results.push({
+        id: item.id,
+        title: item.title,
+        ok: true,
+        duration: syncedDur,
+        local_video_path: relUrl,
+        keyframes_refreshed: Boolean(metaPatch.keyframes),
+      });
+    } finally {
+      try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
+      try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
+    }
+  }
+
+  const remaining = scanRepairQueue(store);
+  store.close();
+  await reportProgress({ active: false, current: 0, total: 0, stage: '', current_title: '' });
+  if (fixedCount > 0) {
+    await notifyLiveServer({ reason: 'repair_completed', updated: fixedCount, touched_ids: results.filter((r) => r.ok).map((r) => r.id) });
+  }
+  console.log(JSON.stringify({ ok: true, attempted: targetIds.length, fixed_count: fixedCount, results, remaining_counts: remaining.counts }, null, 2));
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
   if (cmd === 'login') return cmdLogin(args);
   if (cmd === 'plan') return cmdPlan(args);
   if (cmd === 'prepare') return cmdPrepare(args);
+  if (cmd === 'next-batch') return cmdNextBatch(args);
   if (cmd === 'commit') return cmdCommit(args);
+  if (cmd === 'extract-frames') return cmdExtractFrames(args);
+  if (cmd === 'repair') return cmdRepair(args);
   if (cmd === 'creators') return cmdCreators();
   if (cmd === 'follow') return cmdFollow(args);
   if (cmd === 'unfollow') return cmdUnfollow(args);
@@ -1522,18 +2332,21 @@ async function main() {
   if (cmd === 'storage') return cmdStorage(args);
   if (cmd === 'cache-video') return cmdCacheVideo(args);
 
-  console.log(`ClipVault 2.0 Unified Pipeline & Agent Operations CLI
+  console.log(`ClipVault 2.1 Unified Pipeline & Agent Operations CLI
 用法：
-  node pipeline.mjs login       [--platform douyin]
-  node pipeline.mjs plan        [--platform douyin] [--scopes favorite,like] [--top-n 15] [--catalog-file <json>]
-  node pipeline.mjs prepare     [--plan <plan.json>] [--ids key1,key2] [--mode standard|deep] [--local-map <json>]
-  node pipeline.mjs commit      <summaries.json> [--packs <packs_ready.json>] [--source agent]
-  node pipeline.mjs cache-video --id <id1,id2> | --missing [--limit 5]
-  node pipeline.mjs storage     [--prune | --clear-all]
+  node pipeline.mjs login          [--platform douyin]
+  node pipeline.mjs plan           [--platform douyin] [--scopes favorite,like] [--top-n 15] [--include-failed] [--catalog-file <json>]
+  node pipeline.mjs prepare        [--plan <plan.json>] [--ids key1,key2] [--batch-size 3] [--mode standard|deep] [--local-map <json>]
+  node pipeline.mjs next-batch     [--batch <N>]
+  node pipeline.mjs commit         <summaries.json> [--batch <N>] [--packs <packs_ready.json>] [--source agent]
+  node pipeline.mjs extract-frames --id <ID> [--timestamps "00:15,00:48,01:25"] [--captions-json '[...]'] [--cover-index 2]
+  node pipeline.mjs repair         [--dry-run] [--limit 5] [--id <id1,id2>] [--re-extract-frames]
+  node pipeline.mjs cache-video    --id <id1,id2> | --missing [--limit 5]
+  node pipeline.mjs storage        [--prune | --clear-all]
   node pipeline.mjs creators
-  node pipeline.mjs follow      --nickname "<昵称>" [--url "<抖音主页链接>"] [--top-n 15] [--history-days 365] [--recent-hours 48]
-  node pipeline.mjs unfollow    --nickname "<昵称>" | --id <id>
-  node pipeline.mjs config      [--set-json '<配置JSON>']`);
+  node pipeline.mjs follow         --nickname "<昵称>" [--url "<抖音主页链接>"] [--top-n 15] [--history-days 365] [--recent-hours 48]
+  node pipeline.mjs unfollow       --nickname "<昵称>" | --id <id>
+  node pipeline.mjs config         [--set-json '<配置JSON>']`);
   process.exit(1);
 }
 
