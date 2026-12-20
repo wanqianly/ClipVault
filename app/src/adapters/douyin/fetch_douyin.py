@@ -362,23 +362,43 @@ async def do_check_auth(auth_file: Path):
 
 
 async def click_fav_video_subtab(page) -> bool:
-    """当收藏页默认停留在「收藏夹」子标签且未自动拉取视频流时，精准点击与「收藏夹」同行的「视频」子标签。"""
+    """当收藏页默认停留在「收藏夹」子标签且未自动拉取视频流时，精准点击「视频」子标签（兼容带数字如「视频 211」）。"""
     try:
         pos = await page.evaluate(
             """() => {
-            const els = Array.from(document.querySelectorAll('*'));
-            const folderEl = els.find(el => el.children.length === 0 && (el.innerText || '').trim() === '收藏夹');
-            if (!folderEl) return null;
-            const fRect = folderEl.getBoundingClientRect();
-            const vidEl = els.find(el => {
-                if (el.children.length > 0) return false;
-                if ((el.innerText || '').trim() !== '视频') return false;
+            const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+            const isLeafLike = (el) => el.children.length === 0 || (el.children.length <= 2 && norm(el.innerText).length <= 16);
+            const els = Array.from(document.querySelectorAll('div, span, button, a, li, p'));
+            const isVisibleTab = (el) => {
                 const r = el.getBoundingClientRect();
-                return Math.abs(r.y - fRect.y) < 35 && r.x > fRect.x && r.width > 0;
+                return r.width >= 20 && r.width <= 260 && r.height >= 16 && r.height <= 64 && r.y >= 130 && r.y <= 700 && r.x >= 120;
+            };
+            const folderEl = els.find(el => isLeafLike(el) && isVisibleTab(el) && /^收藏夹(?:\\s*\\d+)?$/.test(norm(el.innerText)));
+            if (folderEl) {
+                const fRect = folderEl.getBoundingClientRect();
+                const vidEl = els.find(el => {
+                    if (!isLeafLike(el) || !isVisibleTab(el)) return false;
+                    const txt = norm(el.innerText);
+                    if (!/^(?:全部)?视频(?:\\s*\\d+)?$/.test(txt)) return false;
+                    const r = el.getBoundingClientRect();
+                    return Math.abs(r.y - fRect.y) < 42 && r.x >= fRect.x - 10;
+                });
+                if (vidEl) {
+                    const r = vidEl.getBoundingClientRect();
+                    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+                }
+            }
+            // Fallback: locate subtab matching 视频 / 全部视频 inside main content header band
+            const fallbackVid = els.find(el => {
+                if (!isLeafLike(el) || !isVisibleTab(el)) return false;
+                const txt = norm(el.innerText);
+                return /^(?:全部)?视频(?:\\s*\\d+)?$/.test(txt);
             });
-            if (!vidEl) return null;
-            const r = vidEl.getBoundingClientRect();
-            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+            if (fallbackVid) {
+                const r = fallbackVid.getBoundingClientRect();
+                return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+            }
+            return null;
         }"""
         )
         if pos and pos.get("x") and pos.get("y"):
@@ -389,7 +409,43 @@ async def click_fav_video_subtab(page) -> bool:
     return False
 
 
-async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 300, max_scrolls: int = 20):
+async def scroll_feed_down(page, step_px: int = 2000):
+    """同时驱动鼠标滚轮与页面最大可滚动容器，防止抖音改用内层滚动容器导致翻页卡停。"""
+    try:
+        await page.mouse.move(720, 520)
+        await page.mouse.wheel(0, step_px)
+    except Exception:
+        pass
+    try:
+        await page.evaluate(
+            """(px) => {
+            window.scrollBy(0, px);
+            const se = document.scrollingElement;
+            if (se) se.scrollTop += px;
+            let best = null;
+            let bestArea = 0;
+            for (const el of document.querySelectorAll('div, main, section')) {
+                const diff = el.scrollHeight - el.clientHeight;
+                if (diff < 180) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 320 || r.height < 260) continue;
+                const st = window.getComputedStyle(el);
+                if (!/(auto|scroll)/.test(st.overflowY || '')) continue;
+                const area = r.width * r.height;
+                if (area > bestArea) {
+                    bestArea = area;
+                    best = el;
+                }
+            }
+            if (best) best.scrollTop += px;
+        }""",
+            step_px,
+        )
+    except Exception:
+        pass
+
+
+async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 500, max_scrolls: int = 35):
     cookies = load_cookies(auth_file)
     if not cookies or not has_login_cookie(cookies):
         emit({"ok": False, "platform": "douyin", "status": "auth_missing", "reason": "请先扫码登录抖音", "items": []})
@@ -400,178 +456,304 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 300, m
     want_fav = "favorite" in scopes
     want_like = "like" in scopes
 
-    merged: dict[str, dict] = {}
-    scope_ids: dict[str, set[str]] = {"favorite": set(), "like": set()}
-    scope_api_hits: dict[str, int] = {"favorite": 0, "like": 0}
-    scope_has_more: dict[str, bool] = {"favorite": True, "like": True}
-    scope_warnings: list[str] = []
-    captcha_hit = False
-    auth_expired = False
+    tab_specs = []
+    if want_fav:
+        tab_specs.append(("favorite", "收藏", "https://www.douyin.com/user/self?showTab=favorite_collection"))
+    if want_like:
+        tab_specs.append(("like", "喜爱", "https://www.douyin.com/user/self?showTab=like"))
 
-    async with async_playwright() as p:
-        browser = await launch_browser_with_fallback(p, headless=True)
-        context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
-        await context.add_cookies(cookies)
-        page = await context.new_page()
+    async def scan_scopes_in_browser(specs: list[tuple[str, str, str]], headless: bool) -> dict:
+        scope_entries: dict[str, dict[str, dict]] = {k: {} for k, _, _ in specs}
+        scope_hits: dict[str, int] = {k: 0 for k, _, _ in specs}
+        scope_more: dict[str, bool] = {k: True for k, _, _ in specs}
+        scope_status: dict[str, str] = {k: "pending" for k, _, _ in specs}
+        scope_notes: dict[str, str] = {}
+        active_scope = {"key": ""}
+        captcha = False
+        expired = False
 
-        async def on_resp(resp):
-            nonlocal auth_expired
-            url = resp.url
-            is_fav_api = want_fav and (
-                "/aweme/v1/web/aweme/listcollection/" in url
-                or "/aweme/v1/web/collects/video/list/" in url
+        async with async_playwright() as p:
+            browser = await launch_browser_with_fallback(p, headless=headless)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
+            await context.add_cookies(cookies)
+            page = await context.new_page()
+            # Block heavy video/audio/font assets during metadata-only catalog scan to speed up SPA hydration
+            await page.route(
+                "**/*",
+                lambda route: route.abort() if route.request.resource_type in ("media", "font") else route.continue_(),
             )
-            is_like_api = want_like and ("/aweme/v1/web/aweme/favorite/" in url)
-            if not (is_fav_api or is_like_api):
-                return
-            scope_key = "favorite" if is_fav_api else "like"
-            label = "收藏" if is_fav_api else "喜爱"
-            try:
-                data = await resp.json()
-                if data.get("status_code") in (8, 2151, 10000):
-                    auth_expired = True
+
+            async def on_resp(resp):
+                nonlocal expired
+                url = resp.url
+                is_fav_api = want_fav and (
+                    "/aweme/v1/web/aweme/listcollection/" in url
+                    or "/aweme/v1/web/collects/video/list/" in url
+                )
+                is_like_api = want_like and ("/aweme/v1/web/aweme/favorite/" in url)
+                if not (is_fav_api or is_like_api):
                     return
-                scope_api_hits[scope_key] += 1
-                if data.get("status_code", 0) == 0 and "has_more" in data:
-                    if data.get("has_more") in (0, False):
-                        scope_has_more[scope_key] = False
-                aweme_list = data.get("aweme_list") or []
-                for aw in aweme_list:
-                    entry = extract_aweme_entry(aw, label)
-                    if not entry:
-                        continue
-                    vid = entry["video_id"]
-                    scope_ids[scope_key].add(vid)
-                    if vid in merged:
-                        if merged[vid]["source_list"] != label:
-                            merged[vid]["source_list"] = "赞+藏"
-                        if not merged[vid].get("stream_url") and entry.get("stream_url"):
-                            merged[vid]["stream_url"] = entry["stream_url"]
-                    else:
-                        merged[vid] = entry
-            except Exception:
-                pass
-
-        page.on("response", on_resp)
-
-        tab_specs = []
-        if want_fav:
-            tab_specs.append(("favorite", "收藏", "https://www.douyin.com/user/self?showTab=favorite_collection"))
-        if want_like:
-            tab_specs.append(("like", "喜爱", "https://www.douyin.com/user/self?showTab=like"))
-
-        for scope_key, label, target_url in tab_specs:
-            if captcha_hit or auth_expired:
-                break
-            try:
-                # 抖音冷启动需下载数十个前端分包，使用 commit + 事件轮询等待真实接口返回，避免 domcontentloaded 30s 误超时漏抓
-                await page.goto(target_url, wait_until="commit", timeout=45000)
-
-                clicked_subtab = False
-                explicit_empty = False
-                hits_before = scope_api_hits[scope_key]
-
-                # 最多等待 45 秒让抖音前端水合并拉出首批数据；命中接口后立刻进入稳定缓冲
-                for sec in range(45):
-                    await asyncio.sleep(1.0)
-                    if captcha_hit or auth_expired:
-                        break
-                    if scope_api_hits[scope_key] > hits_before:
-                        # 抖音收藏页首批常在 1.5~2.5s 内连续分页预拉，多等 2.8s 收齐首批
-                        await asyncio.sleep(2.8)
-                        break
-                    if sec == 18 and scope_key == "favorite" and not clicked_subtab:
-                        clicked_subtab = await click_fav_video_subtab(page)
-                    if sec % 3 == 2:
-                        try:
-                            body_text = await page.inner_text("body")
-                        except Exception:
-                            body_text = ""
-                        if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
-                            captcha_hit = True
-                            break
-                        if sec >= 10 and "登录后即可" in body_text and len(merged) == 0:
-                            auth_expired = True
-                            break
-                        if sec >= 15 and any(k in body_text for k in ("还没有收藏", "暂无收藏", "还没有喜欢的作品", "暂未点赞")):
-                            explicit_empty = True
-                            break
-
-                if captcha_hit or auth_expired:
-                    break
-
-                if scope_api_hits[scope_key] == hits_before and not explicit_empty:
-                    scope_warnings.append(f"抖音「{label}」列表等待超时未收到接口返回（可能网络较慢或风控限流）")
-                    continue
-
-                if not scope_has_more[scope_key]:
-                    continue
-
-                # 按单个 scope 独立翻页，防止「收藏」条数多时把「喜爱」截断（反之亦然）
-                prev_scope_count = len(scope_ids[scope_key])
-                stagnant = 0
+                scope_key = "favorite" if is_fav_api else "like"
+                if scope_key not in scope_entries:
+                    return
+                label = "收藏" if is_fav_api else "喜爱"
                 try:
-                    await page.mouse.move(680, 520)
+                    data = await resp.json()
+                    sc = int(data.get("status_code") or 0)
+                    if sc in (8, 2151, 10000):
+                        expired = True
+                        return
+                    if sc != 0:
+                        msg = str(data.get("status_msg") or f"status_code={sc}")[:80]
+                        scope_notes[scope_key] = f"抖音「{label}」接口返回异常（{msg}）"
+                        return
+                    scope_hits[scope_key] += 1
+                    if "has_more" in data and data.get("has_more") in (0, False):
+                        scope_more[scope_key] = False
+                    aweme_list = data.get("aweme_list") or []
+                    for aw in aweme_list:
+                        entry = extract_aweme_entry(aw, label)
+                        if not entry:
+                            continue
+                        vid = entry["video_id"]
+                        if vid not in scope_entries[scope_key]:
+                            scope_entries[scope_key][vid] = entry
+                        elif not scope_entries[scope_key][vid].get("stream_url") and entry.get("stream_url"):
+                            scope_entries[scope_key][vid]["stream_url"] = entry["stream_url"]
                 except Exception:
                     pass
-                for _ in range(max_scrolls):
-                    if captcha_hit or auth_expired:
-                        break
-                    if len(scope_ids[scope_key]) >= max_items:
-                        break
-                    if not scope_has_more[scope_key]:
-                        break
-                    await page.mouse.wheel(0, random.randint(1500, 2300))
-                    try:
-                        await page.evaluate("window.scrollBy(0, 1800)")
-                    except Exception:
-                        pass
-                    await asyncio.sleep(random.uniform(2.0, 3.2))
-                    cur_scope_count = len(scope_ids[scope_key])
-                    if cur_scope_count == prev_scope_count:
-                        stagnant += 1
-                        if stagnant >= 3:
-                            break
-                    else:
-                        stagnant = 0
-                        prev_scope_count = cur_scope_count
-            except Exception as e:
-                scope_warnings.append(f"抖音「{label}」列表抓取异常: {str(e)[:160]}")
-                continue
 
-        await browser.close()
+            page.on("response", on_resp)
+            try:
+                for scope_key, label, target_url in specs:
+                    if captcha or expired:
+                        scope_status[scope_key] = "captcha_blocked" if captcha else "auth_expired"
+                        break
+                    active_scope["key"] = scope_key
+                    try:
+                        await page.goto(target_url, wait_until="commit", timeout=45000)
+
+                        explicit_empty = False
+                        hits_before = scope_hits[scope_key]
+
+                        # 最多等待 55 秒让抖音前端 110+ 个分包水合并拉出首批数据；收藏页在 12~44s 多次尝试点击「视频」子标签
+                        for sec in range(55):
+                            await asyncio.sleep(1.0)
+                            if captcha or expired:
+                                break
+                            if scope_hits[scope_key] > hits_before:
+                                await asyncio.sleep(2.8)
+                                break
+                            if scope_key == "favorite" and sec in (12, 20, 28, 36, 44):
+                                await click_fav_video_subtab(page)
+                            if sec % 3 == 2:
+                                try:
+                                    body_text = await page.inner_text("body")
+                                except Exception:
+                                    body_text = ""
+                                if "验证" in body_text and ("滑块" in body_text or "拖动" in body_text):
+                                    captcha = True
+                                    break
+                                if sec >= 10 and "登录后即可" in body_text and len(scope_entries[scope_key]) == 0:
+                                    expired = True
+                                    break
+                                if sec >= 15 and any(k in body_text for k in ("还没有收藏", "暂无收藏", "还没有喜欢的作品", "暂未点赞")):
+                                    explicit_empty = True
+                                    break
+
+                        if captcha:
+                            scope_status[scope_key] = "captcha_blocked"
+                            break
+                        if expired:
+                            scope_status[scope_key] = "auth_expired"
+                            break
+
+                        if scope_hits[scope_key] == hits_before:
+                            if explicit_empty:
+                                scope_status[scope_key] = "empty"
+                                scope_more[scope_key] = False
+                            else:
+                                scope_status[scope_key] = "timeout"
+                                scope_notes[scope_key] = f"抖音「{label}」列表等待超时未收到接口返回（可能无头风控空壳或网络较慢）"
+                            continue
+
+                        if not scope_more[scope_key]:
+                            scope_status[scope_key] = "empty" if len(scope_entries[scope_key]) == 0 else "ok"
+                            continue
+
+                        prev_scope_count = len(scope_entries[scope_key])
+                        stagnant = 0
+                        hit_limit = False
+                        stopped_by_stagnant = False
+                        for _ in range(max_scrolls):
+                            if captcha or expired:
+                                break
+                            if len(scope_entries[scope_key]) >= max_items:
+                                hit_limit = scope_more[scope_key]
+                                break
+                            if not scope_more[scope_key]:
+                                break
+                            await scroll_feed_down(page, random.randint(1700, 2500))
+                            await asyncio.sleep(random.uniform(2.0, 3.0))
+                            cur_scope_count = len(scope_entries[scope_key])
+                            if cur_scope_count == prev_scope_count:
+                                stagnant += 1
+                                if stagnant == 2:
+                                    try:
+                                        await page.keyboard.press("End")
+                                    except Exception:
+                                        pass
+                                    await asyncio.sleep(2.4)
+                                    cur_scope_count = len(scope_entries[scope_key])
+                                    if cur_scope_count > prev_scope_count:
+                                        stagnant = 0
+                                        prev_scope_count = cur_scope_count
+                                        continue
+                                if stagnant >= 4:
+                                    stopped_by_stagnant = scope_more[scope_key]
+                                    break
+                            else:
+                                stagnant = 0
+                                prev_scope_count = cur_scope_count
+
+                        if captcha:
+                            scope_status[scope_key] = "captcha_blocked"
+                        elif expired:
+                            scope_status[scope_key] = "auth_expired"
+                        elif len(scope_entries[scope_key]) == 0 and not scope_more[scope_key]:
+                            scope_status[scope_key] = "empty"
+                        elif hit_limit or stopped_by_stagnant or scope_more[scope_key]:
+                            scope_status[scope_key] = "truncated"
+                            scope_notes[scope_key] = (
+                                f"抖音「{label}」达到上限 {max_items} 条后停止"
+                                if hit_limit
+                                else (
+                                    f"抖音「{label}」翻页后半段加载停滞（已拉取顶部最新 {len(scope_entries[scope_key])} 条）"
+                                    if stopped_by_stagnant
+                                    else f"抖音「{label}」达到最大翻页数 {max_scrolls} 后停止（已拉取顶部最新 {len(scope_entries[scope_key])} 条）"
+                                )
+                            )
+                        else:
+                            scope_status[scope_key] = "ok"
+                    except Exception as e:
+                        scope_status[scope_key] = "error"
+                        scope_notes[scope_key] = f"抖音「{label}」列表抓取异常: {str(e)[:160]}"
+                        continue
+            finally:
+                await browser.close()
+
+        return {
+            "scope_entries": scope_entries,
+            "scope_hits": scope_hits,
+            "scope_more": scope_more,
+            "scope_status": scope_status,
+            "scope_notes": scope_notes,
+            "captcha": captcha,
+            "expired": expired,
+        }
+
+    # Pass 1: fast headless scan
+    res = await scan_scopes_in_browser(tab_specs, headless=True)
+
+    # Pass 2: if any scope suffered Douyin's blank headless risk-control shell (timeout/error with 0 hits), auto-retry ONLY failed scopes with visible window!
+    retry_specs = [
+        spec for spec in tab_specs
+        if res["scope_status"].get(spec[0]) in ("timeout", "error")
+        and res["scope_hits"].get(spec[0], 0) == 0
+        and not res["captcha"]
+        and not res["expired"]
+    ]
+    visible_retried_scopes: list[str] = []
+    if retry_specs:
+        visible_retried_scopes = [s[0] for s in retry_specs]
+        retry_res = await scan_scopes_in_browser(retry_specs, headless=False)
+        if retry_res["captcha"]:
+            res["captcha"] = True
+        if retry_res["expired"]:
+            res["expired"] = True
+        for k, _, _ in retry_specs:
+            # Always prefer visible retry result when it received API hits or resolved empty/captcha/expired
+            if retry_res["scope_hits"].get(k, 0) > 0 or retry_res["scope_status"].get(k) in ("empty", "ok", "truncated", "captcha_blocked", "auth_expired"):
+                res["scope_entries"][k] = retry_res["scope_entries"][k]
+                res["scope_hits"][k] = retry_res["scope_hits"][k]
+                res["scope_more"][k] = retry_res["scope_more"][k]
+                res["scope_status"][k] = retry_res["scope_status"][k]
+                if k in retry_res["scope_notes"]:
+                    res["scope_notes"][k] = retry_res["scope_notes"][k]
+                else:
+                    res["scope_notes"].pop(k, None)
+
+    # Merge across requested scopes preserving order (favorite first -> like second)
+    merged: dict[str, dict] = {}
+    for scope_key, label, _ in tab_specs:
+        for vid, entry in res["scope_entries"].get(scope_key, {}).items():
+            if vid in merged:
+                if merged[vid]["source_list"] != label:
+                    merged[vid]["source_list"] = "赞+藏"
+                if not merged[vid].get("stream_url") and entry.get("stream_url"):
+                    merged[vid]["stream_url"] = entry["stream_url"]
+            else:
+                merged[vid] = dict(entry)
 
     items = list(merged.values())
-    scope_counts = {k: len(scope_ids[k]) for k in scopes if k in scope_ids}
-    if captcha_hit:
+    scope_counts = {k: len(res["scope_entries"].get(k, {})) for k in scopes if k in ("favorite", "like")}
+    scope_status = {k: res["scope_status"].get(k, "error") for k in scopes if k in ("favorite", "like")}
+    scope_has_more = {k: bool(res["scope_more"].get(k, False)) for k in scopes if k in ("favorite", "like")}
+    scope_api_hits = {k: int(res["scope_hits"].get(k, 0)) for k in scopes if k in ("favorite", "like")}
+    scope_warnings = [res["scope_notes"][k] for k in scopes if k in res["scope_notes"] and res["scope_notes"][k]]
+    incomplete_scopes = [k for k, st in scope_status.items() if st in ("timeout", "error", "captcha_blocked", "auth_expired")]
+    truncated_scopes = [k for k, st in scope_status.items() if st == "truncated"]
+
+    if res["captcha"]:
         emit({
             "ok": False,
             "platform": "douyin",
             "status": "captcha_blocked",
             "reason": "触发抖音安全验证，已熔断停止，请人工验证后再继续",
             "scope_counts": scope_counts,
+            "scope_status": scope_status,
+            "scope_has_more": scope_has_more,
+            "scope_api_hits": scope_api_hits,
+            "incomplete_scopes": incomplete_scopes,
+            "truncated_scopes": truncated_scopes,
+            "visible_retried_scopes": visible_retried_scopes,
             "scope_warnings": scope_warnings,
             "items": items,
         })
-    elif auth_expired and not items:
+    elif res["expired"] and not items:
         emit({
             "ok": False,
             "platform": "douyin",
             "status": "auth_expired",
             "reason": "抖音登录已过期，请重新扫码登录",
             "scope_counts": scope_counts,
+            "scope_status": scope_status,
+            "scope_has_more": scope_has_more,
+            "scope_api_hits": scope_api_hits,
+            "incomplete_scopes": incomplete_scopes,
+            "truncated_scopes": truncated_scopes,
+            "visible_retried_scopes": visible_retried_scopes,
             "scope_warnings": scope_warnings,
             "items": [],
         })
-    elif not items and scope_warnings:
+    elif incomplete_scopes:
+        lbl_map = {"favorite": "收藏", "like": "喜爱"}
+        missing_lbls = "、".join(lbl_map.get(s, s) for s in incomplete_scopes)
         emit({
             "ok": False,
             "platform": "douyin",
-            "status": "catalog_timeout",
-            "reason": "；".join(scope_warnings),
+            "status": "catalog_timeout" if not items else "partial_catalog_failure",
+            "partial_ok": bool(items),
+            "reason": f"抖音「{missing_lbls}」列表在无头与显式窗重试后仍未收到接口返回，已拦截以防漏抓（" + ("；".join(scope_warnings) or "请稍后重试或检查登录态") + "）",
             "scope_counts": scope_counts,
+            "scope_status": scope_status,
+            "scope_has_more": scope_has_more,
+            "scope_api_hits": scope_api_hits,
+            "incomplete_scopes": incomplete_scopes,
+            "truncated_scopes": truncated_scopes,
+            "visible_retried_scopes": visible_retried_scopes,
             "scope_warnings": scope_warnings,
-            "items": [],
+            "items": items,
         })
     else:
         emit({
@@ -580,7 +762,12 @@ async def do_catalog(auth_file: Path, scopes: list[str], max_items: int = 300, m
             "status": "ok",
             "count": len(items),
             "scope_counts": scope_counts,
-            "scope_api_hits": {k: scope_api_hits[k] for k in scopes if k in scope_api_hits},
+            "scope_status": scope_status,
+            "scope_has_more": scope_has_more,
+            "scope_api_hits": scope_api_hits,
+            "incomplete_scopes": [],
+            "truncated_scopes": truncated_scopes,
+            "visible_retried_scopes": visible_retried_scopes,
             "scope_warnings": scope_warnings,
             "items": items,
         })
@@ -861,22 +1048,24 @@ async def do_creator_catalog(auth_file: Path, creator_url: str = "", sec_uid: st
                 if not captcha and not expired and hits > 0 and more:
                     prev_cnt = len(merged)
                     stagnant = 0
-                    try:
-                        await page.mouse.move(680, 520)
-                    except Exception:
-                        pass
                     for _ in range(max_scrolls):
                         if captcha or expired or not more or len(merged) >= max_items:
                             break
-                        await page.mouse.wheel(0, random.randint(1500, 2300))
-                        try:
-                            await page.evaluate("window.scrollBy(0, 1800)")
-                        except Exception:
-                            pass
-                        await asyncio.sleep(random.uniform(2.0, 3.2))
+                        await scroll_feed_down(page, random.randint(1700, 2500))
+                        await asyncio.sleep(random.uniform(2.0, 3.0))
                         if len(merged) == prev_cnt:
                             stagnant += 1
-                            if stagnant >= 3:
+                            if stagnant == 2:
+                                try:
+                                    await page.keyboard.press("End")
+                                except Exception:
+                                    pass
+                                await asyncio.sleep(2.4)
+                                if len(merged) > prev_cnt:
+                                    stagnant = 0
+                                    prev_cnt = len(merged)
+                                    continue
+                            if stagnant >= 4:
                                 break
                         else:
                             stagnant = 0
@@ -1203,15 +1392,290 @@ async def do_download(
     })
 
 
+def _norm_nick(s: str) -> str:
+    return re.sub(r"\s+", "", str(s or "")).lower()
+
+
+def _parse_user_card(user_obj: dict) -> dict | None:
+    if not isinstance(user_obj, dict):
+        return None
+    sec = str(user_obj.get("sec_uid") or "").strip()
+    nick = str(user_obj.get("nickname") or "").strip()
+    if not sec or not nick:
+        return None
+    av = (
+        user_obj.get("avatar_larger")
+        or user_obj.get("avatar_medium")
+        or user_obj.get("avatar_thumb")
+        or {}
+    ).get("url_list") or []
+    return {
+        "sec_uid": sec,
+        "nickname": nick,
+        "profile_url": f"https://www.douyin.com/user/{sec}",
+        "avatar_url": av[0] if av else "",
+        "signature": str(user_obj.get("signature") or "").strip()[:160],
+        "follower_count": int(user_obj.get("follower_count") or user_obj.get("mplatform_followers_count") or 0),
+        "unique_id": str(user_obj.get("unique_id") or user_obj.get("short_id") or "").strip(),
+    }
+
+
+async def do_resolve_creator(auth_file: Path, nickname: str = "", video_urls: list[str] | None = None):
+    """
+    自动查找重点关注博主的抖音主页（sec_uid + profile_url + 头像 + 粉丝数），免去用户手动找链接：
+    1. 优先用库里已有的该博主视频链接反查 aweme_detail.author（100% 精准锁本人，绝不认错重名号）
+    2. 无视频或视频已删时，自动用已登录态搜索抖音「用户」页：唯一精准匹配或绝对主号直接锁定，多号重名返回候选列表供确认
+    """
+    cookies = load_cookies(auth_file)
+    if not cookies or not has_login_cookie(cookies):
+        emit({"ok": False, "platform": "douyin", "status": "auth_missing", "reason": "请先扫码登录抖音", "resolved": False, "candidates": []})
+        return
+
+    from playwright.async_api import async_playwright
+
+    urls = [u.strip() for u in (video_urls or []) if u and u.strip()]
+    nick = (nickname or "").strip()
+
+    # Channel 1: resolve directly from a known video URL of this creator (wait up to 42s for SPA hydration)
+    for v_url in urls[:2]:
+        vid_match = re.search(r"/(?:video|note|slides)/(\d{8,})", v_url)
+        target_vid = vid_match.group(1) if vid_match else ""
+
+        async def try_video(headless: bool) -> dict:
+            found_creator = None
+            captcha = False
+            video_deleted = False
+            async with async_playwright() as p:
+                browser = await launch_browser_with_fallback(p, headless=headless)
+                context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
+                await context.add_cookies(cookies)
+                page = await context.new_page()
+                await page.route(
+                    "**/*",
+                    lambda route: route.abort() if route.request.resource_type in ("media", "font", "image") else route.continue_(),
+                )
+
+                async def on_resp(resp):
+                    nonlocal found_creator, video_deleted
+                    if "/aweme/v1/web/aweme/detail/" not in resp.url:
+                        return
+                    try:
+                        data = await resp.json()
+                        detail = data.get("aweme_detail")
+                        if not detail:
+                            video_deleted = True
+                            return
+                        d_vid = str(detail.get("aweme_id") or "")
+                        if not target_vid or not d_vid or d_vid == target_vid:
+                            card = _parse_user_card(detail.get("author") or {})
+                            if card:
+                                found_creator = card
+                    except Exception:
+                        pass
+
+                page.on("response", on_resp)
+                try:
+                    await page.goto(v_url, wait_until="commit", timeout=40000)
+                    for sec in range(42):
+                        await asyncio.sleep(1.0)
+                        if found_creator or video_deleted:
+                            break
+                        if sec % 4 == 3:
+                            try:
+                                txt = await page.inner_text("body")
+                                if "验证" in txt and ("滑块" in txt or "拖动" in txt):
+                                    captcha = True
+                                    break
+                                if any(k in txt for k in ("作品已删除", "作品不见了", "该视频不存在")):
+                                    video_deleted = True
+                                    break
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                finally:
+                    await browser.close()
+            return {"creator": found_creator, "captcha": captcha, "video_deleted": video_deleted}
+
+        for headless_mode in (True, False):
+            r = await try_video(headless_mode)
+            if r["captcha"]:
+                emit({"ok": False, "platform": "douyin", "status": "captcha_blocked", "reason": "反查博主主页触发安全验证，已熔断停止", "resolved": False, "candidates": []})
+                return
+            if r["creator"]:
+                emit({
+                    "ok": True,
+                    "platform": "douyin",
+                    "resolved": True,
+                    "via": "video_detail",
+                    "creator": r["creator"],
+                    "candidates": [r["creator"]],
+                })
+                return
+            if r["video_deleted"]:
+                break
+
+    # Channel 2: search Douyin users by nickname
+    if not nick:
+        emit({"ok": True, "platform": "douyin", "resolved": False, "ambiguous": False, "reason": "缺少昵称与已知视频链接", "candidates": []})
+        return
+
+    search_url = f"https://www.douyin.com/search/{urllib.parse.quote(nick)}?type=user"
+
+    async def try_user_search(headless: bool) -> dict:
+        by_sec: dict[str, dict] = {}
+        hits = 0
+        captcha = False
+        async with async_playwright() as p:
+            browser = await launch_browser_with_fallback(p, headless=headless)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 900})
+            await context.add_cookies(cookies)
+            page = await context.new_page()
+            await page.route(
+                "**/*",
+                lambda route: route.abort() if route.request.resource_type in ("media", "font") else route.continue_(),
+            )
+
+            def ingest_user_list(ul):
+                if not isinstance(ul, list):
+                    return
+                for item in ul:
+                    if not isinstance(item, dict):
+                        continue
+                    uinfo = item.get("user_info") or item.get("user") or item
+                    card = _parse_user_card(uinfo)
+                    if card and card["sec_uid"] not in by_sec:
+                        by_sec[card["sec_uid"]] = card
+
+            async def on_resp(resp):
+                nonlocal hits
+                u = resp.url
+                if not any(seg in u for seg in ("/aweme/v1/web/discover/search/", "/aweme/v1/web/general/search/", "/aweme/v1/web/search/")):
+                    return
+                try:
+                    data = await resp.json()
+                    if not isinstance(data, dict):
+                        return
+                    before = len(by_sec)
+                    ingest_user_list(data.get("user_list"))
+                    for blk in (data.get("data") or []):
+                        if isinstance(blk, dict):
+                            ingest_user_list(blk.get("user_list"))
+                            if isinstance(blk.get("user_info"), dict):
+                                ingest_user_list([blk])
+                    if len(by_sec) > before:
+                        hits += 1
+                except Exception:
+                    pass
+
+            page.on("response", on_resp)
+            try:
+                await page.goto(search_url, wait_until="commit", timeout=40000)
+                for sec in range(42):
+                    await asyncio.sleep(1.0)
+                    if hits > 0 and len(by_sec) > 0:
+                        await asyncio.sleep(1.5)
+                        break
+                    if sec % 4 == 3:
+                        try:
+                            txt = await page.inner_text("body")
+                            if "验证" in txt and ("滑块" in txt or "拖动" in txt):
+                                captcha = True
+                                break
+                        except Exception:
+                            pass
+                # DOM fallback if search users rendered via SSR without XHR
+                if not by_sec and not captcha:
+                    try:
+                        dom_cards = await page.evaluate(
+                            """() => {
+                            const out = [];
+                            const seen = new Set();
+                            for (const a of document.querySelectorAll('a[href*="/user/MS4wLjAB"]')) {
+                                const m = (a.getAttribute('href') || '').match(/\\/user\\/(MS4wLjAB[A-Za-z0-9_-]+)/);
+                                if (!m || seen.has(m[1])) continue;
+                                seen.add(m[1]);
+                                const txt = (a.innerText || '').trim().split(/\\n+/)[0]?.trim() || '';
+                                if (txt) out.push({ sec_uid: m[1], nickname: txt });
+                                if (out.length >= 8) break;
+                            }
+                            return out;
+                        }"""
+                        )
+                        for dc in (dom_cards or []):
+                            sec_u = str(dc.get("sec_uid") or "").strip()
+                            nk = str(dc.get("nickname") or "").strip()
+                            if sec_u and nk and sec_u not in by_sec:
+                                by_sec[sec_u] = {
+                                    "sec_uid": sec_u,
+                                    "nickname": nk,
+                                    "profile_url": f"https://www.douyin.com/user/{sec_u}",
+                                    "avatar_url": "",
+                                    "signature": "",
+                                    "follower_count": 0,
+                                    "unique_id": "",
+                                }
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                await browser.close()
+        return {"users": list(by_sec.values()), "captcha": captcha}
+
+    users: list[dict] = []
+    for headless_mode in (True, False):
+        r = await try_user_search(headless_mode)
+        if r["captcha"]:
+            emit({"ok": False, "platform": "douyin", "status": "captcha_blocked", "reason": "站内搜索博主触发安全验证，已熔断停止", "resolved": False, "candidates": []})
+            return
+        if r["users"]:
+            users = r["users"]
+            break
+
+    if not users:
+        emit({"ok": True, "platform": "douyin", "resolved": False, "ambiguous": False, "reason": f"未在抖音搜到「{nick}」对应账号", "candidates": []})
+        return
+
+    target_norm = _norm_nick(nick)
+    exact = sorted(
+        [u for u in users if _norm_nick(u["nickname"]) == target_norm],
+        key=lambda x: x.get("follower_count", 0),
+        reverse=True,
+    )
+    if len(exact) == 1:
+        emit({"ok": True, "platform": "douyin", "resolved": True, "via": "douyin_user_search_exact", "creator": exact[0], "candidates": exact[:5]})
+        return
+    if len(exact) > 1 and exact[0].get("follower_count", 0) >= max(5000, exact[1].get("follower_count", 0) * 5):
+        emit({"ok": True, "platform": "douyin", "resolved": True, "via": "douyin_user_search_dominant", "creator": exact[0], "candidates": exact[:5]})
+        return
+
+    ranked = exact if exact else sorted(
+        users,
+        key=lambda x: (1 if target_norm in _norm_nick(x["nickname"]) else 0, x.get("follower_count", 0)),
+        reverse=True,
+    )
+    emit({
+        "ok": True,
+        "platform": "douyin",
+        "resolved": False,
+        "ambiguous": True,
+        "reason": f"搜到多个与「{nick}」相近的账号，请主人从候选中确认哪一位",
+        "candidates": ranked[:5],
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description="ClipVault Douyin Adapter")
-    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "download"])
+    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "resolve-creator", "download"])
     parser.add_argument("--auth-file", required=True)
-    parser.add_argument("--scopes", default="favorite,like")
-    parser.add_argument("--max-items", type=int, default=300)
-    parser.add_argument("--max-scrolls", type=int, default=20)
+    parser.add_argument("--scopes", default="favorite")
+    parser.add_argument("--max-items", type=int, default=500)
+    parser.add_argument("--max-scrolls", type=int, default=35)
     parser.add_argument("--creator-url", default="")
     parser.add_argument("--sec-uid", default="")
+    parser.add_argument("--nickname", default="")
+    parser.add_argument("--video-url", default="")
     parser.add_argument("--video-id", default="")
     parser.add_argument("--url", default="")
     parser.add_argument("--stream-url", default="")
@@ -1232,6 +1696,9 @@ def main():
         asyncio.run(do_catalog(auth_file, scopes, args.max_items, args.max_scrolls))
     elif args.action == "creator-catalog":
         asyncio.run(do_creator_catalog(auth_file, args.creator_url, args.sec_uid, args.max_items, args.max_scrolls))
+    elif args.action == "resolve-creator":
+        v_urls = [u.strip() for u in args.video_url.split(",") if u.strip()]
+        asyncio.run(do_resolve_creator(auth_file, args.nickname, v_urls))
     elif args.action == "download":
         if not args.out:
             emit({"ok": False, "status": "bad_args", "reason": "缺少 --out 路径"})

@@ -1,10 +1,14 @@
 import * as React from 'react';
+import { motion } from 'motion/react';
 import {
   CheckCircle2,
   Clock,
+  Eye,
+  EyeOff,
   Inbox,
   Layers,
   Link2,
+  Pin,
   Settings,
   Sparkles,
   Star,
@@ -12,6 +16,7 @@ import {
   UserRound,
 } from 'lucide-react';
 import type { FilterState, StorageStatus, VaultStats } from '@/lib/api';
+import type { ViewingFocusState } from '@/lib/curationPrefs';
 import { cn, getCategorySlot, PLATFORM_META, safeMediaSrc, type ThemeId } from '@/lib/utils';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
@@ -28,6 +33,11 @@ interface SidebarProps {
   onOpenPlatformHub: () => void;
   onOpenSettings: (tab?: 'appearance' | 'storage' | 'guide' | 'memory' | 'about') => void;
   onClearDemo: () => void;
+  viewingFocus?: ViewingFocusState;
+  onToggleSnoozeCategory?: (cat: string) => void;
+  onTogglePinCategory?: (cat: string) => void;
+  onToggleSnoozeAuthor?: (author: string) => void;
+  onTogglePinAuthor?: (author: string) => void;
 }
 
 export function Sidebar({
@@ -43,6 +53,11 @@ export function Sidebar({
   onOpenPlatformHub,
   onOpenSettings,
   onClearDemo,
+  viewingFocus,
+  onToggleSnoozeCategory,
+  onTogglePinCategory,
+  onToggleSnoozeAuthor,
+  onTogglePinAuthor,
 }: SidebarProps) {
   const [sidebarMode, setSidebarMode] = React.useState<'normal' | 'all'>(() => {
     try {
@@ -135,10 +150,14 @@ export function Sidebar({
       {/* Scrollable Nav */}
       <div className="cv-scroller flex-1 min-h-0 overflow-y-auto px-2.5 py-3 space-y-4">
         {/* VIP Creator Zone Featured Entry (iOS Stacked Deck Stage) */}
-        <button
+        <motion.button
           type="button"
+          data-tour="creator-zone"
+          whileHover={{ y: -2, scale: 1.015 }}
+          whileTap={{ scale: 0.965 }}
+          transition={{ type: 'spring', stiffness: 420, damping: 22 }}
           onClick={() => onOpenCreatorZone(null)}
-          className="cv-prism-rim group w-full p-2.5 rounded-[12px] border border-[var(--cv-accent)]/35 bg-gradient-to-br from-[var(--cv-accent-soft)] to-[var(--cv-surface)] hover:border-[var(--cv-accent)] text-left transition-all cursor-pointer shadow-xs"
+          className="cv-prism-rim group w-full p-2.5 rounded-[12px] border border-[var(--cv-accent)]/35 bg-gradient-to-br from-[var(--cv-accent-soft)] to-[var(--cv-surface)] hover:border-[var(--cv-accent)] text-left transition-colors cursor-pointer shadow-xs"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--cv-ink)]">
@@ -177,40 +196,40 @@ export function Sidebar({
               </span>
             )}
           </div>
-        </button>
+        </motion.button>
 
         {/* Same-Spot Density Toggle: 平常（精简聚焦） / 全部（完整展开） */}
         <div
           role="group"
           aria-label="侧栏显示密度"
-          className="grid grid-cols-2 p-0.5 rounded-[9px] bg-[var(--cv-inset)] border border-[var(--cv-border)]"
+          className="relative grid grid-cols-2 p-0.5 rounded-[9px] bg-[var(--cv-inset)] border border-[var(--cv-border)]"
         >
-          <button
-            type="button"
-            onClick={() => handleToggleSidebarMode('normal')}
-            aria-pressed={sidebarMode === 'normal'}
-            className={cn(
-              'h-7 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer',
-              sidebarMode === 'normal'
-                ? 'bg-[var(--cv-surface-elevated)] text-[var(--cv-ink)] font-semibold shadow-xs'
-                : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
-            )}
-          >
-            平常
-          </button>
-          <button
-            type="button"
-            onClick={() => handleToggleSidebarMode('all')}
-            aria-pressed={sidebarMode === 'all'}
-            className={cn(
-              'h-7 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer',
-              sidebarMode === 'all'
-                ? 'bg-[var(--cv-surface-elevated)] text-[var(--cv-ink)] font-semibold shadow-xs'
-                : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
-            )}
-          >
-            全部
-          </button>
+          {(['normal', 'all'] as const).map((modeKey) => {
+            const isModeActive = sidebarMode === modeKey;
+            return (
+              <button
+                key={modeKey}
+                type="button"
+                onClick={() => handleToggleSidebarMode(modeKey)}
+                aria-pressed={isModeActive}
+                className={cn(
+                  'relative z-10 h-7 rounded-[7px] text-[12px] font-medium transition-colors cursor-pointer',
+                  isModeActive
+                    ? 'text-[var(--cv-ink)] font-semibold'
+                    : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
+                )}
+              >
+                {isModeActive && (
+                  <motion.span
+                    layoutId="cv-sidebar-density-pill"
+                    transition={{ type: 'spring', stiffness: 430, damping: 24, mass: 0.72 }}
+                    className="absolute inset-0 -z-10 rounded-[7px] bg-[var(--cv-surface-elevated)] shadow-xs"
+                  />
+                )}
+                <span>{modeKey === 'normal' ? '平常' : '全部'}</span>
+              </button>
+            );
+          })}
         </div>
 
         {/* Work Queues */}
@@ -226,12 +245,19 @@ export function Sidebar({
                 type="button"
                 onClick={() => onUpdateFilters({ status: q.id })}
                 className={cn(
-                  'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[9px] text-[13px] transition-all duration-150 cursor-pointer border',
+                  'relative z-10 w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[9px] text-[13px] transition-colors duration-150 cursor-pointer border border-transparent',
                   active
-                    ? 'bg-[var(--cv-surface-elevated)] border-[var(--cv-border)] text-[var(--cv-ink)] font-semibold shadow-xs'
-                    : 'border-transparent text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]'
+                    ? 'text-[var(--cv-ink)] font-semibold'
+                    : 'text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]'
                 )}
               >
+                {active && (
+                  <motion.span
+                    layoutId="cv-sidebar-queue-pill"
+                    transition={{ type: 'spring', stiffness: 420, damping: 25, mass: 0.74 }}
+                    className="absolute inset-0 -z-10 rounded-[9px] bg-[var(--cv-surface-elevated)] border border-[var(--cv-border)] shadow-xs"
+                  />
+                )}
                 <span className="flex items-center gap-2 min-w-0">
                   <span style={{ color: q.color }} className="shrink-0">{q.icon}</span>
                   <span className="truncate">{q.label}</span>
@@ -293,29 +319,82 @@ export function Sidebar({
           ) : (
             visibleCategories.map((cat) => {
               const active = filters.category === cat.name;
+              const isPinned = Boolean(
+                viewingFocus?.pinnedCategories.some((x) => x.toLowerCase() === cat.name.toLowerCase())
+              );
+              const isSnoozed = Boolean(
+                viewingFocus?.snoozedCategories.some((x) => x.toLowerCase() === cat.name.toLowerCase())
+              );
               return (
-                <button
+                <div
                   key={cat.name}
-                  type="button"
                   data-cat={cat.name}
                   data-cat-slot={getCategorySlot(cat.name)}
-                  onClick={() => onUpdateFilters({ category: active ? 'all' : cat.name })}
                   className={cn(
-                    'cat-tone w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] text-[12.5px] border transition-all cursor-pointer',
+                    'cat-tone group w-full flex items-center justify-between gap-1 px-2 py-1 rounded-[8px] text-[12.5px] border transition-all',
                     active
                       ? 'bg-[var(--cv-surface-elevated)] border-[var(--cv-border)] text-[var(--cv-ink)] font-semibold shadow-xs'
-                      : 'border-transparent text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]'
+                      : 'border-transparent text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]',
+                    isSnoozed && 'opacity-55'
                   )}
                 >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: 'var(--pigment)' }}
-                    />
-                    <span className="truncate">{cat.name}</span>
-                  </span>
-                  <span className="tabular-nums text-[11.5px] text-[var(--cv-ink-muted)]">{cat.count}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateFilters({ category: active ? 'all' : cat.name })}
+                    className="flex-1 flex items-center justify-between gap-2 min-w-0 py-0.5 text-left cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: 'var(--pigment)' }}
+                      />
+                      <span className={cn('truncate', isSnoozed && 'line-through')}>{cat.name}</span>
+                    </span>
+                    <span className="tabular-nums text-[11.5px] text-[var(--cv-ink-muted)] shrink-0">
+                      {cat.count}
+                    </span>
+                  </button>
+                  {(onTogglePinCategory || onToggleSnoozeCategory) && (
+                    <span className="inline-flex items-center gap-0.5 shrink-0">
+                      {onTogglePinCategory && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTogglePinCategory(cat.name);
+                          }}
+                          title={isPinned ? `取消置顶「${cat.name}」` : `置顶先看「${cat.name}」`}
+                          className={cn(
+                            'p-1 rounded-md cursor-pointer transition-opacity',
+                            isPinned
+                              ? 'text-[var(--cv-accent)] opacity-100'
+                              : 'text-[var(--cv-ink-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-[var(--cv-accent)]'
+                          )}
+                        >
+                          <Pin className="w-3 h-3" />
+                        </button>
+                      )}
+                      {onToggleSnoozeCategory && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleSnoozeCategory(cat.name);
+                          }}
+                          title={isSnoozed ? `恢复显示「${cat.name}」` : `暂不看「${cat.name}」（先收起，不删视频）`}
+                          className={cn(
+                            'p-1 rounded-md cursor-pointer transition-opacity',
+                            isSnoozed
+                              ? 'text-[var(--cv-danger)] opacity-100'
+                              : 'text-[var(--cv-ink-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-[var(--cv-ink)]'
+                          )}
+                        >
+                          {isSnoozed ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
               );
             })
           )}
@@ -341,6 +420,9 @@ export function Sidebar({
             visibleAuthors.map((a) => {
               const active = filters.author === a.name;
               const isFollowed = followedSet.has(a.name.toLowerCase());
+              const isAuthorSnoozed = Boolean(
+                viewingFocus?.snoozedAuthors.some((x) => x.toLowerCase() === a.name.toLowerCase())
+              );
               return (
                 <div
                   key={a.name}
@@ -348,7 +430,8 @@ export function Sidebar({
                     'group w-full flex items-center justify-between gap-1 px-2 py-1 rounded-[8px] text-[12.5px] border transition-all',
                     active
                       ? 'bg-[var(--cv-surface-elevated)] border-[var(--cv-border)] text-[var(--cv-ink)] font-semibold'
-                      : 'border-transparent text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]'
+                      : 'border-transparent text-[var(--cv-ink-2)] hover:bg-[var(--cv-hover)] hover:text-[var(--cv-ink)]',
+                    isAuthorSnoozed && 'opacity-55'
                   )}
                 >
                   <button
@@ -358,12 +441,30 @@ export function Sidebar({
                   >
                     <span className="flex items-center gap-1.5 min-w-0">
                       <UserRound className="w-3.5 h-3.5 shrink-0 opacity-60" />
-                      <span className="truncate">{a.name}</span>
+                      <span className={cn('truncate', isAuthorSnoozed && 'line-through')}>{a.name}</span>
                     </span>
                     <span className="tabular-nums text-[11px] text-[var(--cv-ink-muted)] shrink-0">
                       {a.avg_rating ? `★${a.avg_rating} · ` : ''}{a.count}
                     </span>
                   </button>
+                  {onToggleSnoozeAuthor && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSnoozeAuthor(a.name);
+                      }}
+                      title={isAuthorSnoozed ? `恢复显示 @${a.name}` : `暂不看 @${a.name}（先收起，不取消关注）`}
+                      className={cn(
+                        'p-1 rounded-md cursor-pointer shrink-0 transition-opacity',
+                        isAuthorSnoozed
+                          ? 'text-[var(--cv-danger)] opacity-100'
+                          : 'text-[var(--cv-ink-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-[var(--cv-ink)]'
+                      )}
+                    >
+                      {isAuthorSnoozed ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => {
@@ -452,10 +553,13 @@ export function Sidebar({
           </button>
         )}
 
-        <ThemeSwitcher theme={theme} onChange={onThemeChange} compact />
+        <div data-tour="theme-switch">
+          <ThemeSwitcher theme={theme} onChange={onThemeChange} compact />
+        </div>
 
         <button
           type="button"
+          data-tour="agent-setup"
           onClick={() =>
             onOpenSettings(
               storage?.over_limit || (storage?.crossed_threshold_gb || 0) > 0
@@ -485,7 +589,7 @@ export function Sidebar({
                 ? 'GitHub 发现新版本，点击查看更新'
                 : storage
                   ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G`
-                  : 'ClipVault v2.1.0'
+                  : 'ClipVault v2.2.0'
             }
             className={cn(
               'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
@@ -498,7 +602,7 @@ export function Sidebar({
                     : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
             )}
           >
-            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.1'}
+            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.2'}
           </span>
         </button>
       </footer>

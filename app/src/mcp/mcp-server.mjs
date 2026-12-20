@@ -25,9 +25,9 @@ const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json
 const APP_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '2.1.0');
+    return String(pkg.version || '2.2.0');
   } catch {
-    return '2.1.0';
+    return '2.2.0';
   }
 })();
 
@@ -61,7 +61,7 @@ function buildAgentReminder(store) {
     .filter((c) => !c.sec_uid && !c.profile_url)
     .map((c) => c.nickname);
   if (missingCreators.length > 0) {
-    reminders.push(`重点关注博主 ${missingCreators.join('、')} 还缺主页链接，请用大白话顺手向主人要链接后用 clipvault_follow_creator 补全。`);
+    reminders.push(`重点关注博主 ${missingCreators.join('、')} 尚未定位主页，调用 clipvault_follow_creator 或运行 plan 会自动反查库内视频与站内搜人补全（无需向主人要链接，仅重名时再让主人挑）。`);
   }
   const st = computeStorageStatus({ appRoot: APP_ROOT, dataDir: RUNTIME.dataDir, mediaDir: RUNTIME.mediaDir, store });
   if (st.over_limit || st.should_notify) {
@@ -138,12 +138,12 @@ const TOOLS = [
   },
   {
     name: 'clipvault_list_creators',
-    description: '查看主人全部「重点关注博主」列表，检查谁还缺主页链接（需用大白话向主人询问）以及谁等待首次「近 1 年 15 精品 + 48h 新作」穿透。',
+    description: '查看主人全部「重点关注博主」列表，检查谁尚未自动定位主页以及谁等待首次「近 1 年 15 精品 + 48h 新作」穿透。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'clipvault_follow_creator',
-    description: '替主人新增或补全重点关注博主（支持补填抖音主页链接、昵称、近 1 年精品数量与新作时间窗口）。',
+    description: '替主人新增或补全重点关注博主（仅提供昵称也会自动反查库内视频或搜抖音用户定位主页，免让主人找链接；也支持直接传主页链接、近 1 年精品数量与新作时间窗口）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -324,6 +324,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   const store = createDatabase(DB_PATH, CONFIG_PATH);
+  let storeClosed = false;
   try {
     if (name === 'clipvault_search') {
       const limit = Math.max(1, Math.min(30, Number(args.limit) || 10));
@@ -410,17 +411,18 @@ async function handleToolCall(name, args = {}) {
         pending_initial_curation_nicknames: pendingInit,
         agent_obligation:
           missing.length > 0
-            ? `发现以下重点关注博主还缺主页链接：${missing.join('、')}。请用一句自然大白话向主人要主页分享链接后再继续。`
+            ? `以下重点关注博主尚未定位主页：${missing.join('、')}。运行 pipeline.mjs plan 或 clipvault_follow_creator 会自动反查库内已有视频并站内搜人补全，仅当搜到多个重名候选时才把候选列给主人确认。`
             : '所有重点关注博主链接齐全。',
         ...(reminder.length > 0 ? { _agent_reminder: reminder } : {}),
       };
     }
 
     if (name === 'clipvault_follow_creator') {
+      const platform = String(args.platform || 'douyin').trim().toLowerCase();
       const url = String(args.profile_url || '').trim();
       const secMatch = url.match(/\/user\/([A-Za-z0-9_-]{12,})/);
       const created = store.upsertFollowedCreator({
-        platform: args.platform || 'douyin',
+        platform,
         nickname: args.nickname,
         profile_url: url,
         sec_uid: args.sec_uid || (secMatch ? secMatch[1] : ''),
@@ -428,7 +430,15 @@ async function handleToolCall(name, args = {}) {
         history_days: args.history_days ?? 365,
         recent_hours: args.recent_hours ?? 48,
       });
-      return created ? { ok: true, creator: created } : { error: '请至少提供博主昵称或主页链接' };
+      if (!created) return { error: '请至少提供博主昵称或主页链接' };
+      const authFile = path.join(RUNTIME.authDir, `${platform}_cookies.json`);
+      if (!created.sec_uid && !created.profile_url && created.nickname && fs.existsSync(authFile)) {
+        store.close();
+        storeClosed = true;
+        const cliRes = await runPipelineCacheCli(['follow', '--platform', platform, '--nickname', created.nickname]);
+        return cliRes?.ok ? cliRes : { ok: true, creator: created };
+      }
+      return { ok: true, creator: created };
     }
 
     if (name === 'clipvault_unfollow_creator') {
@@ -577,7 +587,7 @@ async function handleToolCall(name, args = {}) {
 
     return { error: `Unknown tool: ${name}` };
   } finally {
-    store.close();
+    if (!storeClosed) store.close();
   }
 }
 

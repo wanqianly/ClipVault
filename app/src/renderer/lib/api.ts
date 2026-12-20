@@ -102,6 +102,7 @@ export interface VideoItem {
 export interface AppConfig {
   platforms: string[];
   scopes: Array<'favorite' | 'like'>;
+  scope_confirmed?: boolean;
   initial_top_n: number;
   incremental_only_after_init: boolean;
   initial_completed: boolean;
@@ -508,6 +509,10 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
-  loadDemo: () => reqJson<{ ok: boolean; inserted: number }>('/api/demo/load', { method: 'POST' }),
+  loadDemo: () =>
+    reqJson<{ ok: boolean; inserted: number; demo_item_id?: number | null; demo_item?: VideoItem | null }>(
+      '/api/demo/load',
+      { method: 'POST' }
+    ),
   clearDemo: () => reqJson<{ ok: boolean; deleted: number }>('/api/demo/clear', { method: 'POST' }),
 };

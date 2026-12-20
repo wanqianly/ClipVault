@@ -1,13 +1,14 @@
 import * as React from 'react';
-import { motion } from 'motion/react';
 import {
   Check,
   CheckCircle2,
   Clock,
   ExternalLink,
+  EyeOff,
   Heart,
   Image as ImageIcon,
   MessageSquare,
+  Pin,
   Play,
   Star,
 } from 'lucide-react';
@@ -31,21 +32,25 @@ interface VideoCardProps {
   index?: number;
   selected: boolean;
   isFreshArrival: boolean;
+  isPinned?: boolean;
   onOpen: (id: number) => void;
   onToggleStar: (item: VideoItem) => void;
   onQuickStatus: (id: number, status: VideoItem['status']) => void;
   onFilterAuthor: (author: string) => void;
+  onSnoozeVideo?: (item: VideoItem) => void;
 }
 
-export function VideoCard({
+export const VideoCard = React.memo(function VideoCard({
   item,
   index = 0,
   selected,
   isFreshArrival,
+  isPinned = false,
   onOpen,
   onToggleStar,
   onQuickStatus,
   onFilterAuthor,
+  onSnoozeVideo,
 }: VideoCardProps) {
   const [copiedRes, setCopiedRes] = React.useState<string | null>(null);
   const [coverFailed, setCoverFailed] = React.useState(false);
@@ -87,6 +92,7 @@ export function VideoCard({
           : 'bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] border-[var(--cv-border)]';
 
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (document.documentElement.dataset.fx === 'basic') return;
     const rect = e.currentTarget.getBoundingClientRect();
     e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
     e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
@@ -103,30 +109,19 @@ export function VideoCard({
   };
 
   return (
-    <motion.article
-      initial={{ opacity: 0, y: 10 }}
-      animate={{
-        opacity: 1,
-        y: 0,
-        boxShadow: isFreshArrival
-          ? '0 0 0 2px var(--cv-accent), 0 18px 36px -12px rgb(0 113 227 / 0.28)'
-          : undefined,
-      }}
-      whileHover={{ y: -4 }}
-      whileTap={{ scale: 0.99 }}
-      transition={{
-        type: 'spring',
-        stiffness: 420,
-        damping: 32,
-        mass: 0.8,
-        opacity: { duration: 0.16, delay: Math.min(index, 8) * 0.018 },
-      }}
+    <article
       data-cat={item.category}
       data-cat-slot={catSlot}
       onPointerMove={handlePointerMove}
       onClick={() => onOpen(item.id)}
+      style={
+        isFreshArrival
+          ? { boxShadow: '0 0 0 2px var(--cv-accent), 0 18px 36px -12px rgb(0 113 227 / 0.28)' }
+          : undefined
+      }
       className={cn(
-        'cat-tone cv-card-surface cv-specular-card group flex flex-col rounded-[16px] overflow-hidden cursor-pointer transition-[border-color,box-shadow] duration-200',
+        'cat-tone cv-card-surface cv-specular-card cv-video-card group flex flex-col rounded-[16px] overflow-hidden cursor-pointer',
+        index >= 6 && 'cv-card-deferred',
         selected && 'ring-2 ring-[var(--pigment)]'
       )}
     >
@@ -136,49 +131,57 @@ export function VideoCard({
           <img
             src={coverUrl}
             alt=""
-            loading="lazy"
+            loading={index >= 6 ? 'lazy' : 'eager'}
+            decoding="async"
             onError={() => {
               if (!coverFailed && primaryCover) setCoverFailed(true);
             }}
-            className="w-full h-full object-cover transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.045]"
+            className="w-full h-full object-cover transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.04]"
           />
-          {/* Subtle top & bottom optical scrim for crisp pill contrast without darkening the picture */}
-          <div className="absolute inset-0 bg-gradient-to-b from-black/38 via-transparent via-45% to-black/62 pointer-events-none transition-opacity duration-300 group-hover:opacity-90" />
+          {/* Subtle top & bottom optical scrim for crisp pill contrast without heavy nested backdrop-blur */}
+          <div className="absolute inset-0 bg-gradient-to-b from-black/42 via-transparent via-45% to-black/68 pointer-events-none transition-opacity duration-200 group-hover:opacity-92" />
 
           <div className="absolute top-2.5 inset-x-3 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
               <span
-                className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold shadow-sm backdrop-blur-md border border-white/20 shrink-0"
-                style={{ backgroundColor: 'color-mix(in oklab, var(--pigment) 88%, transparent)', color: 'var(--pigment-ink)' }}
+                className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold shadow-sm border border-white/20 shrink-0"
+                style={{ backgroundColor: 'color-mix(in oklab, var(--pigment) 92%, black 8%)', color: 'var(--pigment-ink)' }}
               >
                 {item.category}
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-black/42 backdrop-blur-md border border-white/15 text-white/95 truncate">
+              {isPinned && (
+                <span
+                  title="已置顶先看"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-pink-500/92 text-white border border-white/20 shrink-0"
+                >
+                  <Pin className="w-2.5 h-2.5" />
+                  <span>置顶</span>
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-black/62 border border-white/15 text-white/95 truncate">
                 {plat}·{item.source_list}
               </span>
-              <span className="font-mono-num px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-black/48 backdrop-blur-md border border-white/15 text-emerald-300 shrink-0">
+              <span className="font-mono-num px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-black/68 border border-white/15 text-emerald-300 shrink-0">
                 {pMeta.code}
               </span>
             </div>
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.12 }}
-              whileTap={{ scale: 1.32 }}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleStar(item);
               }}
               aria-label="标星"
-              className="w-7 h-7 rounded-full bg-black/38 hover:bg-black/58 backdrop-blur-md border border-white/15 flex items-center justify-center text-white/90 hover:text-amber-300 cursor-pointer shrink-0 transition-colors"
+              className="w-7 h-7 rounded-full bg-black/58 hover:bg-black/78 hover:scale-110 active:scale-90 border border-white/15 flex items-center justify-center text-white/90 hover:text-amber-300 cursor-pointer shrink-0 transition-all"
             >
               <Star className={cn('w-3.5 h-3.5', item.starred && 'fill-amber-400 text-amber-400')} />
-            </motion.button>
+            </button>
           </div>
 
           {/* Subtle hover play cue when locally cached video is ready for instant cinema playback */}
           {isPlayable && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-              <span className="w-11 h-11 rounded-full bg-black/58 text-white border border-white/25 backdrop-blur-md flex items-center justify-center shadow-lg">
+              <span className="w-11 h-11 rounded-full bg-black/72 text-white border border-white/25 flex items-center justify-center shadow-lg transition-transform duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] scale-75 group-hover:scale-100">
                 <Play className="w-4.5 h-4.5 fill-current ml-0.5" />
               </span>
             </div>
@@ -186,20 +189,20 @@ export function VideoCard({
 
           <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between text-[11px] text-white/95 tabular-nums">
             <div className="flex items-center gap-1.5">
-              <span className="px-2 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 font-medium">
+              <span className="px-2 py-0.5 rounded-full bg-black/62 border border-white/15 font-medium">
                 {typeLabel}
               </span>
               {isPlayable && (
                 <span
                   title="已视觉无损缓存本地，点开即可直接秒播"
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-emerald-500/82 backdrop-blur-md border border-white/20 text-[10px] font-semibold text-white shadow-xs"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-emerald-600/92 border border-white/20 text-[10px] font-semibold text-white shadow-xs"
                 >
                   <Play className="w-2.5 h-2.5 fill-current" />
                   <span>可播</span>
                 </span>
               )}
               {frameCount > 0 && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 text-[10.5px] text-white/90">
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/62 border border-white/15 text-[10.5px] text-white/90">
                   <ImageIcon className="w-3 h-3 opacity-85" />
                   {frameCount}
                 </span>
@@ -207,14 +210,13 @@ export function VideoCard({
               {(capturedCommentCount > 0 || item.comment_highlights) && (
                 <span
                   title="已抓取评论区热评与补充"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 text-[10.5px] text-white/90"
-                >
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/62 border border-white/15 text-[10.5px] text-white/90">
                   <MessageSquare className="w-3 h-3 opacity-85" />
                   {capturedCommentCount > 0 ? capturedCommentCount : '热评'}
                 </span>
               )}
             </div>
-            <span className="px-2 py-0.5 rounded-full bg-black/42 backdrop-blur-md border border-white/15 font-mono-num text-[10.5px]">
+            <span className="px-2 py-0.5 rounded-full bg-black/62 border border-white/15 font-mono-num text-[10.5px]">
               {item.duration ? `${item.duration}` : ''}
               {item.duration && item.rating > 0 ? ' · ' : ''}
               {item.rating > 0 ? `★ ${item.rating}.0` : ''}
@@ -279,18 +281,17 @@ export function VideoCard({
             >
               {item.rating > 0 ? `★ ${item.rating}.0` : '未评'}
             </span>
-            <motion.button
+            <button
               type="button"
-              whileTap={{ scale: 1.35 }}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleStar(item);
               }}
               aria-label="标星"
-              className="p-0.5 text-[var(--cv-ink-muted)] hover:text-amber-500 transition-colors cursor-pointer"
+              className="p-0.5 text-[var(--cv-ink-muted)] hover:text-amber-500 hover:scale-110 active:scale-90 transition-all cursor-pointer"
             >
               <Star className={cn('w-4 h-4', item.starred && 'fill-amber-500 text-amber-500')} />
-            </motion.button>
+            </button>
           </div>
         </div>
       )}
@@ -334,12 +335,9 @@ export function VideoCard({
               <div className="flex items-center gap-2.5 text-[11.5px] text-[var(--cv-ink-muted)] tabular-nums">
                 <span>实操 {doneSteps}/{item.steps.length} 步</span>
                 <div className="flex-1 h-1.5 rounded-full bg-[var(--cv-hover)] overflow-hidden">
-                  <motion.div
-                    className="h-full rounded-full"
-                    style={{ backgroundColor: 'var(--cv-done)' }}
-                    initial={false}
-                    animate={{ width: `${stepPct}%` }}
-                    transition={{ type: 'spring', stiffness: 300, damping: 28 }}
+                  <div
+                    className="h-full rounded-full transition-[width] duration-300 ease-out"
+                    style={{ backgroundColor: 'var(--cv-done)', width: `${stepPct}%` }}
                   />
                 </div>
               </div>
@@ -411,6 +409,20 @@ export function VideoCard({
         </div>
 
         <div className="flex items-center gap-1 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">
+          {onSnoozeVideo && !item.is_demo && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSnoozeVideo(item);
+              }}
+              title="看过了 / 暂不看（今天先收起，不删视频，默认重启复原）"
+              aria-label="暂不看（先收起）"
+              className="h-6 w-6 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] inline-flex items-center justify-center cursor-pointer"
+            >
+              <EyeOff className="w-3 h-3" />
+            </button>
+          )}
           {item.status !== 'todo' && (
             <button
               type="button"
@@ -451,6 +463,6 @@ export function VideoCard({
           )}
         </div>
       </footer>
-    </motion.article>
+    </article>
   );
-}
+});

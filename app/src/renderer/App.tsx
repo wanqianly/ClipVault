@@ -2,16 +2,20 @@ import * as React from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import { Toaster, toast } from 'sonner';
 import {
+  ArrowUp,
   ArrowUpCircle,
   Calendar,
   CalendarRange,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Heart,
   LayoutGrid,
   List,
   Radio,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Upload,
   X,
@@ -33,11 +37,14 @@ import {
   cn,
   CONTENT_TYPES,
   formatCompactNum,
+  FX_MODE_STORAGE_KEY,
   getCategorySlot,
   PLATFORM_META,
+  readSavedFxMode,
   safeHttpUrl,
   STATUS_LABELS,
   type ThemeId,
+  type VisualEffectsMode,
 } from './lib/utils';
 import { Button } from './components/ui/button';
 import { SegmentedControl } from './components/ui/segmented-control';
@@ -45,12 +52,33 @@ import { Sidebar } from './components/Sidebar';
 import { HeroDigest } from './components/HeroDigest';
 import { VideoCard } from './components/VideoCard';
 import { ReadingDrawer } from './components/ReadingDrawer';
+import { CinemaParticleField, type CinemaParticleHandle, type CinemaParticleTrigger, type ParticleRect } from './components/CinemaParticleField';
 import { CommandPalette } from './components/CommandPalette';
 import { PlatformHubModal } from './components/PlatformHubModal';
 import { ImportModal } from './components/ImportModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CreatorZoneView } from './components/CreatorZoneView';
 import { StarFeedbackDialog } from './components/StarFeedbackDialog';
+import { ViewingFocusPopover } from './components/ViewingFocusPopover';
+import { OnboardingGuide, type OnboardingMode } from './components/OnboardingGuide';
+import {
+  applyViewingFocus,
+  countPinnedRules,
+  countSnoozedRules,
+  loadBrowserViewingFocus,
+  resetAllFocus,
+  restoreAllSnoozed,
+  saveBrowserViewingFocus,
+  togglePinAuthor,
+  togglePinCategory,
+  toggleSnoozeAuthor,
+  toggleSnoozeCategory,
+  toggleSnoozeVideo,
+  type ViewingFocusPersistMode,
+  type ViewingFocusState,
+} from './lib/curationPrefs';
+
+const ONBOARDING_DONE_KEY = 'clipvault:onboarding:v22_done';
 
 const DEFAULT_FILTERS: FilterState = {
   status: 'all',
@@ -82,6 +110,8 @@ function readSavedTheme(): ThemeId {
 
 export default function App() {
   const [theme, setTheme] = React.useState<ThemeId>(readSavedTheme);
+  const [fxMode, setFxMode] = React.useState<VisualEffectsMode>(readSavedFxMode);
+  const particleFieldRef = React.useRef<CinemaParticleHandle | null>(null);
   const [view, setView] = React.useState<ViewMode>(() => {
     try {
       const v = localStorage.getItem('clipvault-view');
@@ -118,11 +148,31 @@ export default function App() {
   const [feedbackStatus, setFeedbackStatus] = React.useState<FeedbackStatus | null>(null);
   const [starDialogOpen, setStarDialogOpen] = React.useState(false);
 
+  // Foreground Viewing Focus (选片口味 / 先收起，默认重启自动回归原样，可切换记住设置)
+  const [viewingFocus, setViewingFocus] = React.useState<ViewingFocusState>(() => loadBrowserViewingFocus());
+  const [focusPopoverOpen, setFocusPopoverOpen] = React.useState(false);
+
+  // Smooth Back-to-Top floating cue for long vault reading sessions
+  const mainScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const [showBackTop, setShowBackTop] = React.useState(false);
+
+  // First-run Interactive Spotlight Onboarding & Built-in 2.0 Showcase Demo Video
+  const [tourPhase, setTourPhase] = React.useState<'closed' | 'welcome' | 'tour' | 'demo-cleanup'>('closed');
+  const [tourMode, setTourMode] = React.useState<OnboardingMode>('brief');
+  const [tourStepIndex, setTourStepIndex] = React.useState(0);
+  const onboardingCheckedRef = React.useRef(false);
+  const demoOpenedForTourRef = React.useRef(false);
+
+  const updateViewingFocus = React.useCallback((updater: (prev: ViewingFocusState) => ViewingFocusState) => {
+    setViewingFocus((prev) => saveBrowserViewingFocus(updater(prev)));
+  }, []);
+
   const starPromptedRef = React.useRef(false);
   const pendingStarPromptRef = React.useRef(false);
   const lastTrackedOpenIdRef = React.useRef<number | null>(null);
   const selectedIdRef = React.useRef<number | null>(null);
   selectedIdRef.current = selectedId;
+  const selectedItemRef = React.useRef<VideoItem | null>(null);
 
   // Sync theme to document root + meta color-scheme + localStorage
   React.useEffect(() => {
@@ -133,6 +183,30 @@ export default function App() {
       localStorage.setItem('clipvault-theme', theme);
     } catch {}
   }, [theme]);
+
+  // Sync 3-tier Visual Effects Mode (basic / smooth / particle) to <html data-fx="..."> + localStorage
+  React.useEffect(() => {
+    document.documentElement.dataset.fx = fxMode;
+    try {
+      localStorage.setItem(FX_MODE_STORAGE_KEY, fxMode);
+    } catch {}
+  }, [fxMode]);
+
+  const handleParticleTrigger = React.useCallback((opts: CinemaParticleTrigger) => {
+    particleFieldRef.current?.trigger(opts);
+  }, []);
+
+  const handlePreviewParticles = React.useCallback(
+    (rect?: ParticleRect | null) => {
+      const isDark = theme === 'starry-obsidian';
+      const accentHex = theme === 'warm-paper' ? '#EA580C' : isDark ? '#A78BFA' : '#0071E3';
+      particleFieldRef.current?.trigger({ mode: 'open', rect, accentHex, isDark });
+      window.setTimeout(() => {
+        particleFieldRef.current?.trigger({ mode: 'close', rect, accentHex, isDark });
+      }, 520);
+    },
+    [theme]
+  );
 
   React.useEffect(() => {
     try {
@@ -349,19 +423,209 @@ export default function App() {
     [fetchAll]
   );
 
-  const handleLoadDemo = async () => {
-    await api.loadDemo();
-    toast.success('已载入 5 张多平台【示例】策展卡片');
-    await fetchAll();
-  };
+  const handleLoadDemo = React.useCallback(
+    async (openCinema = true) => {
+      const res = await api.loadDemo();
+      await fetchAll();
+      if (openCinema && res.demo_item) {
+        demoOpenedForTourRef.current = true;
+        setCreatorZoneOpen(false);
+        setDrawerFallbackItem(res.demo_item);
+        setSelectedId(res.demo_item.id);
+      } else {
+        toast.success('已载入内置 2.0 实机演示视频，点开即可体验双栏放映室');
+      }
+      return res.demo_item ?? null;
+    },
+    [fetchAll]
+  );
 
-  const handleClearDemo = async () => {
+  const handleClearDemo = React.useCallback(async () => {
     const res = await api.clearDemo();
+    demoOpenedForTourRef.current = false;
     setSelectedId(null);
     setDrawerFallbackItem(null);
-    toast.success(`已清空 ${res.deleted} 张示例卡片`);
+    toast.success(`已关闭并移除演示视频（共 ${res.deleted} 条），知识库保持清爽`);
     await fetchAll();
-  };
+  }, [fetchAll]);
+
+  // First-run onboarding check: gently prompt new users once (real items <= 3 and not dismissed before)
+  React.useEffect(() => {
+    if (!stats || onboardingCheckedRef.current) return;
+    onboardingCheckedRef.current = true;
+    try {
+      if (localStorage.getItem(ONBOARDING_DONE_KEY)) return;
+    } catch {}
+    const realCount = Math.max(0, (stats.counts?.all || 0) - (stats.counts?.demo || 0));
+    if (realCount <= 3) {
+      window.setTimeout(() => setTourPhase('welcome'), 420);
+    } else {
+      try {
+        localStorage.setItem(ONBOARDING_DONE_KEY, 'existing-user');
+      } catch {}
+    }
+  }, [stats]);
+
+  const markOnboardingSeen = React.useCallback((status: string) => {
+    try {
+      localStorage.setItem(ONBOARDING_DONE_KEY, status);
+    } catch {}
+  }, []);
+
+  const handleStartTour = React.useCallback((mode: OnboardingMode) => {
+    setCreatorZoneOpen(false);
+    setSelectedId(null);
+    setDrawerFallbackItem(null);
+    setTourMode(mode);
+    setTourStepIndex(0);
+    setTourPhase('tour');
+  }, []);
+
+  const handleSkipTour = React.useCallback(() => {
+    markOnboardingSeen('skipped');
+    if (demoOpenedForTourRef.current) {
+      setTourPhase('demo-cleanup');
+    } else {
+      setTourPhase('closed');
+    }
+  }, [markOnboardingSeen]);
+
+  const handleFinishTour = React.useCallback(() => {
+    markOnboardingSeen('completed');
+    if (demoOpenedForTourRef.current) {
+      setTourPhase('demo-cleanup');
+    } else {
+      setTourPhase('closed');
+      toast.success('新手引导已完成，随时可在「设置 → 操作指南」重新回看');
+    }
+  }, [markOnboardingSeen]);
+
+  const handleEnsureDemoCinemaForTour = React.useCallback(async () => {
+    // Already open on the demo cinema video: keep playback & drawer state completely intact!
+    if (selectedItemRef.current?.is_demo) {
+      demoOpenedForTourRef.current = true;
+      return;
+    }
+    const existingDemo = items.find((x) => x.is_demo);
+    if (existingDemo) {
+      demoOpenedForTourRef.current = true;
+      setCreatorZoneOpen(false);
+      setDrawerFallbackItem(existingDemo);
+      setSelectedId(existingDemo.id);
+      return;
+    }
+    await handleLoadDemo(true);
+  }, [items, handleLoadDemo]);
+
+  const handleEnsureMainViewForTour = React.useCallback(() => {
+    setCreatorZoneOpen(false);
+    setSelectedId(null);
+    setDrawerFallbackItem(null);
+  }, []);
+
+  const handleToggleSnoozeVideoItem = React.useCallback(
+    (target: VideoItem) => {
+      if (target.is_demo) return;
+      const alreadySnoozed = viewingFocus.snoozedVideoIds.includes(target.id);
+      updateViewingFocus((prev) => toggleSnoozeVideo(prev, target.id));
+      if (alreadySnoozed) {
+        toast.success(`已恢复显示《${target.title.slice(0, 18)}》`);
+      } else {
+        const modeHint = viewingFocus.persistMode === 'session' ? '下次重启自动复原' : '已按设置记住';
+        toast.success(`已先收起《${target.title.slice(0, 18)}》（${modeHint}）`, {
+          action: {
+            label: '撤销',
+            onClick: () => updateViewingFocus((prev) => toggleSnoozeVideo(prev, target.id)),
+          },
+        });
+      }
+    },
+    [viewingFocus.snoozedVideoIds, viewingFocus.persistMode, updateViewingFocus]
+  );
+
+  const handleToggleSnoozeCat = React.useCallback(
+    (cat: string) => {
+      const already = viewingFocus.snoozedCategories.some((x) => x.toLowerCase() === cat.toLowerCase());
+      updateViewingFocus((prev) => toggleSnoozeCategory(prev, cat));
+      if (already) {
+        toast.success(`已恢复显示分类「${cat}」`);
+      } else {
+        const modeHint = viewingFocus.persistMode === 'session' ? '重启后自动恢复' : '已记住设置';
+        toast.success(`已先收起分类「${cat}」（${modeHint}，绝不影响后台收录）`, {
+          action: {
+            label: '撤销',
+            onClick: () => updateViewingFocus((prev) => toggleSnoozeCategory(prev, cat)),
+          },
+        });
+      }
+    },
+    [viewingFocus.snoozedCategories, viewingFocus.persistMode, updateViewingFocus]
+  );
+
+  const handleToggleSnoozeAuth = React.useCallback(
+    (author: string) => {
+      const already = viewingFocus.snoozedAuthors.some((x) => x.toLowerCase() === author.toLowerCase());
+      updateViewingFocus((prev) => toggleSnoozeAuthor(prev, author));
+      if (already) {
+        toast.success(`已恢复显示 @${author}`);
+      } else {
+        const modeHint = viewingFocus.persistMode === 'session' ? '重启后自动恢复' : '已记住设置';
+        toast.success(`已先收起 @${author}（${modeHint}，不取消关注）`, {
+          action: {
+            label: '撤销',
+            onClick: () => updateViewingFocus((prev) => toggleSnoozeAuthor(prev, author)),
+          },
+        });
+      }
+    },
+    [viewingFocus.snoozedAuthors, viewingFocus.persistMode, updateViewingFocus]
+  );
+
+  const handleTogglePinCat = React.useCallback(
+    (cat: string) => {
+      const already = viewingFocus.pinnedCategories.some((x) => x.toLowerCase() === cat.toLowerCase());
+      updateViewingFocus((prev) => togglePinCategory(prev, cat));
+      toast.success(already ? `已取消置顶分类「${cat}」` : `已将分类「${cat}」置顶先看`);
+    },
+    [viewingFocus.pinnedCategories, updateViewingFocus]
+  );
+
+  const handleTogglePinAuth = React.useCallback(
+    (author: string) => {
+      const already = viewingFocus.pinnedAuthors.some((x) => x.toLowerCase() === author.toLowerCase());
+      updateViewingFocus((prev) => togglePinAuthor(prev, author));
+      toast.success(already ? `已取消置顶 @${author}` : `已将 @${author} 置顶先看`);
+    },
+    [viewingFocus.pinnedAuthors, updateViewingFocus]
+  );
+
+  // Stable callbacks so React.memo(VideoCard) avoids re-rendering 50+ cards on unrelated App state ticks
+  const handleOpenVideoCard = React.useCallback((id: number) => {
+    setDrawerFallbackItem(null);
+    setSelectedId(id);
+  }, []);
+
+  const handleToggleStarCard = React.useCallback(
+    (item: VideoItem) => {
+      void handlePatchItem(item.id, { starred: !item.starred });
+    },
+    [handlePatchItem]
+  );
+
+  const handleQuickStatusCard = React.useCallback(
+    (id: number, st: VideoItem['status']) => {
+      void handlePatchItem(id, { status: st });
+      toast.success(`已标记为「${STATUS_LABELS[st]}」`);
+    },
+    [handlePatchItem]
+  );
+
+  const handleFilterAuthorCard = React.useCallback(
+    (author: string) => {
+      updateFilters({ author });
+    },
+    [updateFilters]
+  );
 
   const handleExportMd = () => {
     const qs = buildQuery(filters);
@@ -417,12 +681,25 @@ export default function App() {
     [stats?.followed_creators, fetchAll]
   );
 
-  const activeDrawerList = drawerListOverride ?? items;
+  const focusResult = React.useMemo(
+    () =>
+      applyViewingFocus(items, viewingFocus, {
+        explicitCategory: filters.category,
+        explicitAuthor: filters.author,
+      }),
+    [items, viewingFocus, filters.category, filters.author]
+  );
+  const visibleItems = focusResult.visibleItems;
+  const snoozedRulesCount = countSnoozedRules(viewingFocus);
+  const pinnedRulesCount = countPinnedRules(viewingFocus);
+
+  const activeDrawerList = drawerListOverride ?? visibleItems;
 
   const selectedItem = React.useMemo(() => {
     if (selectedId === null) return null;
     return activeDrawerList.find((x) => x.id === selectedId) ?? items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
   }, [activeDrawerList, items, selectedId, drawerFallbackItem]);
+  selectedItemRef.current = selectedItem;
 
   // Gently record real video opens for usage-milestone Star prompt (never interrupts reading)
   React.useEffect(() => {
@@ -520,13 +797,13 @@ export default function App() {
     if (view !== 'timeline') return [];
     const map = new Map<string, VideoItem[]>();
     const field = filters.date_field === 'published_at' ? 'published_at' : 'collected_at';
-    for (const it of items) {
+    for (const it of visibleItems) {
       const key = it[field] || '未标日期';
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(it);
     }
     return [...map.entries()];
-  }, [items, view, filters.date_field]);
+  }, [visibleItems, view, filters.date_field]);
 
   const totalInDb = (stats?.counts.all ?? 0) + (stats?.counts.trash ?? 0);
 
@@ -549,7 +826,10 @@ export default function App() {
         }}
       />
 
-      <div className="relative z-10 grid grid-cols-[248px_minmax(0,1fr)] max-md:grid-cols-1 h-dvh overflow-hidden">
+      <div
+        data-receded={creatorZoneOpen ? 'true' : 'false'}
+        className="cv-workspace-shell relative z-10 grid grid-cols-[248px_minmax(0,1fr)] max-md:grid-cols-1 h-dvh overflow-hidden"
+      >
         <Sidebar
           stats={stats}
           storage={storage}
@@ -574,6 +854,11 @@ export default function App() {
             setSettingsOpen(true);
           }}
           onClearDemo={handleClearDemo}
+          viewingFocus={viewingFocus}
+          onToggleSnoozeCategory={handleToggleSnoozeCat}
+          onTogglePinCategory={handleTogglePinCat}
+          onToggleSnoozeAuthor={handleToggleSnoozeAuth}
+          onTogglePinAuthor={handleTogglePinAuth}
         />
 
         <main className="flex flex-col h-dvh min-w-0 overflow-hidden">
@@ -739,7 +1024,14 @@ export default function App() {
           </AnimatePresence>
 
           {/* Main Reading Canvas */}
-          <div className="cv-scroller flex-1 overflow-y-auto px-6 py-4 pb-12 space-y-4">
+          <div
+            ref={mainScrollRef}
+            onScroll={(e) => {
+              const scrolled = e.currentTarget.scrollTop > 420;
+              if (scrolled !== showBackTop) setShowBackTop(scrolled);
+            }}
+            className="cv-scroller relative flex-1 overflow-y-auto px-6 py-4 pb-12 space-y-4"
+          >
             <HeroDigest
               stats={stats}
               config={config}
@@ -868,9 +1160,70 @@ export default function App() {
                     );
                   })}
                 </div>
-                <div className="flex items-center gap-2.5 shrink-0">
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="relative">
+                    <button
+                      type="button"
+                      data-tour="viewing-focus"
+                      onClick={() => setFocusPopoverOpen((o) => !o)}
+                      title="选片口味：置顶想先看的分类/博主，或先收起暂不想看的内容（默认重启自动回归）"
+                      className={cn(
+                        'inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer',
+                        snoozedRulesCount > 0 || pinnedRulesCount > 0 || focusPopoverOpen
+                          ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)]/45 text-[var(--cv-accent)] font-semibold'
+                          : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
+                      )}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>
+                        {snoozedRulesCount > 0 && pinnedRulesCount > 0
+                          ? `置顶${pinnedRulesCount} · 收起${snoozedRulesCount}`
+                          : snoozedRulesCount > 0
+                            ? `已收起 ${snoozedRulesCount}`
+                            : pinnedRulesCount > 0
+                              ? `已置顶 ${pinnedRulesCount}`
+                              : '选片口味'}
+                      </span>
+                    </button>
+
+                    <ViewingFocusPopover
+                      open={focusPopoverOpen}
+                      onClose={() => setFocusPopoverOpen(false)}
+                      state={viewingFocus}
+                      stats={stats}
+                      hiddenCountInView={focusResult.hiddenCount}
+                      onSetPersistMode={(mode: ViewingFocusPersistMode) => {
+                        updateViewingFocus((prev) => ({ ...prev, persistMode: mode }));
+                        toast.success(
+                          mode === 'session'
+                            ? '已设为「下次重启自动回归原样」'
+                            : '已设为「记住我的收起与置顶设置」'
+                        );
+                      }}
+                      onToggleFocusPinnedOnly={() =>
+                        updateViewingFocus((prev) => ({ ...prev, focusPinnedOnly: !prev.focusPinnedOnly }))
+                      }
+                      onToggleSnoozeCategory={handleToggleSnoozeCat}
+                      onToggleSnoozeAuthor={handleToggleSnoozeAuth}
+                      onTogglePinCategory={handleTogglePinCat}
+                      onTogglePinAuthor={handleTogglePinAuth}
+                      onClearSnoozedVideos={() => {
+                        updateViewingFocus((prev) => ({ ...prev, snoozedVideoIds: [] }));
+                        toast.success('已恢复全部单条略过的视频');
+                      }}
+                      onRestoreAllSnoozed={() => {
+                        updateViewingFocus((prev) => restoreAllSnoozed(prev));
+                        toast.success('已全部恢复显示');
+                      }}
+                      onResetAll={() => {
+                        updateViewingFocus((prev) => resetAllFocus(prev));
+                        toast.success('已清空全部选片偏好');
+                      }}
+                    />
+                  </div>
+
                   <span className="text-[12px] text-[var(--cv-ink-muted)] tabular-nums">
-                    共 {items.length} 条
+                    共 {visibleItems.length} 条
                   </span>
                   <SegmentedControl
                     id="view-mode"
@@ -885,6 +1238,46 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              {/* Subtle Snooze / Focus Recovery Strip when items are tucked away in current view */}
+              {(focusResult.hiddenCount > 0 || (viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0)) && (
+                <div className="pt-2 border-t border-dashed border-[var(--cv-border)] flex items-center justify-between gap-2 flex-wrap text-[11.5px] text-[var(--cv-ink-2)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <EyeOff className="w-3.5 h-3.5 text-[var(--cv-ink-muted)]" />
+                    <span>
+                      {focusResult.hiddenCount > 0 && `当前画面已先收起 ${focusResult.hiddenCount} 条`}
+                      {focusResult.hiddenCount > 0 && viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0 && ' · '}
+                      {viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0 && `仅看置顶偏爱（其余 ${focusResult.hiddenByPinFocus} 条已折叠）`}
+                      <span className="text-[var(--cv-ink-muted)] ml-1.5">
+                        · {viewingFocus.persistMode === 'session' ? '重启后自动回归原样' : '已设为持久记住'}
+                      </span>
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setFocusPopoverOpen(true)}
+                      className="text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] underline cursor-pointer"
+                    >
+                      调整保留开关
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateViewingFocus((prev) => ({
+                          ...restoreAllSnoozed(prev),
+                          focusPinnedOnly: false,
+                        }));
+                        toast.success('已恢复全部画面显示');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] font-semibold hover:opacity-85 cursor-pointer"
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>一键全部恢复</span>
+                    </button>
+                  </span>
+                </div>
+              )}
 
               {/* Removable Active Filter Chips */}
               {activeChips.length > 0 && (
@@ -935,8 +1328,9 @@ export default function App() {
             </section>
 
             {/* Main Viewport: Empty State / Grid / Table / Timeline */}
-            {items.length === 0 ? (
+            {visibleItems.length === 0 ? (
               <motion.section
+                data-tour="card-grid"
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 className="cv-card-surface rounded-[18px] px-8 py-11 max-w-[720px] mx-auto my-5 text-center space-y-5"
@@ -981,12 +1375,28 @@ export default function App() {
                       <Button variant="primary" onClick={() => setHubOpen(true)}>
                         查看 Agent 自动直连配置
                       </Button>
-                      <Button variant="subtle" onClick={handleLoadDemo}>
+                      <Button variant="subtle" onClick={() => void handleLoadDemo(true)}>
                         <Sparkles className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
-                        <span>载入 5 张多平台示例卡片体验三主题</span>
+                        <span>点开内置 2.0 实机演示视频体验放映室</span>
                       </Button>
                     </div>
                   </>
+                ) : focusResult.hiddenCount > 0 || (viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0) ? (
+                  <div className="space-y-3">
+                    <h2 className="font-editorial text-[19px] font-bold m-0">当前筛选下的视频都被你「先收起」啦</h2>
+                    <p className="text-[13px] text-[var(--cv-ink-2)] m-0">
+                      视频都完好保存在库里，不会影响后台继续收录。
+                    </p>
+                    <Button
+                      variant="primary"
+                      onClick={() =>
+                        updateViewingFocus((prev) => ({ ...restoreAllSnoozed(prev), focusPinnedOnly: false }))
+                      }
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>一键恢复全部显示</span>
+                    </Button>
+                  </div>
                 ) : (
                   <div className="space-y-3">
                     <h2 className="font-editorial text-[19px] font-bold m-0">当前筛选条件下暂无匹配内容</h2>
@@ -1000,7 +1410,7 @@ export default function App() {
                 )}
               </motion.section>
             ) : view === 'table' ? (
-              <div className="cv-card-surface cv-scroller rounded-[16px] overflow-x-auto">
+              <div data-tour="card-grid" className="cv-card-surface cv-scroller rounded-[16px] overflow-x-auto">
                 <table className="w-full border-collapse text-[13px]">
                   <thead>
                     <tr className="bg-[var(--cv-inset)] text-[var(--cv-ink-muted)] text-[11.5px] text-left border-b border-[var(--cv-border)]">
@@ -1015,7 +1425,7 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--cv-border)]">
-                    {items.map((it) => {
+                    {visibleItems.map((it) => {
                       const url = safeHttpUrl(it.url);
                       const likes = formatCompactNum(it.digg_count);
                       return (
@@ -1092,7 +1502,7 @@ export default function App() {
               </div>
             ) : view === 'timeline' ? (
               <LayoutGroup>
-                <div className="space-y-6">
+                <div data-tour="card-grid" className="space-y-6">
                   {timelineGroups.map(([day, group]) => (
                     <section key={day} className="space-y-3">
                       <div className="flex items-center gap-3">
@@ -1110,16 +1520,12 @@ export default function App() {
                             item={it}
                             selected={it.id === selectedId}
                             isFreshArrival={freshIds.has(it.id)}
-                            onOpen={(id) => {
-                              setDrawerFallbackItem(null);
-                              setSelectedId(id);
-                            }}
-                            onToggleStar={(item) => handlePatchItem(item.id, { starred: !item.starred })}
-                            onQuickStatus={(id, st) => {
-                              handlePatchItem(id, { status: st });
-                              toast.success(`已标记为「${STATUS_LABELS[st]}」`);
-                            }}
-                            onFilterAuthor={(author) => updateFilters({ author })}
+                            isPinned={focusResult.pinnedIds.has(it.id)}
+                            onOpen={handleOpenVideoCard}
+                            onToggleStar={handleToggleStarCard}
+                            onQuickStatus={handleQuickStatusCard}
+                            onFilterAuthor={handleFilterAuthorCard}
+                            onSnoozeVideo={handleToggleSnoozeVideoItem}
                           />
                         ))}
                       </div>
@@ -1128,29 +1534,47 @@ export default function App() {
                 </div>
               </LayoutGroup>
             ) : (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
-                {items.map((it, idx) => (
+              <div data-tour="card-grid" className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
+                {visibleItems.map((it, idx) => (
                   <VideoCard
                     key={it.id}
                     index={idx}
                     item={it}
                     selected={it.id === selectedId}
                     isFreshArrival={freshIds.has(it.id)}
-                    onOpen={(id) => {
-                      setDrawerFallbackItem(null);
-                      setSelectedId(id);
-                    }}
-                    onToggleStar={(item) => handlePatchItem(item.id, { starred: !item.starred })}
-                    onQuickStatus={(id, st) => {
-                      handlePatchItem(id, { status: st });
-                      toast.success(`已标记为「${STATUS_LABELS[st]}」`);
-                    }}
-                    onFilterAuthor={(author) => updateFilters({ author })}
+                    isPinned={focusResult.pinnedIds.has(it.id)}
+                    onOpen={handleOpenVideoCard}
+                    onToggleStar={handleToggleStarCard}
+                    onQuickStatus={handleQuickStatusCard}
+                    onFilterAuthor={handleFilterAuthorCard}
+                    onSnoozeVideo={handleToggleSnoozeVideoItem}
                   />
                 ))}
               </div>
             )}
           </div>
+
+          {/* Gentle Q-Bounce Back-to-Top Floating Button when scrolling deep into the vault */}
+          <AnimatePresence>
+            {showBackTop && !creatorZoneOpen && selectedId === null && (
+              <motion.button
+                key="cv-back-to-top"
+                type="button"
+                initial={{ opacity: 0, y: 16, scale: 0.82 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 12, scale: 0.85 }}
+                whileHover={{ y: -2, scale: 1.08 }}
+                whileTap={{ scale: 0.92 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+                onClick={() => mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+                title="回到顶部"
+                aria-label="回到顶部"
+                className="cv-chrome fixed bottom-24 right-6 z-30 w-10 h-10 rounded-full border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)]/92 text-[var(--cv-ink)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] shadow-lg flex items-center justify-center cursor-pointer"
+              >
+                <ArrowUp className="w-4 h-4" />
+              </motion.button>
+            )}
+          </AnimatePresence>
         </main>
       </div>
 
@@ -1160,6 +1584,17 @@ export default function App() {
           <CreatorZoneView
             stats={stats}
             initialCreatorId={creatorZoneInitId}
+            fxMode={fxMode}
+            backgroundPaused={selectedId !== null}
+            snoozedVideoIds={viewingFocus.snoozedVideoIds}
+            onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
+            onRestoreSnoozedVideos={() => {
+              updateViewingFocus((prev) => ({ ...prev, snoozedVideoIds: [] }));
+              toast.success('已恢复显示略过的视频');
+            }}
+            onToggleStarVideo={async (it) => {
+              await handlePatchItem(it.id, { starred: !it.starred });
+            }}
             onExit={() => {
               setCreatorZoneOpen(false);
               setDrawerListOverride(null);
@@ -1178,13 +1613,23 @@ export default function App() {
       <ReadingDrawer
         item={selectedItem}
         positionLabel={positionLabel}
+        tourActive={tourPhase === 'tour' || tourPhase === 'demo-cleanup'}
+        fxMode={fxMode}
+        onParticleTrigger={handleParticleTrigger}
         followedCreators={stats?.followed_creators ?? []}
         onToggleFollowCreator={handleToggleFollowCreator}
         onOpenCreatorZone={handleOpenCreatorZone}
+        isSnoozed={Boolean(selectedItem && viewingFocus.snoozedVideoIds.includes(selectedItem.id))}
+        onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
         onClose={() => {
+          const closingDemo = Boolean(selectedItem?.is_demo);
           setSelectedId(null);
           setDrawerFallbackItem(null);
           if (!creatorZoneOpen) setDrawerListOverride(null);
+          if (closingDemo && demoOpenedForTourRef.current && (tourPhase === 'closed' || tourPhase === 'tour')) {
+            setTourPhase('demo-cleanup');
+            return;
+          }
           if (pendingStarPromptRef.current && !starPromptedRef.current) {
             pendingStarPromptRef.current = false;
             starPromptedRef.current = true;
@@ -1263,6 +1708,17 @@ export default function App() {
           };
           toast.success(`已切换至「${names[t]}」`);
         }}
+        fxMode={fxMode}
+        onFxModeChange={(m) => {
+          setFxMode(m);
+          const names: Record<VisualEffectsMode, string> = {
+            basic: '普通效果（极速低负载）',
+            smooth: '流畅效果（均衡推荐）',
+            particle: '粒子特效（双栏彩色粒子聚散）',
+          };
+          toast.success(`动效档位已切换为「${names[m]}」`);
+        }}
+        onPreviewParticles={handlePreviewParticles}
         config={config}
         storage={storage}
         onSaveConfig={handleSaveConfig}
@@ -1275,6 +1731,30 @@ export default function App() {
           setSettingsOpen(false);
           window.setTimeout(() => setStarDialogOpen(true), 120);
         }}
+        onStartTour={handleStartTour}
+        onLaunchDemoVideo={() => void handleLoadDemo(true)}
+      />
+
+      {/* First-Run / On-Demand Pink-Heart Spotlight Onboarding & Post-Demo Cleanup Prompt */}
+      <OnboardingGuide
+        phase={tourPhase}
+        mode={tourMode}
+        stepIndex={tourStepIndex}
+        onChooseMode={(m) => handleStartTour(m)}
+        onSkip={handleSkipTour}
+        onStepChange={setTourStepIndex}
+        onFinishTour={handleFinishTour}
+        onCloseDemoAndClear={async () => {
+          setTourPhase('closed');
+          await handleClearDemo();
+        }}
+        onKeepDemo={() => {
+          demoOpenedForTourRef.current = false;
+          setTourPhase('closed');
+          toast.info('已为你保留演示视频，随时可在侧栏底部一键清空');
+        }}
+        onEnsureDemoCinema={handleEnsureDemoCinemaForTour}
+        onEnsureMainView={handleEnsureMainViewForTour}
       />
 
       {/* Native <dialog> + <input type="range"> 1-5 Star Rating & GitHub Star / Complaint Modal */}
@@ -1284,6 +1764,9 @@ export default function App() {
         feedback={feedbackStatus}
         onFeedbackUpdated={setFeedbackStatus}
       />
+
+      {/* Apple / HarmonyOS-Style Iridescent Dual-Pane Particle Coalesce & Dissolve Overlay (0% CPU when idle) */}
+      <CinemaParticleField ref={particleFieldRef} />
     </>
   );
 }

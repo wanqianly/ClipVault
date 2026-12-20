@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP } from './parser.mjs';
+import { buildShowcaseDemoItems } from './demo-showcase.mjs';
 
 export const DEFAULT_CONFIG = {
   platforms: ['douyin'],
-  scopes: ['favorite', 'like'], // favorite | like
+  scopes: ['favorite'], // favorite | like (默认仅收藏，避免随手赞广告污染，可在穿透策略或首次对话一键改为喜爱/都要)
+  scope_confirmed: false, // 首次接入前由 Agent 与主人确认平台与收藏/喜爱范围后置为 true
   initial_top_n: 15,
   incremental_only_after_init: true,
   initial_completed: false,
@@ -29,30 +31,6 @@ export const DEFAULT_CONFIG = {
     auto_prune: true, // 达到上限时自动清理最久未看且非标星/非重点博主的旧视频缓存
   },
 };
-
-function makeDemoFrameSvg(bgA, bgB, badge, ts, title, lines) {
-  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
-    <defs>
-      <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="${bgA}"/>
-        <stop offset="100%" stop-color="${bgB}"/>
-      </linearGradient>
-    </defs>
-    <rect width="640" height="360" fill="url(#g)"/>
-    <rect x="28" y="28" width="584" height="304" rx="16" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.2)" stroke-width="1.5"/>
-    <rect x="48" y="48" width="96" height="30" rx="15" fill="rgba(0,0,0,0.55)"/>
-    <text x="96" y="68" fill="#FFF" font-family="monospace" font-size="14" font-weight="700" text-anchor="middle">${esc(ts)}</text>
-    <rect x="460" y="48" width="132" height="30" rx="15" fill="rgba(255,255,255,0.18)"/>
-    <text x="526" y="68" fill="#FFF" font-family="sans-serif" font-size="12" font-weight="600" text-anchor="middle">${esc(badge)}</text>
-    <text x="52" y="138" fill="#FFF" font-family="sans-serif" font-size="24" font-weight="700">${esc(title)}</text>
-    <text x="52" y="186" fill="rgba(255,255,255,0.86)" font-family="monospace" font-size="15">${esc(lines[0] || '')}</text>
-    <text x="52" y="218" fill="rgba(255,255,255,0.82)" font-family="monospace" font-size="15">${esc(lines[1] || '')}</text>
-    <text x="52" y="250" fill="rgba(255,255,255,0.75)" font-family="monospace" font-size="14">${esc(lines[2] || '')}</text>
-    <text x="52" y="308" fill="rgba(255,255,255,0.45)" font-family="sans-serif" font-size="12">ClipVault 示例关键帧预览 · 真实穿透将展示原视频高清截帧</text>
-  </svg>`;
-  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
-}
 
 export function createDatabase(dbPath, configMirrorPath = '') {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -386,6 +364,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const next = {
       platforms: validPlatforms.length ? validPlatforms : ['douyin'],
       scopes: validScopes.length ? validScopes : ['favorite'],
+      scope_confirmed:
+        patch.scope_confirmed !== undefined
+          ? Boolean(patch.scope_confirmed)
+          : (Array.isArray(patch.scopes) || Array.isArray(patch.platforms) ? true : Boolean(cur.scope_confirmed)),
       initial_top_n: Math.max(1, Math.min(100, Number(patch.initial_top_n ?? cur.initial_top_n) || 15)),
       incremental_only_after_init: patch.incremental_only_after_init !== undefined
         ? Boolean(patch.incremental_only_after_init)
@@ -579,6 +561,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       INSERT OR IGNORE INTO user_state (video_key, status, starred, checklist_done_json, user_notes, custom_category, custom_tags_json, updated_at)
       VALUES (?, 'inbox', 0, '[]', '', '', '[]', ?)
     `);
+    const clearColdStmt = db.prepare('DELETE FROM cold_archive WHERE video_key = ?');
     const logStmt = db.prepare(`
       INSERT INTO import_logs (source, platform, total_parsed, inserted_count, updated_count, skipped_count, summary, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -615,6 +598,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             isDemo ? 1 : 0, source, now, now
           );
           ensureStateStmt.run(item.video_key, now);
+          if (!isDemo) clearColdStmt.run(item.video_key);
           inserted += 1;
           touchedIds.push(Number(info.lastInsertRowid));
         } else {
@@ -695,6 +679,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             touchedIds.push(ex.id);
           }
           ensureStateStmt.run(item.video_key, now);
+          if (!isDemo) clearColdStmt.run(item.video_key);
         }
       }
       if (!isDemo) {
@@ -1030,8 +1015,35 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   }
 
   function deleteItem(id) {
+    const existing = db.prepare('SELECT * FROM videos WHERE id = ?').get(Number(id));
+    if (!existing) return false;
     const ok = db.prepare('DELETE FROM videos WHERE id = ?').run(Number(id)).changes > 0;
-    if (ok) syncCatalogIndex();
+    if (ok) {
+      // Archive non-demo deleted video key so dismissed spam/ads never resurrect on next incremental sync
+      if (!existing.is_demo && existing.video_key) {
+        const vidFromKey = String(existing.video_key).includes(':')
+          ? String(existing.video_key).split(':').slice(1).join(':')
+          : '';
+        try {
+          archiveColdItems([
+            {
+              video_key: existing.video_key,
+              platform: existing.platform || 'douyin',
+              video_id: vidFromKey,
+              title: existing.title || '',
+              author: existing.author || '',
+              url: existing.url || '',
+              source_list: existing.source_list || '收藏',
+              digg_count: Number(existing.digg_count || 0),
+              comment_count: Number(existing.comment_count || 0),
+              value_score: Number(existing.value_score || 0),
+              published_at: existing.published_at || '',
+            },
+          ]);
+        } catch {}
+      }
+      syncCatalogIndex();
+    }
     return ok;
   }
 
@@ -1099,13 +1111,66 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       ? db.prepare('SELECT video_key, penetration_level FROM videos WHERE is_demo = 0 AND platform = ?').all(p)
       : db.prepare('SELECT video_key, penetration_level FROM videos WHERE is_demo = 0').all();
     const coldRows = p
-      ? db.prepare('SELECT video_key FROM cold_archive WHERE platform = ?').all(p)
-      : db.prepare('SELECT video_key FROM cold_archive').all();
+      ? db.prepare('SELECT video_key, source_list FROM cold_archive WHERE platform = ?').all(p)
+      : db.prepare('SELECT video_key, source_list FROM cold_archive').all();
+    const coldSources = new Map();
+    for (const r of coldRows) {
+      coldSources.set(r.video_key, r.source_list || '收藏');
+    }
     return {
       penetrated: new Set(penetratedRows.map((r) => r.video_key)),
       l1Failed: new Set(penetratedRows.filter((r) => r.penetration_level === 'L1').map((r) => r.video_key)),
       cold: new Set(coldRows.map((r) => r.video_key)),
+      coldSources,
     };
+  }
+
+  function findKnownVideoUrlsByAuthor(nickname, platform = 'douyin', limit = 3) {
+    const nick = String(nickname || '').trim();
+    if (!nick) return [];
+    const plat = String(platform || 'douyin').trim().toLowerCase();
+    const maxN = Math.max(1, Math.min(10, Number(limit) || 3));
+    const seen = new Set();
+    const out = [];
+
+    const vRows = db
+      .prepare("SELECT url FROM videos WHERE is_demo = 0 AND platform = ? AND lower(author) = lower(?) AND url != '' ORDER BY id DESC LIMIT ?")
+      .all(plat, nick, maxN * 2);
+    for (const r of vRows) {
+      const u = String(r.url || '').trim();
+      if (u && !seen.has(u)) {
+        seen.add(u);
+        out.push(u);
+        if (out.length >= maxN) return out;
+      }
+    }
+
+    const cRows = db
+      .prepare("SELECT url FROM cold_archive WHERE platform = ? AND lower(author) = lower(?) AND url != '' ORDER BY rowid DESC LIMIT ?")
+      .all(plat, nick, maxN * 2);
+    for (const r of cRows) {
+      const u = String(r.url || '').trim();
+      if (u && !seen.has(u)) {
+        seen.add(u);
+        out.push(u);
+        if (out.length >= maxN) return out;
+      }
+    }
+    return out;
+  }
+
+  function getHistoricalScopeCounts(platform = 'douyin') {
+    const plat = String(platform || 'douyin').trim().toLowerCase();
+    const favKeys = new Set();
+    const likeKeys = new Set();
+    const vRows = db.prepare('SELECT video_key, source_list FROM videos WHERE is_demo = 0 AND platform = ?').all(plat);
+    const cRows = db.prepare('SELECT video_key, source_list FROM cold_archive WHERE platform = ?').all(plat);
+    for (const r of [...vRows, ...cRows]) {
+      const src = String(r.source_list || '');
+      if (src === '收藏' || src === '赞+藏') favKeys.add(r.video_key);
+      if (src === '喜爱' || src === '赞+藏') likeKeys.add(r.video_key);
+    }
+    return { favorite: favKeys.size, like: likeKeys.size };
   }
 
   function archiveColdItems(items = []) {
@@ -1285,15 +1350,36 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       now
     );
     const newId = Number(info.lastInsertRowid);
-    // Mark already-penetrated videos from this creator as belonging to creator_zone too
+    // Sync creator_zone flag for matching videos of this followed creator
+    if (resolvedSec) {
+      db.prepare('UPDATE videos SET creator_zone = 1 WHERE author_sec_uid = ?').run(resolvedSec);
+    }
     if (resolvedNick) {
       db.prepare('UPDATE videos SET creator_zone = 1 WHERE lower(author) = lower(?)').run(resolvedNick);
     }
     return listFollowedCreators().find((c) => c.id === newId) || null;
   }
 
+  function reconcileCreatorZoneFlags() {
+    const activeCreators = db.prepare('SELECT sec_uid, nickname FROM followed_creators').all();
+    const secSet = new Set(activeCreators.map((c) => String(c.sec_uid || '').trim()).filter(Boolean));
+    const nickSet = new Set(activeCreators.map((c) => String(c.nickname || '').trim().toLowerCase()).filter(Boolean));
+    const flagged = db.prepare('SELECT id, author, author_sec_uid FROM videos WHERE creator_zone = 1').all();
+    const clearStmt = db.prepare('UPDATE videos SET creator_zone = 0 WHERE id = ?');
+    for (const row of flagged) {
+      const keep =
+        (row.author_sec_uid && secSet.has(String(row.author_sec_uid).trim())) ||
+        (row.author && nickSet.has(String(row.author).trim().toLowerCase()));
+      if (!keep) clearStmt.run(row.id);
+    }
+  }
+
   function removeFollowedCreator(id) {
-    return db.prepare('DELETE FROM followed_creators WHERE id = ?').run(Number(id)).changes > 0;
+    const deleted = db.prepare('DELETE FROM followed_creators WHERE id = ?').run(Number(id)).changes > 0;
+    if (deleted) {
+      reconcileCreatorZoneFlags();
+    }
+    return deleted;
   }
 
   function markCreatorSynced(id, initialCompleted = true) {
@@ -1306,16 +1392,17 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const creators = listFollowedCreators();
     const creatorId = Number(filters.creator_id || 0);
     const targetCreators = creatorId > 0 ? creators.filter((c) => c.id === creatorId) : creators;
+    if (targetCreators.length === 0) {
+      return { creators, items: [], total: 0 };
+    }
     const secSet = new Set(targetCreators.map((c) => c.sec_uid).filter(Boolean));
     const nickSet = new Set(targetCreators.map((c) => c.nickname.toLowerCase()).filter(Boolean));
 
-    const all = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash');
-    let items = all.filter((v) => {
-      if (creatorId > 0) {
-        return (v.author_sec_uid && secSet.has(v.author_sec_uid)) || (v.author && nickSet.has(v.author.toLowerCase()));
-      }
-      return (v.author_sec_uid && secSet.has(v.author_sec_uid)) || (v.author && nickSet.has(v.author.toLowerCase())) || v.creator_zone;
-    });
+    const all = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash' && !v.is_demo);
+    const items = all.filter((v) =>
+      (v.author_sec_uid && secSet.has(v.author_sec_uid)) ||
+      (v.author && nickSet.has(v.author.toLowerCase()))
+    );
 
     // 严格按「左边最新 -> 右边最老」时间轴倒序（published_at DESC, collected_at DESC, id DESC）
     items.sort((a, b) => {
@@ -1389,254 +1476,14 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     };
   }
 
-  function loadDemoData() {
-    const today = getBeijingDateString();
-    const d1 = getBeijingDateString(new Date(Date.now() - 1 * 86400_000));
-    const d2 = getBeijingDateString(new Date(Date.now() - 2 * 86400_000));
-    const d5 = getBeijingDateString(new Date(Date.now() - 5 * 86400_000));
-    const d9 = getBeijingDateString(new Date(Date.now() - 9 * 86400_000));
-
-    const demoFrames1 = [
-      {
-        timestamp: '00:24',
-        caption: '本地转写与云端限流耗时对比表',
-        src: makeDemoFrameSvg('#0B4F52', '#122E38', '关键帧 #1', '00:24', '离线 Whisper 速度实测', ['本地 GPU 5分钟视频 -> 18 秒完成', '隐私音频不出本机 · 无时长上限', '开启 VAD 过滤彻底消除重复幻觉']),
-      },
-      {
-        timestamp: '01:15',
-        caption: '关键参数配置界面（vad_filter=True）',
-        src: makeDemoFrameSvg('#113F58', '#1A2438', '关键帧 #2', '01:15', '核心命令行参数演示', ['model = WhisperModel("large-v3-turbo")', 'segments, _ = model.transcribe(wav,', '    vad_filter=True, beam_size=5)']),
-      },
-      {
-        timestamp: '02:38',
-        caption: '时间码字幕 + 关键帧拼图合成结果',
-        src: makeDemoFrameSvg('#2D3A4F', '#141B29', '关键帧 #3', '02:38', 'AI 多模态宫格拼图输出', ['4-12 张高信息密度帧自动去重', '单张 Contact Sheet 省 80% 视觉 Token', '任何看图模型即可达到 L4 全息穿透']),
-      },
-    ];
-
-    const demoFrames3 = [
-      {
-        timestamp: '01:40',
-        caption: '液态玻璃光学折射层与正文层分离示意图',
-        src: makeDemoFrameSvg('#4B2852', '#1C2747', '关键帧 #1', '01:40', 'Apple Liquid Glass 分层规范', ['Chrome 导航层：blur(24px) + 顶部白边', 'Content 内容层：高不透明度纯净表面', '守住 WCAG AAA 正文清晰度底线']),
-      },
-      {
-        timestamp: '05:12',
-        caption: '深色模式矿物徽章反白对比度校验',
-        src: makeDemoFrameSvg('#2B365C', '#121626', '关键帧 #2', '05:12', '无障碍对比度自动检测', ['高亮矿物色徽章配深黑字 #080B14', '支持 prefers-reduced-transparency', '支持 prefers-reduced-motion']),
-      },
-    ];
-
-    const demoItems = [
-      {
-        video_key: computeVideoKey('douyin', 'https://www.douyin.com/video/7900000000000000001', '工具实验室', '本地零配置 Whisper 语音转字幕与关键帧穿透'),
-        platform: 'douyin',
-        title: '【示例】本地零配置 Whisper 语音转字幕与关键帧穿透',
-        url: 'https://www.douyin.com/video/7900000000000000001',
-        author: '工具实验室',
-        published_at: d5,
-        collected_at: today,
-        duration: '03:18',
-        cover_url: '',
-        source_list: '赞+藏',
-        digg_count: 18400,
-        comment_count: 620,
-        category: 'AI工具',
-        content_type: '实操步骤',
-        tags: ['语音转写', '关键帧', '效率'],
-        rating: 5,
-        ad_flag: '无',
-        penetration_level: 'L4',
-        penetration_note: '音画双全：提取完整逐字稿 + 3 张高价值关键帧',
-        value_score: 96,
-        keyframes: demoFrames1,
-        contact_sheet_path: demoFrames1[2].src,
-        tldr: '用 faster-whisper + 场景关键帧去重，让任意支持看图的普通 Agent 也能无损看懂视频里的代码与 PPT。',
-        key_points: [
-          '[00:24] 相比在线转写免排队无时长限制，隐私音频不出本机',
-          '[01:15] 开启 vad_filter=True 可显著减少背景音乐引起的重复幻觉',
-          '[02:38] 场景切屏抽帧并拼成时间码宫格图，省 80% 视觉 Token 且信息不丢',
-        ],
-        steps: [
-          '确认本机已安装 Python 3.12 与 FFmpeg',
-          '运行场景切分与清晰度/相似度去重抽取 4~12 张关键帧',
-          '运行 faster-whisper 产出带 [MM:SS] 时间码逐字稿',
-          '把关键帧拼图 + 逐字稿喂给多模态 Agent 自动入库 ClipVault',
-        ],
-        resources: ['faster-whisper (GitHub)', 'FFmpeg', 'video-frames-skill'],
-        extra_notes: '显式【示例】数据，点开右侧抽屉可体验 L4 关键帧画廊与大图预览，随时可一键清空。',
-        transcript: '[00:00] 今天分享一套彻底脱离云端限时的本地音视频穿透工作流...\n[01:15] 最关键的一行参数是开启 vad_filter=True，能直接切掉静音段防止模型循环复读。',
-        raw_text: '示例条目（is_demo=1）',
-      },
-      {
-        video_key: computeVideoKey('douyin', 'https://www.douyin.com/video/7900000000000000002', '商业产品观察', '小微工具如何用“互动计算器”替代 PDF 实现 3 倍转化'),
-        platform: 'douyin',
-        title: '【示例】小微工具如何用“互动计算器”替代 PDF 实现 3 倍转化',
-        url: 'https://www.douyin.com/video/7900000000000000002',
-        author: '商业产品观察',
-        published_at: d5,
-        collected_at: d1,
-        duration: '04:42',
-        cover_url: '',
-        source_list: '收藏',
-        digg_count: 42300,
-        comment_count: 1390,
-        category: '商业变现',
-        content_type: '案例拆解',
-        tags: ['小微产品', '引流钩子', '变现'],
-        rating: 5,
-        ad_flag: '无',
-        penetration_level: 'L3',
-        penetration_note: '纯口播深度拆解：已提取完整逐字稿（画面无新增板书）',
-        value_score: 91,
-        keyframes: [],
-        contact_sheet_path: '',
-        tldr: '把枯燥图文资料做成免费单页互动工具，自然完播率与精准咨询转化率提升 3 倍。',
-        key_points: [
-          '[00:18] 前 15 秒直接放真实交互操作录屏，完播率远高于纯口播讲概念',
-          '[02:10] 免费层给足 80% 可用结果，批量导出与定制工作流作为低门槛交付项',
-          '[03:50] 评论区置顶高频实测问答，比硬广更能过滤高意向需求',
-        ],
-        steps: [],
-        resources: ['单页互动钩子模板', '评论区需求筛选清单'],
-        extra_notes: '示例条目：演示 L3 音文穿透等级与商业变现赭石矿物色。',
-        transcript: '[00:18] 为什么现在发 PDF 资料包转化越来越低？因为用户根本懒得下载打开...',
-        raw_text: '示例条目（is_demo=1）',
-      },
-      {
-        video_key: computeVideoKey('bilibili', 'https://www.bilibili.com/video/BV1demo000001', '界面设计研习社', 'Apple 液态玻璃材质的克制用法：绝不牺牲阅读清晰度'),
-        platform: 'bilibili',
-        title: '【示例】Apple 液态玻璃材质的克制用法：绝不牺牲阅读清晰度',
-        url: 'https://www.bilibili.com/video/BV1demo000001',
-        author: '界面设计研习社',
-        published_at: d2,
-        collected_at: d2,
-        duration: '11:26',
-        cover_url: '',
-        source_list: '收藏',
-        digg_count: 31500,
-        comment_count: 890,
-        category: '设计灵感',
-        content_type: '清单避坑',
-        tags: ['液态玻璃', 'UI审美', '设计系统'],
-        rating: 5,
-        ad_flag: '无',
-        penetration_level: 'L4',
-        penetration_note: '音画双全：提取完整逐字稿 + 2 张设计规范关键帧',
-        value_score: 93,
-        keyframes: demoFrames3,
-        contact_sheet_path: demoFrames3[0].src,
-        tldr: '液态玻璃只用在导航与悬浮控件层，正文阅读区必须与装饰层隔离以守住对比度底线。',
-        key_points: [
-          '[01:40] 顶栏与滑块用 blur(24px) + 1px 顶部折射白边营造立体通透感',
-          '[05:12] 正文卡片保持高不透明度纯净表面，确保长文阅读眼睛不累',
-          '[08:50] 同步支持 prefers-reduced-transparency 与 prefers-reduced-motion 无障碍回退',
-        ],
-        steps: [],
-        resources: ['Apple HIG Liquid Glass', 'shadcn/ui + Motion Primitives'],
-        extra_notes: '示例条目（B站来源）：演示跨平台筛选与 L4 视觉关键帧查看。',
-        transcript: '[01:40] 很多设计师把液态玻璃套在所有卡片上，结果正文文字发灰发糊...',
-        raw_text: '示例条目（is_demo=1）',
-      },
-      {
-        video_key: computeVideoKey('xiaohongshu', 'https://www.xiaohongshu.com/explore/660000000000000000000004', '论文精读笔记', '研究生文献精读三遍法：15 分钟吃透顶会核心贡献'),
-        platform: 'xiaohongshu',
-        title: '【示例】研究生文献精读三遍法：15 分钟吃透顶会核心贡献',
-        url: 'https://www.xiaohongshu.com/explore/660000000000000000000004',
-        author: '论文精读笔记',
-        published_at: d9,
-        collected_at: d5,
-        duration: '02:15',
-        cover_url: '',
-        source_list: '喜爱',
-        digg_count: 12900,
-        comment_count: 340,
-        category: '学习科研',
-        content_type: '实操步骤',
-        tags: ['论文阅读', '效率', '学习方法'],
-        rating: 4,
-        ad_flag: '无',
-        penetration_level: 'L2',
-        penetration_note: '无口播纯图文演示：通过 3 张画面关键帧视觉穿透',
-        value_score: 84,
-        keyframes: [demoFrames3[1]],
-        contact_sheet_path: '',
-        tldr: '按“标题图注 → 问题与实验对比 → 方法细节”三遍推进，先判值不值得深读再投入时间。',
-        key_points: [
-          '[00:20] 第一遍只看 Abstract、Conclusion 与 Figure 1/Table 1，5 分钟定生死',
-          '[01:10] 第二遍专抓 Baseline 对比和消融实验，看清真实增益来自哪一处',
-        ],
-        steps: [
-          '通读摘要、结论与主结构图，用一句话写下核心创新',
-          '检查实验主表与消融表，标出可复现前提与局限',
-          '仅对高价值论文展开精读公式与代码复现',
-        ],
-        resources: ['Three-Pass Paper Reading Method'],
-        extra_notes: '示例条目（小红书来源）：演示 L2 视觉穿透等级。',
-        transcript: '',
-        raw_text: '示例条目（is_demo=1）',
-      },
-      {
-        video_key: computeVideoKey('douyin', 'https://www.douyin.com/video/7900000000000000005', '工具实验室', '让收藏彻底不吃灰：把视频总结接入自动定时流水线'),
-        platform: 'douyin',
-        title: '【示例】让收藏彻底不吃灰：把视频总结接入自动定时流水线',
-        url: 'https://www.douyin.com/video/7900000000000000005',
-        author: '工具实验室',
-        published_at: d9,
-        collected_at: d9,
-        duration: '05:05',
-        cover_url: '',
-        source_list: '喜爱',
-        digg_count: 25100,
-        comment_count: 840,
-        category: '观点认知',
-        content_type: '观点金句',
-        tags: ['效率', '自动化', '知识管理'],
-        rating: 4,
-        ad_flag: '无',
-        penetration_level: 'L1',
-        penetration_note: '原视频已设私密无法拉流：诚实降级为 L1 标题文案穿透',
-        value_score: 76,
-        keyframes: [],
-        contact_sheet_path: '',
-        tldr: '凡是需要人肉复制粘贴的收集系统平均活不过 14 天，必须做到一次登录、每晚 23:00 定时自动穿透。',
-        key_points: [
-          '[00:40] 人只负责看精华、勾待办和做决策，采集与清洗全部交给定时 Agent',
-          '[02:20] 区分“待检阅收件箱”与“待实操行动队列”，每天 5 分钟清完最有效',
-        ],
-        steps: [],
-        resources: ['ClipVault 开源知识工作台'],
-        extra_notes: '示例条目：演示原视频失效时的诚实 L1 降级标记，绝不冒充已看全片。',
-        transcript: '',
-        raw_text: '示例条目（is_demo=1）',
-      },
-    ];
-
-    const res = importItems(demoItems, 'demo', '载入 5 条含 L1-L4 等级与关键帧的示例卡片', 1);
-    const hasDemoRun = db.prepare('SELECT id FROM penetration_runs WHERE is_demo = 1 LIMIT 1').get();
-    if (!hasDemoRun) {
-      recordPenetrationRun(
-        {
-          mode: 'initial_top15',
-          platforms: ['douyin', 'bilibili', 'xiaohongshu'],
-          scopes: ['favorite', 'like'],
-          status: 'success',
-          scanned_count: 128,
-          target_count: 5,
-          success_count: 5,
-          failed_count: 0,
-          skipped_count: 123,
-          l4_count: 2,
-          l3_count: 1,
-          l2_count: 1,
-          l1_count: 1,
-          duration_sec: 74,
-          summary: '【示例战报】从 128 条历史目录中优选高价值条目完成穿透（清空示例时自动一并清除）',
-        },
-        1
-      );
-    }
-    return res;
+  function loadDemoData(appRoot) {
+    // Clear any legacy SVG demo items first so only the clean real-video showcase demo appears
+    db.prepare("DELETE FROM videos WHERE is_demo = 1 AND video_key != 'demo:clipvault-2.0-showcase'").run();
+    const demoItems = buildShowcaseDemoItems(appRoot);
+    const res = importItems(demoItems, 'demo', '载入内置 ClipVault 2.0 实机口播演示视频（体验后可一键关闭移除）', 1);
+    const demoItemId = res.touched_ids?.[0] ?? null;
+    const demoItem = demoItemId ? getItemById(demoItemId) : null;
+    return { ...res, demo_item_id: demoItemId, demo_item: demoItem };
   }
 
   function clearDemoData() {
@@ -1650,6 +1497,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   getStyleMemory();
   if (!fs.existsSync(catalogIndexPath)) syncCatalogIndex();
 
+  let isClosed = false;
   return {
     db,
     getConfig,
@@ -1665,6 +1513,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     catalogIndexPath,
     styleMemoryMirrorPath,
     getKnownVideoKeys,
+    findKnownVideoUrlsByAuthor,
+    getHistoricalScopeCounts,
     archiveColdItems,
     getColdArchiveCount,
     updatePlatformAccount,
@@ -1687,6 +1537,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     getStats,
     loadDemoData,
     clearDemoData,
-    close: () => db.close(),
+    close: () => {
+      if (!isClosed) {
+        isClosed = true;
+        db.close();
+      }
+    },
   };
 }

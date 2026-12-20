@@ -54,10 +54,10 @@ export function CommandPalette({
             </Dialog.Overlay>
             <Dialog.Content asChild aria-describedby={undefined}>
               <motion.div
-                initial={{ opacity: 0, scale: 0.96, y: -12 }}
+                initial={{ opacity: 0, scale: 0.94, y: -14 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: -12 }}
-                transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                exit={{ opacity: 0, scale: 0.96, y: -10 }}
+                transition={{ type: 'spring', stiffness: 430, damping: 25, mass: 0.78 }}
                 className="cv-chrome fixed left-1/2 top-[15vh] z-50 w-[min(600px,92vw)] -translate-x-1/2 rounded-[16px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <Dialog.Title className="sr-only">全局命令与快速检索面板</Dialog.Title>

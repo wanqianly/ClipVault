@@ -160,10 +160,10 @@ export function PlatformHubModal({
             </Dialog.Overlay>
             <Dialog.Content asChild aria-describedby={undefined}>
               <motion.div
-                initial={{ opacity: 0, scale: 0.96, y: 12 }}
+                initial={{ opacity: 0, scale: 0.94, y: 16 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: 12 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                exit={{ opacity: 0, scale: 0.96, y: 10 }}
+                transition={{ type: 'spring', stiffness: 400, damping: 24, mass: 0.8 }}
                 className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(800px,95vw)] max-h-[88dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">

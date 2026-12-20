@@ -7,19 +7,25 @@ import {
   BookOpen,
   Check,
   Copy,
+  Download,
   ExternalLink,
   Film,
   FolderOpen,
+  Gauge,
   HardDrive,
+  Heart,
   Info,
   MessageSquareHeart,
   Palette,
+  Play,
   Plus,
   RefreshCw,
   Sparkles,
   Star,
   Trash2,
+  Wind,
   X,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -31,8 +37,9 @@ import {
   type StyleMemory,
   type UpdateCheckResult,
 } from '@/lib/api';
-import { cn, copyToClipboard, type ThemeId } from '@/lib/utils';
+import { cn, copyToClipboard, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
+import type { ParticleRect } from './CinemaParticleField';
 
 interface DesktopBridge {
   isDesktop?: boolean;
@@ -49,6 +56,9 @@ interface SettingsModalProps {
   onOpenChange: (open: boolean) => void;
   theme: ThemeId;
   onThemeChange: (t: ThemeId) => void;
+  fxMode: VisualEffectsMode;
+  onFxModeChange: (m: VisualEffectsMode) => void;
+  onPreviewParticles?: (rect?: ParticleRect | null) => void;
   config: AppConfig | null;
   storage: StorageStatus | null;
   onSaveConfig: (next: AppConfig) => Promise<void>;
@@ -58,6 +68,8 @@ interface SettingsModalProps {
   onCheckUpdate?: (force?: boolean) => Promise<UpdateCheckResult | null>;
   feedbackStatus?: FeedbackStatus | null;
   onOpenStarDialog?: () => void;
+  onStartTour?: (mode: 'brief' | 'detailed') => void;
+  onLaunchDemoVideo?: () => void;
 }
 
 const THEMES: Array<{
@@ -86,12 +98,51 @@ const THEMES: Array<{
   },
 ];
 
+const FX_MODES: Array<{
+  id: VisualEffectsMode;
+  name: string;
+  badge: string;
+  subtitle: string;
+  icon: 'zap' | 'wind' | 'sparkles';
+}> = [
+  {
+    id: 'basic',
+    name: '普通效果',
+    badge: '快速 · 低负载',
+    subtitle: '关闭透明模糊、背景光波与弹簧动画，响应最快，电脑资源紧张时丝毫不卡。',
+    icon: 'zap',
+  },
+  {
+    id: 'smooth',
+    name: '流畅效果',
+    badge: '均衡 · 推荐',
+    subtitle: '保留柔和 Q 弹手感、玻璃顶栏与 120Hz 博主堆叠滑轨，兼顾高级感与流畅度。',
+    icon: 'wind',
+  },
+  {
+    id: 'particle',
+    name: '粒子特效',
+    badge: '最高 · 聚散视效',
+    subtitle: '点开双栏放映室彩色粒子聚拢合成、关闭彩色粒子消散飘离（苹果 / 华为风）+ 完整棱镜光波。',
+    icon: 'sparkles',
+  },
+];
+
+function formatAssetMb(bytes?: number): string {
+  const n = Number(bytes || 0);
+  if (!n || n <= 0) return '';
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
 export function SettingsModal({
   open,
   defaultTab = 'appearance',
   onOpenChange,
   theme,
   onThemeChange,
+  fxMode,
+  onFxModeChange,
+  onPreviewParticles,
   config,
   storage,
   onSaveConfig,
@@ -101,17 +152,20 @@ export function SettingsModal({
   onCheckUpdate,
   feedbackStatus,
   onOpenStarDialog,
+  onStartTour,
+  onLaunchDemoVideo,
 }: SettingsModalProps) {
   const [tab, setTab] = React.useState<'appearance' | 'storage' | 'guide' | 'memory' | 'about'>(defaultTab);
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('2.1.0');
+  const [appVersion, setAppVersion] = React.useState('2.2.0');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
   const [checkingUpdate, setCheckingUpdate] = React.useState(false);
   const [customLimitInput, setCustomLimitInput] = React.useState('10');
+  const modalShellRef = React.useRef<HTMLDivElement | null>(null);
 
   const desktop = (window as unknown as { clipvaultDesktop?: DesktopBridge }).clipvaultDesktop;
   const isDesktop = Boolean(desktop?.isDesktop);
@@ -288,10 +342,11 @@ export function SettingsModal({
             </Dialog.Overlay>
             <Dialog.Content asChild aria-describedby={undefined}>
               <motion.div
-                initial={{ opacity: 0, scale: 0.96, y: 12 }}
+                ref={modalShellRef}
+                initial={{ opacity: 0, scale: 0.94, y: 16 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: 12 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                exit={{ opacity: 0, scale: 0.96, y: 10 }}
+                transition={{ type: 'spring', stiffness: 400, damping: 24, mass: 0.8 }}
                 className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(760px,94vw)] max-h-[86dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">
@@ -375,6 +430,79 @@ export function SettingsModal({
                                 <div className="font-semibold text-[13.5px] text-[var(--cv-ink)]">{item.name}</div>
                                 <div className="text-[11.5px] text-[var(--cv-ink-muted)] mt-0.5 leading-relaxed">
                                   {item.subtitle}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    <section className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0 inline-flex items-center gap-1.5">
+                          <Gauge className="w-3.5 h-3.5" />
+                          <span>动效与视效档位（按电脑负载随时切换）</span>
+                        </h3>
+                        {onPreviewParticles && (
+                          <Button
+                            size="sm"
+                            variant="subtle"
+                            onClick={() => {
+                              const r = modalShellRef.current?.getBoundingClientRect();
+                              onPreviewParticles(
+                                r ? { left: r.left, top: r.top, width: r.width, height: r.height } : null
+                              );
+                            }}
+                            title="预览双栏放映室的彩色粒子聚拢与消散特效"
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-pink-500" />
+                            <span>预览粒子聚散</span>
+                          </Button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {FX_MODES.map((opt) => {
+                          const active = fxMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-fx-option={opt.id}
+                              onClick={() => onFxModeChange(opt.id)}
+                              className={cn(
+                                'p-3.5 rounded-[12px] border text-left transition-all cursor-pointer space-y-2',
+                                active
+                                  ? 'border-[var(--cv-accent)] bg-[var(--cv-accent-soft)]/45 shadow-xs'
+                                  : 'border-[var(--cv-border)] bg-[var(--cv-inset)] hover:border-[var(--cv-border-strong)]'
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={cn(
+                                    'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold',
+                                    opt.id === 'particle'
+                                      ? 'bg-pink-500/15 text-pink-600 dark:text-pink-300'
+                                      : opt.id === 'smooth'
+                                        ? 'bg-[var(--cv-accent-soft)] text-[var(--cv-accent)]'
+                                        : 'bg-[var(--cv-done-soft)] text-[var(--cv-done)]'
+                                  )}
+                                >
+                                  {opt.icon === 'zap' && <Zap className="w-3 h-3" />}
+                                  {opt.icon === 'wind' && <Wind className="w-3 h-3" />}
+                                  {opt.icon === 'sparkles' && <Sparkles className="w-3 h-3" />}
+                                  <span>{opt.badge}</span>
+                                </span>
+                                {active && (
+                                  <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--cv-accent)] shrink-0">
+                                    <Check className="w-3.5 h-3.5" /> 当前
+                                  </span>
+                                )}
+                              </div>
+                              <div>
+                                <div className="font-semibold text-[13.5px] text-[var(--cv-ink)]">{opt.name}</div>
+                                <div className="text-[11.5px] text-[var(--cv-ink-muted)] mt-0.5 leading-relaxed">
+                                  {opt.subtitle}
                                 </div>
                               </div>
                             </button>
@@ -679,6 +807,61 @@ export function SettingsModal({
 
                   {/* TAB 3: User Guide */}
                   <Tabs.Content value="guide" className="cv-scroller flex-1 overflow-y-auto p-5 space-y-4 outline-none">
+                    {/* Interactive Pink-Heart Spotlight Onboarding & Built-in 2.0 Demo Launcher */}
+                    {(onStartTour || onLaunchDemoVideo) && (
+                      <section className="p-4 rounded-[14px] border border-pink-400/35 bg-gradient-to-r from-pink-500/[0.06] via-[var(--cv-inset)] to-sky-500/[0.05] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--cv-ink)]">
+                            <Heart className="w-4 h-4 text-pink-500 fill-pink-500/70" />
+                            <span>交互式新手引导 & 实机 2.0 演示视频</span>
+                          </div>
+                          <p className="m-0 text-[11.5px] text-[var(--cv-ink-2)] leading-relaxed">
+                            随时重温灰雾粉边爱心聚焦引导，或直接点开内置 1 分钟中文口播演示片体验双栏放映室（体验后可一键移除）。
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                          {onStartTour && (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                onClick={() => {
+                                  onOpenChange(false);
+                                  window.setTimeout(() => onStartTour('brief'), 120);
+                                }}
+                              >
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>简短引导</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="subtle"
+                                onClick={() => {
+                                  onOpenChange(false);
+                                  window.setTimeout(() => onStartTour('detailed'), 120);
+                                }}
+                              >
+                                <span>详细引导</span>
+                              </Button>
+                            </>
+                          )}
+                          {onLaunchDemoVideo && (
+                            <Button
+                              size="sm"
+                              variant="subtle"
+                              onClick={() => {
+                                onOpenChange(false);
+                                window.setTimeout(() => onLaunchDemoVideo(), 120);
+                              }}
+                            >
+                              <Play className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
+                              <span>看演示视频</span>
+                            </Button>
+                          )}
+                        </div>
+                      </section>
+                    )}
+
                     <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       {[
                         {
@@ -720,7 +903,7 @@ export function SettingsModal({
                               一键教会你的 Agent 干活（发给豆包 / Claude / Codex / OpenClaw 等）
                             </h3>
                             <p className="text-[11.5px] text-[var(--cv-ink-2)] m-0 mt-0.5">
-                              已内置 2.1 分批强制注入（每批 3 条 + 服务端硬质检防偷懒）：新视频必可播、带 [MM:SS] 同步时间码、评论热评、重点博主 1 年 15 精品+48h 新作与存储守护。
+                              已内置 2.2 分批强制注入（每批 3 条 + 服务端硬质检防偷懒）：默认仅扫收藏并先确认范围、新视频必可播、带 [MM:SS] 同步时间码、评论热评、重点博主免贴链接自动搜人（1 年 15 精品+48h 新作）与存储守护。
                             </p>
                           </div>
                           <Button
@@ -729,11 +912,11 @@ export function SettingsModal({
                             className="shrink-0"
                             onClick={async () => {
                               await copyToClipboard(integration.agent_prompt);
-                              toast.success('已复制 ClipVault 2.1 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
+                              toast.success('已复制 ClipVault 2.2 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
                             }}
                           >
                             <Copy className="w-3.5 h-3.5" />
-                            <span>一键复制 2.1 指令</span>
+                            <span>一键复制 2.2 指令</span>
                           </Button>
                         </div>
                         <pre className="m-0 p-2.5 max-h-[112px] overflow-y-auto cv-scroller rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink-2)]">
@@ -773,7 +956,7 @@ export function SettingsModal({
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault 2.1 MCP 配置 JSON');
+                            toast.success('已复制 ClipVault 2.2 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />
@@ -962,8 +1145,33 @@ export function SettingsModal({
                       </div>
 
                       {updateInfo?.has_update && updateInfo.release_notes && (
-                        <div className="p-3 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink-2)] max-h-[110px] overflow-y-auto cv-scroller whitespace-pre-wrap leading-relaxed">
+                        <div className="p-3 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink-2)] max-h-[140px] overflow-y-auto cv-scroller whitespace-pre-wrap leading-relaxed">
                           {updateInfo.release_notes}
+                        </div>
+                      )}
+
+                      {updateInfo?.has_update && Array.isArray(updateInfo.assets) && updateInfo.assets.length > 0 && (
+                        <div className="flex items-center gap-2 flex-wrap pt-0.5">
+                          <span className="text-[11.5px] font-medium text-[var(--cv-ink-muted)]">直链安装包：</span>
+                          {updateInfo.assets.map((asset) => {
+                            const isSetup = /setup/i.test(asset.name);
+                            const isPortable = /portable/i.test(asset.name);
+                            const sizeText = formatAssetMb(asset.size);
+                            return (
+                              <Button
+                                key={asset.name}
+                                size="sm"
+                                variant={isSetup ? 'primary' : 'subtle'}
+                                onClick={() => openExternal(asset.url)}
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>
+                                  {isSetup ? '标准安装版 Setup' : isPortable ? '绿色便携版 Portable' : asset.name}
+                                  {sizeText ? ` (${sizeText})` : ''}
+                                </span>
+                              </Button>
+                            );
+                          })}
                         </div>
                       )}
                     </section>

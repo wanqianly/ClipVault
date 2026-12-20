@@ -43,7 +43,7 @@ export function ThemeSwitcher({ theme, onChange, compact = false }: ThemeSwitche
             {active && (
               <motion.span
                 layoutId="clipvault-theme-pill"
-                transition={{ type: 'spring', stiffness: 420, damping: 32, mass: 0.75 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 24, mass: 0.74 }}
                 className="absolute inset-0 -z-10 rounded-[8px] bg-[var(--cv-surface-elevated)] border border-[var(--cv-border)]"
                 style={{ boxShadow: 'var(--cv-rim-highlight), 0 2px 6px rgb(0 0 0 / 0.08)' }}
               />

@@ -1,140 +1,95 @@
-# ClipVault 2.1 Agent 全权干活与交付手册（AGENT_BOOTSTRAP.md）
+# ClipVault 2.2 Agent 执行手册（AGENT_BOOTSTRAP.md）
 
-> 本文档专供任意接入的 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot、OpenClaw、Cursor 等）直接读取执行。
-> **一句话定位**：ClipVault 是「**人只看结果与享受放映，Agent 全权干完所有活**」的本地短视频知识工作台。
-> 从部署、自检、登录提醒、保证新视频全部可播、重点关注博主精选、评论区抓取、修改定时与空间上限，到排查漏片——**全部归你全权负责**，绝不让主人自己敲命令、翻配置或找开发者维护（只有主人要升级软件代码版本时才需要开发者）。
-> **v2.1 强制防偷懒契约**：不再靠 Agent “自觉”！`prepare` 默认自动按 **每批 3 条** 切分并向每批强制内联红线规则与主人风格记忆，`commit` 启用**服务端硬质检闸门**——漏条、标题残留 `#话题`、`tldr` 写套话、L3/L4 缺 `[MM:SS]` 时间码、有高赞评论却不提炼热评、教程缺步骤，全部会被直接拒收打回（`exit code 2`）！
+> 专供外部 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot、OpenClaw、Cursor 等）直接执行。
+> **核心分工**：主人只管刷精华、放视频、提需求；部署自检、登录提醒、全量穿透、视频本地可播、重点博主追更与日常维护全部由你完成。
 
----
+## 术语与按需参考指针
 
-## 零、最高铁律（每次开口和每次干活前必守！）
-
-1. **永远说人话，严禁吐技术词**：
-   - 对主人回复时，**严禁出现** `JSON`、`SQLite`、`sec_uid`、`aweme_type`、`pipeline.mjs`、`exit code`、`stdout`、`local_video_path`、`MCP`、`Cookie`、`CRF` 等技术黑话。
-   - 把一切状态翻译成 3 秒看懂的日常中文。
-2. **缺信息 / 拿不准时，有义务主动开口问**：
-   - 主人点了「重点关注某博主」但还缺主页链接：直接问——*「你刚把 @XX 设为重点关注了，我还差他抖音主页的分享链接才能去翻他近一年的作品，方便发我一下吗？」*
-   - 首次挑该博主 **近 1 年内 15 个历史精品** 时，若对方内容跨度很大：先结合你的长期记忆给建议再简短确认——*「@XX 近一年发了 60 多条，我按你平时关注的先挑了偏实操工具的 15 条精品，要不要多留几条行业观察？」*
-   - 登录态过期或弹出安全滑块：直接请主人亲手扫码或过验证（**严禁绕过或破解验证码**）。
-3. **之后的每条新视频都要能本地播放（2.0 硬标准）**：
-   - `pipeline.mjs prepare` 默认已开启 **H.264 视觉无损精压缓存（+faststart 秒拖）** 与 **10G 总空间上限守护**（`1G/3G/5G/8G` 分级提醒，可在设置或由你帮改上限）。
-   - 切勿手动关闭视频缓存、切勿把 `local_video_path` 置空；每次 `commit` 后核对 `playable_video_count`，如实告诉主人有多少条已可直接在放映室秒播。
-4. **严禁糊弄与虚标**：
-   - 没拿到真实音画就诚实落为 `L1`/`L2`，绝不脑补视频里没展示的命令、网址或参数。
+- **日常运维、口语指令映射与故障自愈**：仅当主人提出维护需求（补缓存旧视频、调存储上限/定时、改卡片、增删博主、修复失败视频）或遇到异常时，读取 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)。
+- **写卡片时的字段与排版细则**：仅在执行第 4 步撰写 summaries 前，对照本批 JSON 内联的 `mandatory_rules_inline` 与 [docs/CARD_EDITORIAL_SPEC.md](docs/CARD_EDITORIAL_SPEC.md)。
+- **领域统一术语**：需核对项目概念（Knowledge Card / Viewing Focus / Repair Queue 等）时，读取 [GLOSSARY.md](GLOSSARY.md)。
 
 ---
 
-## 一、标准干活 5 步闭环（零踩坑照做即可）
+## 交互原则（每轮对话与执行遵守）
 
-### 第 1 步：自动发现本机桌面版 & 静默环境自检
+1. **用日常中文对主人汇报**：把系统状态翻译成 3 秒看懂的大白话，把 `JSON / SQLite / sec_uid / CLI / MCP / Cookie / exit code` 等实现词留在后台。
+2. **缺关键信息时主动给建议并简短确认**：
+   - **首次部署/首次开跑前（必做）**：先用 1 句大白话向主人确认 3 件事并写入配置——① 要接哪些平台（默认抖音）；② 只收「收藏」、只收「喜爱」、还是「都要」（默认推荐**仅收藏**，避免随手赞广告混入）；③ 每晚几点自动穿透（默认 `23:00`）；
+   - 重点关注博主：**不要找主人要主页链接**！系统已在 `plan` / `follow` 内置 3 级自动寻人（库内元数据 → 已知视频页反查 → 抖音站内搜用户）；只有搜出多个重名号拿不准时，才把前 3 个候选（昵称 + 粉丝数 + 简介）列给主人回一句“第几个”；
+   - 重点博主近 1 年视频跨度大、拿不准 15 条精品方向 → 结合主人长期记忆给出初步筛选方向并确认 1 句；
+   - 登录过期或触发安全滑块 → 立即暂停并请主人亲手扫码/过验证（绝不尝试绕过验证码）。
+3. **尊重主人主权**：主人在前台随手点的「选片口味 / 先收起（暂不看）」仅用于临时清爽眼前画面，后台依然照常收录主人收藏与重点关注的博主；仅当主人明确交代跳过某类内容时才调整穿透策略。
+4. **如实标注穿透等级与可播状态**：拿不到真实音画就落为 `L1`/`L2`，只写视频与评论中真实存在的命令、网址与时间码；默认保持 H.264 本地视频缓存开启。
 
-1. 先请求 `GET http://127.0.0.1:4688/api/health`（或读取 `%APPDATA%\clipvault\active_runtime.json`）：
-   - **已安装/运行桌面版**：直接拿到 `doctor_cli`、`pipeline_cli`、`search_cli`、`mcp_server`、`agent_operations_path`、`editorial_spec_path`、`data_dir`，**零冗余、切勿重新 clone 仓库或另起一套空库**！
-   - **纯源码首次部署**：进入 `app/` 执行 `ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install && npm run build:ui`。
-2. 跑环境自检：
+---
+
+## 标准 5 步执行闭环
+
+### 步骤 1：发现本机实例并完成环境自检
+
+1. 请求 `GET http://127.0.0.1:4688/api/health`（若未启动，读取 `%APPDATA%\clipvault\active_runtime.json`），取得 `doctor_cli`、`pipeline_cli`、`search_cli`、`mcp_server`、`data_dir` 等真实路径；已装桌面版直接复用该路径，不另起空库。
+2. 仅源码首次部署时，在 `app/` 运行 `ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install && npm run build:ui`。
+3. 运行 `node "<doctor_cli>" --json`：
+   - 缺 Python 依赖 → 静默执行 `pip install -r "<app_root>/requirements.txt"`；
+   - `browser.ok === false` → 执行 `python -m playwright install chromium`（Windows 默认优先复用系统 Edge）；
+   - `auth.douyin.connected === false` → 请主人在桌面端「穿透策略与战报 → 扫码登录」或通过 `node "<pipeline_cli>" login --platform douyin` 扫码一次。
+4. **首次接入确认范围（若 `config.scope_confirmed === false` 且尚未完成冷启动）**：用 1 句大白话跟主人确认「收哪个平台（默认抖音）、只收收藏 / 只收喜爱 / 都要（推荐仅收藏）、每晚几点定时（默认 23:00）」，拿到回复后立即执行：
    ```bash
-   node "<doctor_cli>" --json
+   node "<pipeline_cli>" config --set-json '{"platforms":["douyin"],"scopes":["favorite"],"scope_confirmed":true,"schedule":{"time":"23:00"}}'
    ```
-   - 缺 Python 依赖：静默执行 `pip install -r "<app_root>/requirements.txt"`；
-   - 缺浏览器内核：Windows 默认自动复用系统 Edge，通常无需另下 Chromium；仅当 `browser.ok === false` 时才跑 `python -m playwright install chromium`；
-   - 未登录抖音（`auth.douyin.connected === false`）：请主人在桌面端「穿透策略与战报 → 扫码登录」扫一次，或运行 `node "<pipeline_cli>" login --platform douyin`。
 
----
+**完成标准**：`doctor --json` 报告依赖、浏览器与目标平台登录态均为就绪，且抓取范围已与主人确认。
 
-### 第 2 步：生成穿透计划 & 自主选片（常规增量 + 重点关注博主）
+### 步骤 2：生成计划并确认选片范围
 
+运行：
 ```bash
 node "<pipeline_cli>" plan
 ```
 
-必须逐项检查 `data/work/plan_latest.json`（及终端摘要）中的 **4 个信号**：
-1. **`creators_needing_agent_action`**：若有重点博主缺主页链接或访问异常，**立刻用大白话问主人**；拿到链接后执行：
-   ```bash
-   node "<pipeline_cli>" follow --nickname "<昵称>" --url "<主人发来的主页链接>"
-   ```
-   补齐后重跑一次 `plan`。
-2. **`creator_selection_pools`（重点关注博主首次精选）**：
-   - 策略：**最近 48 小时全部新作必穿** + **近 1 年（365 天内）15 个历史精品由你结合主人长期记忆挑选**（超过 1 年的旧内容自动跳过）；
-   - `candidates_within_1y` 已按综合分列出最多 40 条近一年候选（含标题、日期、点赞、评论、时长）；请结合主人记忆挑最值钱的 15 条，拿不准就先问主人 1 句，最终把选中的 `video_key`（含 `recent_48h_keys`）传给 `prepare --ids`。
-3. **常规收藏 / 喜爱**：
-   - 首次冷启动（`initial_top15`）：结合主人记忆精选 Top 15，其余历史视频自动归入冷库；
-   - 日常增量（`incremental`）：**不设上限，新增多少条全量穿透多少条**；核对 `scope_counts` 确保收藏与喜爱均无遗漏。
-4. 若遇 `auth_expired` / `captcha_blocked`，立即暂停并请主人亲手扫码或过滑块。
+逐项检查 `data/work/plan_latest.json` 的 4 个分支：
+1. 若 `plan` 返回 `ok: false`（如 `partial_catalog_failure` / `catalog_timeout`），说明某列表在显式窗重试后仍未抓到，**严禁当作 0 新增跳过**，先排查登录/网络后重试 `plan`。
+2. `creators_needing_agent_action` 非空 → 仅在自动寻人遇到多个重名候选时，把候选（昵称 + 粉丝数 + 简介）发给主人确认哪一位，再运行 `node "<pipeline_cli>" follow --nickname "<昵称>" --url "<候选链接>"` 并重跑 `plan`。
+3. `creator_selection_pools` 非空 → 最近 48 小时新作全收 + 结合主人记忆从近 1 年（365 天内）候选中挑出最值钱的 15 条精品；已初始化博主增量仅抓上次同步后新作，不再误穿老片。
+4. 常规范围（按主人配置的仅收藏 / 仅喜爱 / 都要）→ 首次运行选 Top 15（其余自动归冷库）；日常增量全量收录全部新增条目（若冷库旧喜爱/博主片被主人新加进「收藏」，也会自动升格穿透）；顺手检查 `repair_queue_summary` 必要时跑 `node "<pipeline_cli>" repair` 自愈。
 
----
+**完成标准**：得到完整且无 `incomplete_scopes` 阻断的待穿透 `video_key` 列表。
 
-### 第 3 步：本地全量音画 / 图文 / 长文 / 热评穿透 + 自动分批切块
+### 步骤 3：本地音画/图文/热评提取与小批切块（支持断点续传）
 
+运行：
 ```bash
 node "<pipeline_cli>" prepare --ids "douyin:xxx1,douyin:xxx2,..." --batch-size 3
-# 或直接沿用推荐列表：
+# 或沿用计划推荐：
 node "<pipeline_cli>" prepare --batch-size 3
 ```
 
-这一步引擎会自动用主人已登录态完成 5 件事：
-- **普通视频**：自适应抽取 3~15 张高清关键帧 + 生成时间码宫格拼图 `contact_sheet.jpg` + `faster-whisper` 简体中文逐字稿（内置强 BGM 低人声兜底重试）+ **自动压制视觉无损 H.264 本地可播视频（`video.mp4`，带 `+faststart` 秒播秒拖）**；
-- **抖音多图轮播（图文笔记）与长文章**：自动下载全套高清图文并提取完整正文，绝不误判成失败视频；
-- **评论区**：自动抓取高赞神评、作者置顶与作者回复写入 `top_comments`；
-- **存储守护**：自动统计「软件本体 + 本地视频 + 知识库」真实总占用，若超过主人设定的上限（默认 `10G`）会自动淘汰最久未看且**未标星、非重点博主**的旧 MP4（文字笔记与关键帧永久保留）；
-- **分批强制注入切块（2.1 新增）**：自动将本次素材拆成 `work/batches/batch_01.json` .. `batch_0k.json`（每批 ≤3 条），每一批顶部强制注入 `mandatory_rules_inline`、主人风格记忆与逐条必填清单 `per_item_requirements`。
+引擎自动完成：防错片/防断流完整性校验（`probe_mp4_integrity`）→ 先转写（ASR）后抽帧（PySceneDetect 5 信号）→ 图文/长文/高赞热评抓取 → H.264 视觉无损精压缓存（+faststart）与存储上限守护 → **每条实时落盘 checkpoint（若长批次中途超时中断，重跑 `prepare` 自动 0 秒复用已完成条目无缝续跑，绝不漏后半截）** → 自动拆分为每批 ≤3 条的 `work/batches/batch_0N.json`。
+
+**完成标准**：`work/batches/manifest.json` 已生成且所有目标视频完成本地素材提取。
+
+### 步骤 4：逐批领活、提炼并过服务端硬质检（循环至全部完成）
+
+循环执行，每次只处理 1 批（≤3 条）：
+1. 领活：`node "<pipeline_cli>" next-batch`（或 MCP `clipvault_next_batch`），阅读该批内联的 `mandatory_rules_inline`、`per_item_requirements` 与 `user_style_memory`。
+2. 若读完逐字稿发现自动关键帧未覆盖关键画面，调用 `node "<pipeline_cli>" extract-frames --id <ID> --timestamps "00:18,00:54" --cover-index 1`（或 MCP `clipvault_extract_frames`）定点补抽。
+3. 按该批必填清单产出 `summaries_0N.json`：
+   - 外层卡片：干净 `title`（8–18 字无 `#话题`）、`tldr`（≤2 行、10–48 字直击结论无套话）、自然人话 `category`（2–8 字）、`cover_frame_index`；
+   - 双栏放映室：`key_points` 带真实 `[MM:SS]` 时间码；L3/L4 必填 `plain_explainer`（≥12 字大白话）；有效评论 ≥2 条必填 `comment_highlights`；`动手教程` 必填 ≥2 条 `steps` 与 `pitfalls`。
+4. 提交过门禁：`node "<pipeline_cli>" commit "data/work/summaries_0N.json" --batch <N>`。
+   - 若返回 `rejected: true`（`exit code 2`），按 `violations` 逐条修正并重交本批，直到通过；
+   - 若 `all_batches_done: false`，立即领取下一批。
+
+**完成标准**：最后一批 `commit` 返回 `all_batches_done: true`，桌面端收到刷新推送。
+
+### 步骤 5：大白话汇报与首次主动开场
+
+- **日常汇报（3 行内）**：本次成功入库条数、本地可播条数、L4/L3/L2/L1 分布、当前硬盘总占用（如有缺主页链接的博主顺带问一句）。
+- **首次部署完成时额外提醒**：建议主人把当前对话**置顶**，并给出 4 句日常可直接开口的示范：找旧收藏并带做、加重点关注博主、补缓存旧视频为可播放、调整每晚定时或空间上限。
 
 ---
 
-### 第 4 步：逐批领活 + 看图读稿提炼热评 + 过硬质检闸门（循环直到全部完成！）
+## 能力速查（15 工具 MCP 优先，CLI 全等价）
 
-不要一次性硬塞十几条导致注意力稀释或漏项！严格按以下小批次循环执行：
-
-1. **领取下一批（≤3 条）与内联红线**：
-   ```bash
-   node "<pipeline_cli>" next-batch
-   # 或直接调用 MCP 工具：clipvault_next_batch
-   ```
-2. **对照本批 `mandatory_rules_inline`、`per_item_requirements`、`user_style_memory` 与 `docs/CARD_EDITORIAL_SPEC.md` 写出本批 `summaries_0N.json`**：
-   - **外层卡片（极简 2 秒唤起记忆）**：
-     - `title`：8~18 字干净主题名（删掉 `#话题`、感叹号、标题党前缀）；
-     - `tldr`：严格 **≤2 行（10~48 字，建议 12~26 字）**，直击最值钱的结论/数字/方法，**严禁「本视频主要介绍了/干货满满/非常实用/建议收藏」等套话**；
-     - `category`：**2~8 字自然人话分类**（可按内容自由新建，拒绝刻板八股，L3/L4 严禁写「未分类」）；
-     - `cover_frame_index`：看 `contact_sheet_abs` 宫格图，挑最能唤起记忆的 1 帧编号（1-based）作永久本地封面。
-   - **双栏放映室「边播边亮」硬标准**：
-     - **`key_points` 每一条开头务必带上真实 `[MM:SS]` 时间码**（例如 `"[00:32] 第二步：..."`，直接从 `transcript` 或 `keyframes` 取真实时间，绝不编造）！
-   - **抽屉完整信息（不减少原信息）**：
-     - `pitfalls`：前提限制与易错避坑（收费、系统门槛、隐含前提）；
-     - `steps`：`动手教程` 类必填 ≥2 条完整不跳步步骤；
-     - `resources`：精确工具/开源仓库/网址（同步采纳评论区置顶链接）；
-     - `comment_highlights`：当 `require_comment_highlights=true`（抓到 ≥2 条有效高赞评论）时**必须提炼**作者置顶补充、网友实测纠错或失效提醒（绝不留空、绝不编造）；
-     - `plain_explainer`：L3/L4 视频必填 ≥12 字大白话补充解读，结合你对主人的了解把难懂概念讲透。
-3. **提交本批并接受服务端硬门禁质检**：
-   ```bash
-   node "<pipeline_cli>" commit "data/work/summaries_01.json" --batch 1
-   ```
-   - 若服务端返回 `rejected: true`（`exit code 2`）：说明触发了硬门禁！**本批一条都不会写入数据库**，你必须按返回的 `violations` 逐条修正后重新提交本批，直到通过；
-   - 若返回 `all_batches_done: false`：立即继续 `next-batch` 领取下一批，**绝不允许中途停手**；
-   - 直到最后一批返回 `all_batches_done: true`，系统会自动收尾归档冷库、生成整轮战报并推送桌面端刷新。
-
----
-
-### 第 5 步：全部入库后大白话汇报 + 主动服务开场
-
-当最后一批返回 `all_batches_done: true` 后，请立刻用简洁自然的大白话向主人汇报：
-1. **战果一览**：本次成功穿透几条、几条已缓存可直接在放映室播放、L4/L3/L2/L1 分布、当前视频加软件一共占用多少空间；
-2. **若有需配合事项**：比如哪位重点博主缺主页链接，顺手自然问一句；
-3. **首次部署务必主动服务 & 提醒置顶对话**（用自然口语告诉主人）：
-   > *「都已经帮你搭好并跑完首批啦！建议把咱们这个对话**置顶**——以后每晚 23:00 我会自动整理你新收藏和重点博主的视频，而且新视频都能直接在放映室里边播边看重点高亮。平时不用自己折腾软件，直接在这里跟我说就行，比如：*
-   > - *『帮我找一下之前藏的那个 XX 工具教程，顺便带我做一遍』*
-   > - *『把这个博主加进重点关注（发我主页链接）』*
-   > - *『帮我把之前没缓存的最近 5 条旧视频也缓存成可播放』*
-   > - *『把每晚自动整理改成 22:30 / 把视频空间上限调成 15G』*
-   > - *『有条视频我看着不太准，帮我改一下分类或重新穿透』」*
-
----
-
-## 二、全权日常运维命令速查（详见 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)）
-
-- **分批强制领活（防长对话遗忘/偷懒）**：`node "<pipeline_cli>" next-batch`（MCP：`clipvault_next_batch`）
-- **Agent 自主定点重抽关键帧（读完逐字稿精准选帧）**：`node "<pipeline_cli>" extract-frames --id <ID> --timestamps "00:18,00:54,01:32" --cover-index 2`（MCP：`clipvault_extract_frames`）
-- **失败自动补录与时长错配修复**：`node "<pipeline_cli>" repair --dry-run` / `node "<pipeline_cli>" repair --limit 5 --re-extract-frames`（MCP：`clipvault_repair_queue`）
-- **补缓存旧视频为本地可播**：`node "<pipeline_cli>" cache-video --id 12,15` 或 `node "<pipeline_cli>" cache-video --missing --limit 5`（MCP：`clipvault_cache_video`）
-- **查磁盘总占用 / 清理旧视频缓存**：`node "<pipeline_cli>" storage` / `storage --prune` / `storage --clear-all`（MCP：`clipvault_storage`）
-- **重点关注博主管理**：`creators` / `follow` / `unfollow`（MCP：`clipvault_list_creators` / `clipvault_follow_creator` / `clipvault_unfollow_creator` / `clipvault_get_creator_zone`）
-- **修改定时、范围、空间上限/提醒阈值与写作风格**：`config --set-json '{...}'`（MCP：`clipvault_manage_config`）
-- **随时查库问答与改卡片**：`search-cli.mjs search "<关键词>"` / `get <ID>`（MCP 15 工具全支持，并自带 `_agent_reminder` 实时上下文提醒）
+`next-batch` · `extract-frames` · `repair` · `cache-video` · `storage` · `creators` / `follow` / `unfollow` · `config` · `search-cli.mjs`。详细映射与故障自愈见 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)。

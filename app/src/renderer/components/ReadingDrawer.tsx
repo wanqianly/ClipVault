@@ -13,6 +13,8 @@ import {
   Copy,
   DownloadCloud,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Film,
   Grid2x2,
@@ -47,6 +49,7 @@ import {
   copyToClipboard,
   formatCompactNum,
   formatContentType,
+  getCategoryAccentHex,
   getCategorySlot,
   parseTimecodeToSeconds,
   PENETRATION_META,
@@ -54,15 +57,22 @@ import {
   safeHttpUrl,
   safeMediaSrc,
   STATUS_LABELS,
+  type VisualEffectsMode,
 } from '@/lib/utils';
 import { Button } from './ui/button';
+import type { CinemaParticleTrigger, ParticleRect } from './CinemaParticleField';
 
 interface ReadingDrawerProps {
   item: VideoItem | null;
   positionLabel: string;
+  tourActive?: boolean;
+  fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   followedCreators?: FollowedCreator[];
   onToggleFollowCreator?: (item: VideoItem) => Promise<void>;
   onOpenCreatorZone?: (creatorId?: number | null) => void;
+  isSnoozed?: boolean;
+  onToggleSnoozeVideo?: (item: VideoItem) => void;
   onClose: () => void;
   onStep: (delta: -1 | 1) => void;
   onPatch: (id: number, patch: Partial<VideoItem> & { record_style_learning?: boolean }) => Promise<VideoItem | void>;
@@ -154,13 +164,60 @@ function formatItemMarkdown(it: VideoItem): string {
 }
 
 const RATES = [1, 1.25, 1.5, 2] as const;
+const PLAYBACK_MEMORY_KEY = 'clipvault:playback_pos:v1';
+
+function readPlaybackMemory(): Record<string, { t: number; ts: number }> {
+  try {
+    const raw = localStorage.getItem(PLAYBACK_MEMORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getSavedPlaybackSec(videoKey?: string): number {
+  if (!videoKey) return 0;
+  const map = readPlaybackMemory();
+  const entry = map[videoKey];
+  return entry && Number.isFinite(entry.t) && entry.t >= 5 ? entry.t : 0;
+}
+
+function savePlaybackSec(videoKey: string | undefined, sec: number, duration: number) {
+  if (!videoKey || !Number.isFinite(sec) || !Number.isFinite(duration) || duration <= 12) return;
+  try {
+    const map = readPlaybackMemory();
+    if (sec < 5 || duration - sec <= 7) {
+      if (videoKey in map) {
+        delete map[videoKey];
+        localStorage.setItem(PLAYBACK_MEMORY_KEY, JSON.stringify(map));
+      }
+      return;
+    }
+    map[videoKey] = { t: Math.floor(sec), ts: Date.now() };
+    // Keep at most 80 most-recent entries
+    const entries = Object.entries(map);
+    if (entries.length > 80) {
+      entries.sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
+      localStorage.setItem(PLAYBACK_MEMORY_KEY, JSON.stringify(Object.fromEntries(entries.slice(0, 80))));
+    } else {
+      localStorage.setItem(PLAYBACK_MEMORY_KEY, JSON.stringify(map));
+    }
+  } catch {}
+}
 
 export function ReadingDrawer({
   item,
   positionLabel,
+  tourActive = false,
+  fxMode = 'smooth',
+  onParticleTrigger,
   followedCreators = [],
   onToggleFollowCreator,
   onOpenCreatorZone,
+  isSnoozed = false,
+  onToggleSnoozeVideo,
   onClose,
   onStep,
   onPatch,
@@ -179,6 +236,12 @@ export function ReadingDrawer({
   // Video & Keyframe Slide Playback State
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
   const scrubberTrackRef = React.useRef<HTMLDivElement | null>(null);
+  const dialogShellRef = React.useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = React.useRef(false);
+  const lastOpenMetaRef = React.useRef<{ rect: ParticleRect | null; accentHex: string }>({
+    rect: null,
+    accentHex: '#0071E3',
+  });
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
   const [mediaDuration, setMediaDuration] = React.useState(0);
@@ -188,6 +251,8 @@ export function ReadingDrawer({
   const [volume, setVolume] = React.useState<number>(0.9);
   const [hudBadge, setHudBadge] = React.useState<string | null>(null);
   const hudTimerRef = React.useRef<number | null>(null);
+  const lastSavedPlaybackAtRef = React.useRef(0);
+  const resumedForKeyRef = React.useRef<string>('');
   const [slideIdx, setSlideIdx] = React.useState(0);
   const [cachingVideo, setCachingVideo] = React.useState(false);
   const [hoverMarker, setHoverMarker] = React.useState<{ pct: number; tc: string; label: string; thumb?: string } | null>(null);
@@ -338,6 +403,8 @@ export function ReadingDrawer({
     setSlideIdx(0);
     setCachingVideo(false);
     setHudBadge(null);
+    lastSavedPlaybackAtRef.current = 0;
+    resumedForKeyRef.current = '';
     lastScrolledChapterRef.current = -1;
     lastScrolledLyricRef.current = -1;
   }, [item?.id]);
@@ -365,11 +432,37 @@ export function ReadingDrawer({
     });
   }, [activeFrameIdx, showSheetMode]);
 
-  const flashHud = React.useCallback((label: string) => {
+  const flashHud = React.useCallback((label: string, durationMs = 700) => {
     setHudBadge(label);
     if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
-    hudTimerRef.current = window.setTimeout(() => setHudBadge(null), 700);
+    hudTimerRef.current = window.setTimeout(() => setHudBadge(null), durationMs);
   }, []);
+
+  const tryResumePlayback = React.useCallback(
+    (v: HTMLVideoElement | null) => {
+      if (!v || !item || item.is_demo || tourActive) return;
+      const memKey = item.video_key || `id:${item.id}`;
+      if (resumedForKeyRef.current === memKey) return;
+      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      if (dur <= 12) return;
+      resumedForKeyRef.current = memKey;
+      const savedSec = getSavedPlaybackSec(memKey);
+      if (savedSec >= 5 && dur > savedSec + 8) {
+        v.currentTime = savedSec;
+        setCurrentTime(savedSec);
+        flashHud(`已续播至 ${formatClock(savedSec)}`, 1600);
+      }
+    },
+    [item, tourActive, flashHud]
+  );
+
+  // Also attempt resume if browser served cached video metadata synchronously before React attached listener
+  React.useEffect(() => {
+    const v = videoRef.current;
+    if (v && v.readyState >= 1) {
+      tryResumePlayback(v);
+    }
+  }, [item?.id, localVideoSrc, tryResumePlayback]);
 
   React.useEffect(() => {
     return () => {
@@ -541,6 +634,7 @@ export function ReadingDrawer({
         return;
       }
       if (e.key === 'Escape') {
+        if (tourActive) return;
         if (editMode) {
           e.preventDefault();
           setEditMode(false);
@@ -591,7 +685,7 @@ export function ReadingDrawer({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [item, lightboxFrame, editMode, localVideoSrc, currentTime, isPlaying, keyframes.length, onClose, onStep, onPatch, togglePlay, toggleMute, flashHud, seekToSeconds]);
+  }, [item, tourActive, lightboxFrame, editMode, localVideoSrc, currentTime, isPlaying, keyframes.length, onClose, onStep, onPatch, togglePlay, toggleMute, flashHud, seekToSeconds]);
 
   const handleNotesChange = (val: string) => {
     setNotesDraft(val);
@@ -698,8 +792,52 @@ export function ReadingDrawer({
 
   const commentsCount = (item?.comments?.length || 0) + (item?.comment_highlights ? 1 : 0);
 
+  const preventOnboardingDismiss = (event: { target: EventTarget | null; preventDefault: () => void }) => {
+    const targetEl = event.target as HTMLElement | null;
+    if (tourActive || targetEl?.closest?.('[data-onboarding-ui="true"]')) {
+      event.preventDefault();
+    }
+  };
+
+  // Capture cinema shell geometry + category accent so Particle FX (Apple/HarmonyOS coalesce & dissolve)
+  // triggers identically whether opened/closed via click, Esc, overlay, or button.
+  React.useLayoutEffect(() => {
+    const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+    const accentHex = getCategoryAccentHex(catSlot, isDark);
+    const readRect = (): ParticleRect | null => {
+      const r = dialogShellRef.current?.getBoundingClientRect();
+      return r && r.width > 40 && r.height > 40
+        ? { left: r.left, top: r.top, width: r.width, height: r.height }
+        : null;
+    };
+
+    if (open) {
+      const rect = readRect();
+      lastOpenMetaRef.current = { rect: rect || lastOpenMetaRef.current.rect, accentHex };
+    }
+
+    if (open && !prevOpenRef.current) {
+      if (fxMode === 'particle' && onParticleTrigger) {
+        onParticleTrigger({ mode: 'open', rect: readRect(), accentHex, isDark });
+      }
+    } else if (!open && prevOpenRef.current) {
+      if (fxMode === 'particle' && onParticleTrigger) {
+        onParticleTrigger({
+          mode: 'close',
+          rect: lastOpenMetaRef.current.rect,
+          accentHex: lastOpenMetaRef.current.accentHex,
+          isDark,
+        });
+      }
+    }
+    prevOpenRef.current = open;
+  }, [open, catSlot, fxMode, onParticleTrigger]);
+
+  const isBasicFx = fxMode === 'basic';
+  const isParticleFx = fxMode === 'particle';
+
   return (
-    <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
+    <Dialog.Root open={open} modal={!tourActive} onOpenChange={(o) => !o && onClose()}>
       <AnimatePresence>
         {item && (
           <Dialog.Portal forceMount>
@@ -708,20 +846,55 @@ export function ReadingDrawer({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                transition={{ duration: 0.2 }}
-                className="fixed inset-0 z-50 bg-black/52 backdrop-blur-[8px]"
+                transition={{ duration: isBasicFx ? 0.1 : 0.18 }}
+                className={cn(
+                  'fixed inset-0 z-50',
+                  isBasicFx ? 'bg-black/56' : 'bg-black/50 backdrop-blur-[4px]'
+                )}
               />
             </Dialog.Overlay>
 
-            <Dialog.Content asChild aria-describedby={undefined}>
+            <Dialog.Content
+              asChild
+              aria-describedby={undefined}
+              onPointerDownOutside={preventOnboardingDismiss}
+              onInteractOutside={preventOnboardingDismiss}
+              onFocusOutside={preventOnboardingDismiss}
+              onEscapeKeyDown={(e) => {
+                if (tourActive) e.preventDefault();
+              }}
+            >
               <motion.div
+                ref={dialogShellRef}
                 data-cat={item.category}
                 data-cat-slot={catSlot}
-                initial={{ opacity: 0, scale: 0.97, y: 12 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.97, y: 12 }}
-                transition={{ type: 'spring', stiffness: 390, damping: 34, mass: 0.88 }}
-                className="cat-tone cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[min(1480px,95vw)] h-[min(92dvh,940px)] flex flex-col rounded-[20px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
+                initial={
+                  isBasicFx
+                    ? { opacity: 0 }
+                    : isParticleFx
+                      ? { opacity: 0, scale: 0.962 }
+                      : { opacity: 0, scale: 0.952, y: 12 }
+                }
+                animate={
+                  isBasicFx
+                    ? { opacity: 1 }
+                    : { opacity: 1, scale: 1, y: 0 }
+                }
+                exit={
+                  isBasicFx
+                    ? { opacity: 0 }
+                    : isParticleFx
+                      ? { opacity: 0, scale: 0.972, transition: { duration: 0.22, ease: [0.4, 0, 1, 1] } }
+                      : { opacity: 0, scale: 0.965, y: 10, transition: { duration: 0.18 } }
+                }
+                transition={
+                  isBasicFx
+                    ? { duration: 0.1 }
+                    : isParticleFx
+                      ? { duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] }
+                      : { type: 'spring', stiffness: 390, damping: 26, mass: 0.8 }
+                }
+                className="cat-tone cv-dialog-contain fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[min(1480px,95vw)] h-[min(92dvh,940px)] flex flex-col rounded-[20px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 {/* Compact 52px Top Chrome: Navigation + Title + Creator Follow + Quick Actions */}
                 <header className="h-[54px] px-4 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-3 shrink-0">
@@ -826,6 +999,18 @@ export function ReadingDrawer({
                       <span>{editMode ? '取消编辑' : '编辑'}</span>
                     </Button>
 
+                    {onToggleSnoozeVideo && !item.is_demo && (
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        onClick={() => onToggleSnoozeVideo(item)}
+                        title={isSnoozed ? '恢复显示这条视频' : '看过了，今天先收起（不删视频，默认重启复原）'}
+                      >
+                        {isSnoozed ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        <span className="hidden xl:inline">{isSnoozed ? '恢复' : '先略过'}</span>
+                      </Button>
+                    )}
+
                     <Button
                       size="sm"
                       variant="subtle"
@@ -875,7 +1060,10 @@ export function ReadingDrawer({
                 {/* Dual-Pane Cinema Study Body: Left Large Video Stage (~60%) + Right Companion Reading (~40%) */}
                 <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(0,1.46fr)_minmax(0,1fr)] overflow-hidden">
                   {/* LEFT PANE: Top-Left Large Video Stage + Below Scrubber + Live Spotlight + Synced Filmstrip */}
-                  <section className="flex flex-col min-h-0 p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller">
+                  <section
+                    data-tour="cinema-stage"
+                    className="flex flex-col min-h-0 p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller"
+                  >
                     {/* TOP-LEFT HERO VIDEO / KEYFRAME SLIDESHOW STAGE (Large + Ambient Cinema Glow for 9:16 Portrait!) */}
                     <div className="relative flex-1 min-h-[260px] lg:min-h-[340px] rounded-[16px] overflow-hidden border border-[var(--cv-border-strong)] bg-[#080B13] flex items-center justify-center shadow-lg group">
                       {/* Ambient Cinema Glow Layer eliminates stark pitch-black sidebars on 9:16 vertical Douyin videos */}
@@ -927,6 +1115,7 @@ export function ReadingDrawer({
                               v.playbackRate = playbackRate;
                               v.volume = volume;
                               v.muted = muted;
+                              tryResumePlayback(v);
                             }}
                             onProgress={(e) => {
                               const v = e.currentTarget;
@@ -935,10 +1124,30 @@ export function ReadingDrawer({
                                 setBufferedPct(Math.min(100, (end / v.duration) * 100));
                               }
                             }}
-                            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                            onTimeUpdate={(e) => {
+                              const v = e.currentTarget;
+                              setCurrentTime(v.currentTime);
+                              if (item && !item.is_demo) {
+                                const now = performance.now();
+                                if (now - lastSavedPlaybackAtRef.current > 2000) {
+                                  lastSavedPlaybackAtRef.current = now;
+                                  savePlaybackSec(item.video_key || `id:${item.id}`, v.currentTime, v.duration);
+                                }
+                              }
+                            }}
                             onPlay={() => setIsPlaying(true)}
-                            onPause={() => setIsPlaying(false)}
-                            onEnded={() => setIsPlaying(false)}
+                            onPause={(e) => {
+                              setIsPlaying(false);
+                              if (item && !item.is_demo) {
+                                savePlaybackSec(item.video_key || `id:${item.id}`, e.currentTarget.currentTime, e.currentTarget.duration);
+                              }
+                            }}
+                            onEnded={(e) => {
+                              setIsPlaying(false);
+                              if (item && !item.is_demo) {
+                                savePlaybackSec(item.video_key || `id:${item.id}`, e.currentTarget.duration, e.currentTarget.duration);
+                              }
+                            }}
                             onClick={togglePlay}
                             className="relative z-10 w-full h-full object-contain cursor-pointer drop-shadow-[0_14px_34px_rgba(0,0,0,0.6)]"
                           />
@@ -1558,7 +1767,10 @@ export function ReadingDrawer({
                   </section>
 
                   {/* RIGHT PANE: Full-Information Companion Study Deck (Zero Info Lost!) */}
-                  <aside className="flex flex-col min-h-0 bg-[var(--cv-surface-elevated)] overflow-hidden">
+                  <aside
+                    data-tour="cinema-notes"
+                    className="flex flex-col min-h-0 bg-[var(--cv-surface-elevated)] overflow-hidden"
+                  >
                     {editMode ? (
                       /* FULL EDIT MODE WITH STYLE LEARNING */
                       <div className="cv-scroller flex-1 overflow-y-auto p-4 space-y-3">
@@ -1770,12 +1982,19 @@ export function ReadingDrawer({
                                   tabIndex={active ? 0 : -1}
                                   onClick={() => setActiveTab(tb.id as typeof activeTab)}
                                   className={cn(
-                                    'cv-studio-tab h-8.5 px-1.5 rounded-[8px] text-[12px] font-medium cursor-pointer transition-colors truncate',
+                                    'cv-studio-tab relative z-10 h-8.5 px-1.5 rounded-[8px] text-[12px] font-medium cursor-pointer transition-colors truncate border border-transparent',
                                     active
-                                      ? 'bg-[var(--cv-surface-elevated)] text-[var(--cv-ink)] font-semibold shadow-xs border border-[var(--cv-border)]'
-                                      : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] border border-transparent'
+                                      ? 'text-[var(--cv-ink)] font-semibold'
+                                      : 'text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)]'
                                   )}
                                 >
+                                  {active && (
+                                    <motion.span
+                                      layoutId="cv-studio-tab-pill"
+                                      transition={{ type: 'spring', stiffness: 430, damping: 25, mass: 0.74 }}
+                                      className="absolute inset-0 -z-10 rounded-[8px] bg-[var(--cv-surface-elevated)] border border-[var(--cv-border)] shadow-xs"
+                                    />
+                                  )}
                                   {tb.label}
                                   {tb.count > 0 && (
                                     <span className="ml-1 font-mono-num text-[10.5px] opacity-70">{tb.count}</span>

@@ -53,7 +53,7 @@ export function SegmentedControl<T extends string>({
             {active && (
               <motion.span
                 layoutId={`seg-pill-${id}`}
-                transition={{ type: 'spring', stiffness: 460, damping: 34, mass: 0.7 }}
+                transition={{ type: 'spring', stiffness: 430, damping: 24, mass: 0.72 }}
                 className="absolute inset-0 -z-10 rounded-[7px] bg-[var(--cv-surface-elevated)] border border-[var(--cv-border)] shadow-xs"
                 style={{ boxShadow: 'var(--cv-rim-highlight), 0 1px 3px rgb(0 0 0 / 0.08)' }}
               />

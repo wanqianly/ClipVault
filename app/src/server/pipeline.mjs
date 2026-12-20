@@ -28,6 +28,20 @@ import {
 import { getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { resolvePythonBin, resolveRuntimePaths } from './paths.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard } from './video-cache.mjs';
+import {
+  buildCompactStyleMemory,
+  buildInlineMandatoryRules,
+  buildPerItemChecklist,
+  parseDurationSeconds,
+  validateEditorialBatch,
+} from './editorial-gate.mjs';
+import {
+  evaluateCatalogHealth,
+  filterIncrementalCreatorPosts,
+  pickReusablePreparedPack,
+  resolveScheduledRunDate,
+  shouldSkipColdArchive,
+} from './sync-policy.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -158,74 +172,6 @@ function scanRepairQueue(store) {
   };
 }
 
-const LAZY_TLDR_RE = /^(?:本视频|这个视频|该视频|此视频|视频中?|博主|作者).{0,8}(?:主要)?(?:介绍|讲述|分享|讲解|展示|盘点)了|(?:非常实用|干货满满|建议收藏|值得一[看学]|强烈推荐|不容错过)/;
-const TIMECODE_RE = /(?:\[|【)?(\d{1,2}):([0-5]\d)(?::([0-5]\d))?(?:\]|】)?/;
-
-function countSubstantiveComments(comments) {
-  if (!Array.isArray(comments)) return 0;
-  let count = 0;
-  for (const c of comments) {
-    const txt = String(typeof c === 'string' ? c : (c?.text || c?.content || '')).replace(/[\s\p{P}\p{S}]+/gu, '');
-    if (txt.length >= 6) count += 1;
-  }
-  return count;
-}
-
-function buildCompactStyleMemory(styleMemory) {
-  const rules = Array.isArray(styleMemory?.rules) ? styleMemory.rules.slice(0, 12) : [];
-  const examples = Array.isArray(styleMemory?.examples)
-    ? styleMemory.examples.slice(0, 5).map((ex) => ({
-        field: ex.field,
-        before: String(ex.before || '').slice(0, 80),
-        after: String(ex.after || '').slice(0, 80),
-      }))
-    : [];
-  return { rules, recent_edit_examples: examples };
-}
-
-function buildPerItemChecklist(pack) {
-  const lvl = String(pack?.penetration_level || 'L1').toUpperCase();
-  const isDeep = lvl === 'L4' || lvl === 'L3';
-  const mediaKind = String(pack?.media_kind || 'video');
-  const durationSec = parseDurationSeconds(pack?.duration);
-  const validComments = countSubstantiveComments(pack?.top_comments);
-  const hasRichVideoEvidence =
-    isDeep &&
-    mediaKind === 'video' &&
-    (String(pack?.transcript || '').trim().length >= 60 || (Array.isArray(pack?.keyframes) && pack.keyframes.length >= 2));
-
-  return {
-    video_key: pack.video_key,
-    penetration_level: lvl,
-    media_kind: mediaKind,
-    duration_sec: durationSec,
-    keyframe_count: Array.isArray(pack?.keyframes) ? pack.keyframes.length : 0,
-    transcript_chars: String(pack?.transcript || '').trim().length,
-    valid_comments_count: validComments,
-    require_timestamps: hasRichVideoEvidence,
-    min_timestamps: hasRichVideoEvidence ? (durationSec > 0 && durationSec < 25 ? 1 : 2) : 0,
-    require_comment_highlights: validComments >= 2,
-    require_plain_explainer: isDeep,
-    require_steps_if_tutorial: true,
-  };
-}
-
-function buildInlineMandatoryRules(batchIdx, totalBatches) {
-  return {
-    batch_notice: `【第 ${batchIdx} / ${totalBatches} 批 · 硬质检契约】服务端 commit 会逐条强制校验，以下任何一条违规都会直接拒收打回（exit code 2），严禁偷懒或跳条！`,
-    hard_gates: [
-      '1. 严禁漏条：本批 required_video_keys 中的每一条都必须产出并提交，少一条直接拒收。',
-      '2. title：8~24 字干净事件/主题名，彻底删除 #话题 标签与空泛感叹修饰。',
-      '3. tldr：严格 10~48 字（卡片 ≤2 行记忆钩子），直击核心结论/数据/做法；严禁「本视频主要介绍了/非常实用/干货满满/建议收藏」等套话。',
-      '4. category：2~8 字自然人话分类（拒绝刻板四字八股，L3/L4 严禁填「未分类」）。',
-      '5. key_points 时间码：凡 require_timestamps=true 的视频，至少 2 条要点开头必须带真实 [MM:SS] 时间码（取自 transcript/keyframes，严禁编造），驱动 2.0 放映室进度条高亮联动。',
-      '6. comment_highlights：凡 require_comment_highlights=true（有效高赞评论 ≥2 条），必须提炼作者置顶/工具链接/网友实测避坑，严禁留空。',
-      '7. steps：当 content_type="动手教程" 且为 L3/L4 时，必须给出 ≥2 条完整有序实操步骤。',
-      '8. plain_explainer：L3/L4 视频必填 ≥12 字大白话补充解读，结合主人背景把难懂概念讲透。',
-    ],
-  };
-}
-
 function buildBatchFiles(readyPayload, packsPath, batchSizeInput = 3) {
   const batchSize = Math.max(1, Math.min(5, Number(batchSizeInput) || 3));
   const packs = Array.isArray(readyPayload.packs) ? readyPayload.packs : [];
@@ -284,135 +230,6 @@ function buildBatchFiles(readyPayload, packsPath, batchSizeInput = 3) {
   };
   fs.writeFileSync(BATCH_MANIFEST_PATH, JSON.stringify(manifest, null, 2), 'utf8');
   return manifest;
-}
-
-function validateEditorialBatch(summaryList, packMap, expectedKeys = []) {
-  const violations = [];
-  const submittedKeySet = new Set();
-
-  for (let idx = 0; idx < summaryList.length; idx++) {
-    const s = summaryList[idx];
-    if (!s || typeof s !== 'object') {
-      violations.push({ index: idx, field: 'item', code: 'invalid_object', message: `第 ${idx + 1} 条不是合法对象` });
-      continue;
-    }
-    const pack = packMap.get(s.video_key) || (s.video_id ? packMap.get(s.video_id) : null);
-    const vKey = pack?.video_key || String(s.video_key || s.video_id || `item_${idx + 1}`);
-    if (pack?.video_key) submittedKeySet.add(pack.video_key);
-    if (s.video_key) submittedKeySet.add(String(s.video_key));
-    if (s.video_id) submittedKeySet.add(String(s.video_id));
-
-    const reqs = pack
-      ? buildPerItemChecklist(pack)
-      : {
-          penetration_level: String(s.penetration_level || 'L1').toUpperCase(),
-          duration_sec: parseDurationSeconds(s.duration),
-          require_timestamps: false,
-          min_timestamps: 0,
-          require_comment_highlights: false,
-          require_plain_explainer: ['L4', 'L3'].includes(String(s.penetration_level || '').toUpperCase()),
-          require_steps_if_tutorial: true,
-        };
-
-    // 1. Title hygiene
-    const title = String(s.title || '').trim();
-    if (!title || title.length < 4) {
-      violations.push({ video_key: vKey, field: 'title', code: 'title_too_short', message: '标题缺失或过短（需 8~24 字干净主题名）' });
-    } else if (title.length > 36) {
-      violations.push({ video_key: vKey, field: 'title', code: 'title_too_long', message: `标题过长（当前 ${title.length} 字，上限 36 字，建议 8~24 字）` });
-    } else if (/#[^\s#]+/.test(title)) {
-      violations.push({ video_key: vKey, field: 'title', code: 'title_has_hashtag', message: '标题中残留原始 #话题 标签，请彻底清理' });
-    }
-
-    // 2. TLDR conciseness & anti-boilerplate
-    const tldr = String(s.tldr || '').trim();
-    if (tldr.length < 8) {
-      violations.push({ video_key: vKey, field: 'tldr', code: 'tldr_too_short', message: '记忆钩子 tldr 缺失或过短（需 10~48 字直击核心结论）' });
-    } else if (tldr.length > 58) {
-      violations.push({ video_key: vKey, field: 'tldr', code: 'tldr_too_long', message: `记忆钩子 tldr 过长（当前 ${tldr.length} 字，会超出卡片 2 行，请精简到 48 字内）` });
-    } else if (LAZY_TLDR_RE.test(tldr)) {
-      violations.push({ video_key: vKey, field: 'tldr', code: 'tldr_boilerplate', message: 'tldr 含“本视频主要介绍了/干货满满/非常实用/建议收藏”等空洞套话，请改为直接输出最有价值的结论/做法/数字' });
-    }
-
-    // 3. Category
-    const category = String(s.category || '').trim();
-    if (!category || category.length < 2 || category.length > 14 || (reqs.require_plain_explainer && category === '未分类')) {
-      violations.push({ video_key: vKey, field: 'category', code: 'invalid_category', message: '请填写 2~8 字自然通俗的人话分类（L3/L4 严禁填「未分类」）' });
-    }
-
-    // 4. key_points & [MM:SS] timestamps for L3/L4 videos
-    const kps = Array.isArray(s.key_points)
-      ? s.key_points.map((x) => String(x || '').trim()).filter(Boolean)
-      : [];
-    if (reqs.require_timestamps) {
-      if (kps.length < 2) {
-        violations.push({ video_key: vKey, field: 'key_points', code: 'key_points_too_few', message: `L3/L4 视频至少需要 2 条核心要点（当前仅 ${kps.length} 条）` });
-      } else {
-        let validTc = 0;
-        let outOfBound = false;
-        for (const kp of kps) {
-          const m = kp.match(TIMECODE_RE);
-          if (m) {
-            const sec = m[3] !== undefined
-              ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
-              : Number(m[1]) * 60 + Number(m[2]);
-            if (reqs.duration_sec > 15 && sec > reqs.duration_sec + 25) {
-              outOfBound = true;
-            } else {
-              validTc += 1;
-            }
-          }
-        }
-        if (outOfBound) {
-          violations.push({ video_key: vKey, field: 'key_points', code: 'timecode_out_of_range', message: `检测到超出视频时长（${reqs.duration_sec}s）的异常时间码，请核对真实 transcript/keyframes 时间戳` });
-        }
-        if (validTc < reqs.min_timestamps) {
-          violations.push({ video_key: vKey, field: 'key_points', code: 'missing_timecodes', message: `缺少 [MM:SS] 真实时间码（至少需 ${reqs.min_timestamps} 条带时间码，当前仅 ${validTc} 条），否则 2.0 放映室无法边播边高亮` });
-        }
-      }
-    }
-
-    // 5. comment_highlights when substantive comments exist
-    const ch = String(s.comment_highlights || '').trim();
-    if (reqs.require_comment_highlights && ch.length < 8) {
-      violations.push({ video_key: vKey, field: 'comment_highlights', code: 'missing_comment_highlights', message: `该视频已抓到 ${reqs.valid_comments_count} 条有效高赞评论，必须提炼评论区精华（作者置顶/工具链接/避坑纠错），不可留空` });
-    }
-
-    // 6. steps required for 动手教程 (L3/L4)
-    const cType = String(s.content_type || '').trim();
-    const steps = Array.isArray(s.steps)
-      ? s.steps.map((x) => String(x || '').trim()).filter(Boolean)
-      : [];
-    if (reqs.require_plain_explainer && cType === '动手教程' && steps.length < 2) {
-      violations.push({ video_key: vKey, field: 'steps', code: 'missing_tutorial_steps', message: '体裁为「动手教程」的深度视频必须填写 ≥2 条可执行实操步骤 steps' });
-    }
-
-    // 7. plain_explainer required for L3/L4
-    const explainer = String(s.plain_explainer || '').trim();
-    if (reqs.require_plain_explainer && explainer.length < 12) {
-      violations.push({ video_key: vKey, field: 'plain_explainer', code: 'missing_plain_explainer', message: 'L3/L4 视频必填 ≥12 字大白话补充解读 plain_explainer，防止主人看不懂' });
-    }
-  }
-
-  // 8. Missing required video keys in batch
-  if (Array.isArray(expectedKeys) && expectedKeys.length > 0) {
-    const missingKeys = expectedKeys.filter((k) => {
-      if (submittedKeySet.has(k)) return false;
-      const p = packMap.get(k);
-      if (p?.video_id && submittedKeySet.has(String(p.video_id))) return false;
-      return true;
-    });
-    if (missingKeys.length > 0) {
-      violations.unshift({
-        field: 'required_video_keys',
-        code: 'missing_video_keys',
-        missing_keys: missingKeys,
-        message: `本批漏提交了 ${missingKeys.length} 条视频（${missingKeys.join(', ')}），严禁偷懒跳过！`,
-      });
-    }
-  }
-
-  return violations;
 }
 
 const LOCAL_SPEC_PATH = path.join(APP_ROOT, 'docs', 'CARD_EDITORIAL_SPEC.md');
@@ -476,21 +293,6 @@ function parseArgs(argv) {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function parseDurationSeconds(raw) {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw > 10000 ? Math.round(raw / 1000) : Math.round(raw);
-  }
-  const s = String(raw || '').trim();
-  if (!s) return 0;
-  const parts = s.split(':').map(Number);
-  if (parts.every((n) => Number.isFinite(n))) {
-    if (parts.length === 2) return parts[0] * 60 + parts[1];
-    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  }
-  const m = s.match(/(\d+)/);
-  return m ? Number(m[1]) : 0;
 }
 
 /**
@@ -650,7 +452,8 @@ async function cmdPlan(args) {
     ? String(args.scopes).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
     : config.scopes;
   const topN = Math.max(1, Math.min(100, Number(args['top-n'] || config.initial_top_n) || 15));
-  const maxItems = Math.max(20, Math.min(2000, Number(args['max-items']) || 300));
+  const maxItems = Math.max(20, Math.min(2000, Number(args['max-items']) || 500));
+  const maxScrolls = Math.max(10, Math.min(80, Number(args['max-scrolls']) || 35));
 
   const forceMode = args.mode;
   const mode = forceMode || (config.initial_completed && config.incremental_only_after_init ? 'incremental' : 'initial_top15');
@@ -658,6 +461,9 @@ async function cmdPlan(args) {
   const rawEntries = [];
   const platformErrors = [];
   const platformScopeCounts = {};
+  const platformScopeStatus = {};
+  const incompleteScopesAll = [];
+  const truncatedScopesAll = [];
   const scopeWarnings = [];
 
   if (args['catalog-file']) {
@@ -669,22 +475,48 @@ async function cmdPlan(args) {
       const authFile = path.join(AUTH_DIR, `${p}_cookies.json`);
       const res = await runAdapter(
         p,
-        ['--action', 'catalog', '--auth-file', authFile, '--scopes', scopes.join(','), '--max-items', String(maxItems)],
-        240_000
+        ['--action', 'catalog', '--auth-file', authFile, '--scopes', scopes.join(','), '--max-items', String(maxItems), '--max-scrolls', String(maxScrolls)],
+        300_000
       );
       if (res.scope_counts && typeof res.scope_counts === 'object') {
         platformScopeCounts[p] = res.scope_counts;
       }
+      if (res.scope_status && typeof res.scope_status === 'object') {
+        platformScopeStatus[p] = res.scope_status;
+      }
       if (Array.isArray(res.scope_warnings) && res.scope_warnings.length > 0) {
         for (const w of res.scope_warnings) scopeWarnings.push(`[${p}] ${w}`);
       }
-      if (!res.ok) {
-        platformErrors.push({ platform: p, status: res.status || 'error', reason: res.reason || res.error || '目录拉取失败' });
-        store.updatePlatformAccount(p, {
-          connected: res.status === 'captcha_blocked' ? true : false,
-          last_sync_status: res.status || 'failed',
-          last_sync_message: res.reason || res.error || '目录拉取失败',
+      const health = evaluateCatalogHealth({
+        requestedScopes: scopes,
+        scopeCounts: res.scope_counts || {},
+        scopeStatus: res.scope_status || {},
+        scopeWarnings: res.scope_warnings || [],
+        scopeHasMore: res.scope_has_more || {},
+        historicalScopeCounts: store.getHistoricalScopeCounts(p),
+      });
+      for (const s of health.truncated_scopes) truncatedScopesAll.push(`${p}:${s}`);
+
+      if (!res.ok || !health.ok) {
+        const inc = Array.isArray(res.incomplete_scopes) && res.incomplete_scopes.length
+          ? res.incomplete_scopes
+          : health.incomplete_scopes;
+        for (const s of inc) incompleteScopesAll.push(`${p}:${s}`);
+        const reason = res.reason || res.error || health.reasons.join('；') || '目录拉取不完整';
+        platformErrors.push({
+          platform: p,
+          status: !res.ok ? (res.status || 'error') : 'partial_catalog_failure',
+          incomplete_scopes: inc,
+          reason,
         });
+        store.updatePlatformAccount(p, {
+          connected: ['captcha_blocked', 'partial_catalog_failure', 'catalog_timeout'].includes(res.status || '') || !health.ok,
+          last_sync_status: !res.ok ? (res.status || 'failed') : 'partial_catalog_failure',
+          last_sync_message: reason,
+        });
+        if (args['allow-partial'] && Array.isArray(res.items)) {
+          rawEntries.push(...res.items);
+        }
         continue;
       }
       const scDesc = res.scope_counts
@@ -700,9 +532,44 @@ async function cmdPlan(args) {
     }
   }
 
-  // 2. Also scan Followed Creators (重点关注博主专区：近 1 年内 15 个历史精品由 Agent 结合记忆判断 + 最近 48 小时全部新作，之后全量新增)
+  // Hard guard: never silently proceed with a missing scope (e.g. favorite timed out at 0 while like returned 65)
+  if (incompleteScopesAll.length > 0 && !args['allow-partial']) {
+    store.close();
+    const errOut = {
+      ok: false,
+      mode,
+      status: platformErrors[0]?.status || 'partial_catalog_failure',
+      incomplete_scopes: incompleteScopesAll,
+      scope_counts: platformScopeCounts,
+      scope_status: platformScopeStatus,
+      scope_warnings: scopeWarnings,
+      errors: platformErrors,
+      action_required:
+        '部分列表抓取超时或返回异常（已自动显式窗重试仍未拿到），为防漏抓已主动拦截。请确认网络正常且抖音未弹滑块后重新运行 plan（如确认要忽略缺失继续，可加 --allow-partial）。',
+    };
+    console.log(JSON.stringify(errOut, null, 2));
+    process.exit(1);
+  }
+
+  // Build nickname -> { sec_uid, avatar } index from newly scanned catalog items so followed creators can auto-fill in 0ms
+  const scannedAuthorIndex = new Map();
+  for (const r of rawEntries) {
+    if (!r || typeof r !== 'object') continue;
+    const nk = String(r.author || r.nickname || '').trim().toLowerCase();
+    const su = String(r.author_sec_uid || '').trim();
+    if (nk && su && !scannedAuthorIndex.has(nk)) {
+      scannedAuthorIndex.set(nk, {
+        sec_uid: su,
+        avatar_url: String(r.author_avatar || '').trim(),
+      });
+    }
+  }
+
+  // 2. Also scan Followed Creators (重点关注博主专区：近 1 年内 15 个历史精品由 Agent 结合记忆判断 + 最近 48 小时全部新作，之后按时间窗全量增量)
   const creatorInitIds = [];
+  const creatorSyncedIds = [];
   const creatorColdArchive = [];
+  const incrementalCreatorColdArchive = [];
   const creatorSummary = [];
   const creatorSelectedKeys = new Set();
   const creatorsNeedingAgentAction = [];
@@ -711,25 +578,89 @@ async function cmdPlan(args) {
 
   if (!args['catalog-file'] && !args['skip-creators']) {
     const creators = store.listFollowedCreators();
-    for (const c of creators) {
+    for (let c of creators) {
+      const authFile = path.join(AUTH_DIR, `${c.platform}_cookies.json`);
+
+      // 3-tier automatic creator resolution so users almost NEVER need to manually paste profile URLs!
+      if (!c.sec_uid && !c.profile_url && c.nickname) {
+        // Tier 1: match from freshly scanned catalog entries (0ms)
+        const hit = scannedAuthorIndex.get(c.nickname.toLowerCase());
+        if (hit && hit.sec_uid) {
+          const updated = store.upsertFollowedCreator({
+            platform: c.platform,
+            nickname: c.nickname,
+            sec_uid: hit.sec_uid,
+            avatar_url: hit.avatar_url || c.avatar_url,
+            initial_top_n: c.initial_top_n || 15,
+            history_days: c.history_days || 365,
+            recent_hours: c.recent_hours || 48,
+          });
+          if (updated) c = updated;
+        }
+      }
+
+      if (!c.sec_uid && !c.profile_url && c.nickname) {
+        // Tier 2 (known video URL detail lookup) -> Tier 3 (Douyin user search by nickname)
+        const knownUrls = store.findKnownVideoUrlsByAuthor(c.nickname, c.platform, 3);
+        const rArgs = ['--action', 'resolve-creator', '--auth-file', authFile, '--nickname', c.nickname];
+        if (knownUrls.length > 0) rArgs.push('--video-url', knownUrls.join(','));
+        const rRes = await runAdapter(c.platform, rArgs, 160_000);
+        if (rRes.ok && rRes.resolved && rRes.creator?.sec_uid) {
+          const updated = store.upsertFollowedCreator({
+            platform: c.platform,
+            sec_uid: rRes.creator.sec_uid,
+            nickname: rRes.creator.nickname || c.nickname,
+            avatar_url: rRes.creator.avatar_url || c.avatar_url,
+            profile_url: rRes.creator.profile_url || '',
+            signature: rRes.creator.signature || c.signature,
+            follower_count: rRes.creator.follower_count || c.follower_count,
+            initial_top_n: c.initial_top_n || 15,
+            history_days: c.history_days || 365,
+            recent_hours: c.recent_hours || 48,
+          });
+          if (updated) c = updated;
+        } else if (rRes.ok && rRes.ambiguous && Array.isArray(rRes.candidates) && rRes.candidates.length > 0) {
+          const top3 = rRes.candidates.slice(0, 3);
+          const candDesc = top3
+            .map((u, idx) => `${idx + 1}. ${u.nickname}（粉丝 ${u.follower_count || '未知'}${u.signature ? `｜${u.signature.slice(0, 28)}` : ''}）`)
+            .join('；');
+          creatorsNeedingAgentAction.push({
+            id: c.id,
+            nickname: c.nickname,
+            platform: c.platform,
+            reason: 'ambiguous_creator_match',
+            candidates: top3,
+            agent_obligation: `你已自动在抖音搜索「@${c.nickname}」，但搜到多个重名或相近账号，请直接把这几个候选列给主人确认哪一位（无需主人去复制链接）：${candDesc}。主人确认后用对应 profile_url 执行 node pipeline.mjs follow --nickname "${c.nickname}" --url "<候选主页>" 再重跑 plan！`,
+          });
+          creatorSummary.push({
+            id: c.id,
+            nickname: c.nickname,
+            mode: 'ambiguous_candidates',
+            candidates_count: top3.length,
+            action_required: '已自动搜到多个重名候选，请向主人确认哪一位即可（免手动找链接）',
+          });
+          continue;
+        }
+      }
+
       if (!c.sec_uid && !c.profile_url) {
         creatorsNeedingAgentAction.push({
           id: c.id,
           nickname: c.nickname,
           platform: c.platform,
-          reason: 'missing_profile_url',
-          agent_obligation: `主人已点重点关注「@${c.nickname}」，但当前还没有 TA 的主页链接，无法拉取近 1 年的历史作品。请你用一句轻松自然的大白话向主人要一下「@${c.nickname}」的抖音主页分享链接（严禁对主人提 sec_uid / API / JSON 等技术词），拿到后立即执行 node pipeline.mjs follow --nickname "${c.nickname}" --url "<链接>" 再重跑 plan！`,
+          reason: 'creator_not_found',
+          agent_obligation: `系统已自动从本地历史视频和抖音站内搜人查找「@${c.nickname}」但未定位到唯一账号，请用一句大白话向主人核对一下博主昵称拼写或让主人顺手贴一下 TA 的任意一条作品/主页分享链接，拿到后立即执行 node pipeline.mjs follow --nickname "${c.nickname}" --url "<链接>" 再重跑 plan！`,
         });
         creatorSummary.push({
           id: c.id,
           nickname: c.nickname,
           mode: 'needs_profile_url',
-          action_required: '请 Agent 用大白话向主人索要该博主主页链接后补全',
+          action_required: '自动寻人未找到唯一匹配，请核对昵称或补充主页链接',
         });
         continue;
       }
-      const authFile = path.join(AUTH_DIR, `${c.platform}_cookies.json`);
-      const cArgs = ['--action', 'creator-catalog', '--auth-file', authFile, '--max-items', '150', '--max-scrolls', '14'];
+
+      const cArgs = ['--action', 'creator-catalog', '--auth-file', authFile, '--max-items', '150', '--max-scrolls', '16'];
       if (c.sec_uid) cArgs.push('--sec-uid', c.sec_uid);
       else if (c.profile_url) cArgs.push('--creator-url', c.profile_url);
 
@@ -865,16 +796,40 @@ async function cmdPlan(args) {
           cold_archived_pending: archivedOlder.length,
         });
       } else {
-        for (const pk of unseenPosts) {
+        creatorSyncedIds.push(c.id);
+        const { freshPosts, staleOlderPosts } = filterIncrementalCreatorPosts({
+          posts: unseenPosts,
+          lastSyncAt: c.last_sync_at || '',
+          recentHours: c.recent_hours || 48,
+        });
+        for (const pk of freshPosts) {
           creatorSelectedKeys.add(pk.video_key);
           rawEntries.push(pk);
+        }
+        for (const ar of staleOlderPosts) {
+          const entry = {
+            video_key: ar.video_key,
+            platform: ar.platform,
+            video_id: ar.video_id,
+            title: ar.title,
+            author: ar.author,
+            url: ar.url,
+            source_list: '关注博主',
+            digg_count: normalizeCount(ar.digg_count),
+            comment_count: normalizeCount(ar.comment_count),
+            value_score: ar._score || 0,
+            published_at: normalizeDate(ar.published_at, ''),
+          };
+          creatorColdArchive.push(entry);
+          incrementalCreatorColdArchive.push(entry);
         }
         creatorSummary.push({
           id: c.id,
           nickname: c.nickname,
           mode: 'incremental',
           scanned: posts.length,
-          picked_new: unseenPosts.length,
+          picked_new: freshPosts.length,
+          archived_old_spillover: staleOlderPosts.length,
         });
       }
     }
@@ -951,6 +906,7 @@ async function cmdPlan(args) {
   const newCandidates = [];
   let alreadyKnownCount = 0;
   let requeuedFailedCount = 0;
+  let upgradedFromColdCount = 0;
 
   for (const item of allScanned) {
     if (known.penetrated.has(item.video_key)) {
@@ -965,12 +921,32 @@ async function cmdPlan(args) {
       alreadyKnownCount += 1;
       continue;
     }
-    if (mode === 'incremental' && known.cold.has(item.video_key) && !creatorSelectedKeys.has(item.video_key)) {
+    const coldCheck = shouldSkipColdArchive({
+      mode,
+      item,
+      coldSources: known.coldSources,
+      creatorSelectedKeys,
+    });
+    if (coldCheck.skip) {
       alreadyKnownCount += 1;
       continue;
     }
+    if (coldCheck.upgradedFromCold) {
+      item._upgraded_from_cold = coldCheck.previousSource;
+      upgradedFromColdCount += 1;
+    }
     item.base_score = scoreCandidateObjective(item);
     newCandidates.push(item);
+  }
+
+  // If no new candidates require prepare/commit, still safely archive old creator spillover & update incremental creator sync timestamps
+  if (newCandidates.length === 0) {
+    if (incrementalCreatorColdArchive.length > 0) {
+      store.archiveColdItems(incrementalCreatorColdArchive);
+    }
+    for (const cid of creatorSyncedIds) {
+      store.markCreatorSynced(cid, false);
+    }
   }
 
   if (mode === 'initial_top15') {
@@ -987,6 +963,10 @@ async function cmdPlan(args) {
         .filter((x) => x.source_list !== '关注博主' || creatorSelectedKeys.has(x.video_key))
         .map((x) => x.video_key);
 
+  const scopeConfirmed = Boolean(config.scope_confirmed || config.initial_completed);
+  const scopeConfirmPrefix = !scopeConfirmed && !args.scopes
+    ? `【首次范围确认提醒】当前默认仅抓取「${scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join('+')}」。开始首次穿透前请用 1 句大白话向主人确认：① 收哪个平台（默认抖音）；② 只收收藏 / 只收喜爱 / 还是都要；③ 每晚几点定时，确认后写入 config 再穿透。`
+    : '';
   const repairSummary = scanRepairQueue(store);
   const plan = {
     ok: true,
@@ -994,26 +974,32 @@ async function cmdPlan(args) {
     mode,
     platforms,
     scopes,
+    scope_confirmed: scopeConfirmed,
     initial_top_n: topN,
     scanned_count: allScanned.length,
     scope_counts: platformScopeCounts,
+    scope_status: platformScopeStatus,
+    truncated_scopes: truncatedScopesAll,
     scope_warnings: scopeWarnings,
     creator_summary: creatorSummary,
     creators_needing_agent_action: creatorsNeedingAgentAction,
     creator_selection_pools: creatorSelectionPools,
     creator_init_ids: creatorInitIds,
+    creator_synced_ids: creatorSyncedIds,
     creator_cold_archive: creatorColdArchive,
     already_known_count: alreadyKnownCount,
     requeued_failed_count: requeuedFailedCount,
+    upgraded_from_cold_count: upgradedFromColdCount,
     repair_queue_summary: repairSummary.counts,
     new_candidates_count: newCandidates.length,
     cold_archive_total: store.getColdArchiveCount(),
     recommended_top_n: recommendedIds,
     platform_errors: platformErrors,
     selection_guidance:
-      mode === 'initial_top15'
+      scopeConfirmPrefix +
+      (mode === 'initial_top15'
         ? `当前为首次冷启动，共发现 ${newCandidates.length} 条未穿透视频。若你（Agent）拥有关于主人的长期记忆与兴趣偏好，请优先结合主人记忆从 candidates 中自选最有价值的 ${topN} 条 video_key 传给 prepare --ids；若无记忆，直接运行 prepare 即可使用客观综合分 Top ${topN}。其余历史条目将在 commit 时自动归入冷库，后续将全量穿透所有新增视频。`
-        : `当前为全量增量模式（不设上限），常规收藏/喜爱新增全量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。如 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，请顺手跑 node pipeline.mjs repair 自动补录！`,
+        : `当前为全量增量模式（不设上限），已配置的抓取范围（${scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join('+')}）新增全量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。如 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，请顺手跑 node pipeline.mjs repair 自动补录！`),
     candidates: newCandidates,
   };
 
@@ -1028,14 +1014,19 @@ async function cmdPlan(args) {
         ok: true,
         plan_path: planOut,
         mode: plan.mode,
+        configured_scopes: scopes,
+        scope_confirmed: scopeConfirmed,
         scanned_count: plan.scanned_count,
         scope_counts: plan.scope_counts,
+        scope_status: plan.scope_status,
+        truncated_scopes: plan.truncated_scopes,
         scope_warnings: plan.scope_warnings,
         creator_summary: creatorSummary,
         creators_needing_agent_action: creatorsNeedingAgentAction,
         creator_selection_pools_count: creatorSelectionPools.length,
         already_known_count: plan.already_known_count,
         requeued_failed_count: requeuedFailedCount,
+        upgraded_from_cold_count: upgradedFromColdCount,
         repair_queue_summary: repairSummary.counts,
         new_candidates_count: plan.new_candidates_count,
         recommended_count: recommendedIds.length,
@@ -1103,11 +1094,72 @@ async function cmdPrepare(args) {
   const deleteSource = true; // always clean raw tmp_videos copy after visually-lossless compression
   const skipWhisper = Boolean(args['skip-whisper']);
 
+  const outPath = path.resolve(String(args.out || path.join(WORK_DIR, 'packs_ready.json')));
+  const resumeEnabled = !localMap && !args['no-resume'];
   const packs = [];
   const levelCounts = { L4: 0, L3: 0, L2: 0, L1: 0 };
   let downloadFailed = 0;
   let videoTargetCount = 0;
   let cachedVideoCount = 0;
+  let resumedCount = 0;
+
+  const coldCandidatesPayload = coldCandidates.map((c) => ({
+    video_key: c.video_key,
+    platform: c.platform,
+    video_id: c.video_id,
+    title: c.title,
+    author: c.author,
+    url: c.url,
+    source_list: c.source_list,
+    digg_count: c.digg_count,
+    comment_count: c.comment_count,
+    value_score: c.base_score || 0,
+    published_at: c.published_at,
+  }));
+
+  const buildReadyPayload = (storageStatus, inProgress) => ({
+    ok: true,
+    in_progress: inProgress,
+    completed_count: packs.length,
+    total_count: targets.length,
+    prepared_at: new Date().toISOString(),
+    run_meta: {
+      mode: plan.mode,
+      platforms: plan.platforms || ['douyin'],
+      scopes: plan.scopes || ['favorite'],
+      scanned_count: plan.scanned_count || candidates.length,
+      already_known_count: plan.already_known_count || 0,
+      target_count: targets.length,
+      resumed_count: resumedCount,
+      download_failed_count: downloadFailed,
+      level_counts: { ...levelCounts },
+      started_at: startedAt,
+      prepare_duration_sec: Math.max(1, Math.round((Date.now() - t0) / 1000)),
+      creator_init_ids: Array.isArray(plan.creator_init_ids) ? plan.creator_init_ids : [],
+      creator_synced_ids: Array.isArray(plan.creator_synced_ids) ? plan.creator_synced_ids : [],
+      creator_cold_archive: Array.isArray(plan.creator_cold_archive) ? plan.creator_cold_archive : [],
+      cold_archive_candidates: coldCandidatesPayload,
+    },
+    storage_status: storageStatus,
+    editorial_contract: EDITORIAL_CONTRACT,
+    user_style_memory: styleMemory,
+    packs,
+  });
+
+  const persistSingleAndCheckpoint = (packObj, packJsonPath) => {
+    const stamped = {
+      _pack_schema: 2,
+      _prepared_at: packObj._prepared_at || new Date().toISOString(),
+      ...packObj,
+    };
+    packs.push(stamped);
+    try {
+      fs.writeFileSync(packJsonPath, JSON.stringify(stamped, null, 2), 'utf8');
+    } catch {}
+    try {
+      fs.writeFileSync(outPath, JSON.stringify(buildReadyPayload(null, true), null, 2), 'utf8');
+    } catch {}
+  };
 
   for (let i = 0; i < targets.length; i++) {
     const item = targets[i];
@@ -1117,6 +1169,34 @@ async function cmdPrepare(args) {
     const tmpMetaPath = path.join(TMP_VIDEO_DIR, `${safeName}_meta.json`);
     const tmpArticlePath = path.join(TMP_VIDEO_DIR, `${safeName}_article.txt`);
     const packJsonPath = path.join(WORK_DIR, `pack_${safeName}.json`);
+
+    // Resume checkpoint: reuse intact pack generated within 24h so long batches interrupted by timeouts seamlessly continue!
+    if (resumeEnabled && fs.existsSync(packJsonPath)) {
+      try {
+        const cachedRaw = JSON.parse(fs.readFileSync(packJsonPath, 'utf8'));
+        const reusable = pickReusablePreparedPack({ existingPack: cachedRaw, item, mediaDir: MEDIA_DIR });
+        if (reusable) {
+          const lvl = ['L4', 'L3', 'L2', 'L1'].includes(reusable.penetration_level) ? reusable.penetration_level : 'L4';
+          levelCounts[lvl] += 1;
+          if ((reusable.media_kind || 'video') === 'video') {
+            videoTargetCount += 1;
+            if (reusable.local_video_path) cachedVideoCount += 1;
+          }
+          resumedCount += 1;
+          persistSingleAndCheckpoint(
+            {
+              ...reusable,
+              source_list: item.source_list || reusable.source_list,
+              creator_zone: Boolean(item.creator_zone || reusable.creator_zone),
+              value_score: item.base_score || reusable.value_score || 0,
+              resumed_from_checkpoint: true,
+            },
+            packJsonPath
+          );
+          continue;
+        }
+      } catch {}
+    }
 
     await reportProgress({
       active: true,
@@ -1197,36 +1277,39 @@ async function cmdPrepare(args) {
       cleanupTemps();
       downloadFailed += 1;
       levelCounts.L1 += 1;
-      packs.push({
-        video_key: item.video_key,
-        platform: item.platform,
-        video_id: item.video_id,
-        url: item.url,
-        original_title: item.title,
-        clean_title_hint: cleanEditorialTitle(item.title),
-        author: item.author,
-        author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
-        author_avatar: dlMeta.author_avatar || item.author_avatar || '',
-        creator_zone: Boolean(item.creator_zone),
-        media_kind: mediaKind,
-        published_at: item.published_at,
-        collected_at: getBeijingDateString(),
-        duration: item.duration,
-        cover_url: item.cover_url,
-        source_list: item.source_list,
-        digg_count: item.digg_count,
-        comment_count: item.comment_count,
-        top_comments: dlMeta.comments || [],
-        value_score: item.base_score || 0,
-        penetration_level: 'L1',
-        penetration_note: `轻量元数据降级：${failReason}`,
-        is_talking_head: false,
-        keyframes: [],
-        contact_sheet_path: '',
-        contact_sheet_abs: '',
-        transcript: '',
-        deleted_source: false,
-      });
+      persistSingleAndCheckpoint(
+        {
+          video_key: item.video_key,
+          platform: item.platform,
+          video_id: item.video_id,
+          url: item.url,
+          original_title: item.title,
+          clean_title_hint: cleanEditorialTitle(item.title),
+          author: item.author,
+          author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
+          author_avatar: dlMeta.author_avatar || item.author_avatar || '',
+          creator_zone: Boolean(item.creator_zone),
+          media_kind: mediaKind,
+          published_at: item.published_at,
+          collected_at: getBeijingDateString(),
+          duration: item.duration,
+          cover_url: item.cover_url,
+          source_list: item.source_list,
+          digg_count: item.digg_count,
+          comment_count: item.comment_count,
+          top_comments: dlMeta.comments || [],
+          value_score: item.base_score || 0,
+          penetration_level: 'L1',
+          penetration_note: `轻量元数据降级：${failReason}`,
+          is_talking_head: false,
+          keyframes: [],
+          contact_sheet_path: '',
+          contact_sheet_abs: '',
+          transcript: '',
+          deleted_source: false,
+        },
+        packJsonPath
+      );
       continue;
     }
 
@@ -1280,7 +1363,47 @@ async function cmdPrepare(args) {
       try { if (deleteSource && fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
       downloadFailed += 1;
       levelCounts.L1 += 1;
-      packs.push({
+      persistSingleAndCheckpoint(
+        {
+          video_key: item.video_key,
+          platform: item.platform,
+          video_id: item.video_id,
+          url: item.url,
+          original_title: item.title,
+          clean_title_hint: cleanEditorialTitle(item.title),
+          author: item.author,
+          author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
+          author_avatar: dlMeta.author_avatar || item.author_avatar || '',
+          creator_zone: Boolean(item.creator_zone),
+          media_kind: mediaKind,
+          published_at: item.published_at,
+          collected_at: getBeijingDateString(),
+          duration: item.duration,
+          cover_url: item.cover_url,
+          local_video_path: cachedVideoRel,
+          source_list: item.source_list,
+          digg_count: item.digg_count,
+          comment_count: item.comment_count,
+          top_comments: dlMeta.comments || [],
+          value_score: item.base_score || 0,
+          penetration_level: 'L1',
+          penetration_note: `音画解析异常降级：${pen.error || '未知错误'}`,
+          is_talking_head: false,
+          keyframes: [],
+          contact_sheet_path: '',
+          contact_sheet_abs: '',
+          transcript: '',
+          deleted_source: deleteSource,
+        },
+        packJsonPath
+      );
+      continue;
+    }
+
+    const lvl = ['L4', 'L3', 'L2', 'L1'].includes(pen.penetration_level) ? pen.penetration_level : 'L1';
+    levelCounts[lvl] += 1;
+    persistSingleAndCheckpoint(
+      {
         video_key: item.video_key,
         platform: item.platform,
         video_id: item.video_id,
@@ -1291,65 +1414,31 @@ async function cmdPrepare(args) {
         author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
         author_avatar: dlMeta.author_avatar || item.author_avatar || '',
         creator_zone: Boolean(item.creator_zone),
-        media_kind: mediaKind,
+        media_kind: finalKind,
         published_at: item.published_at,
         collected_at: getBeijingDateString(),
-        duration: item.duration,
+        duration: pen.duration || item.duration,
         cover_url: item.cover_url,
-        local_video_path: cachedVideoRel,
         source_list: item.source_list,
         digg_count: item.digg_count,
         comment_count: item.comment_count,
         top_comments: dlMeta.comments || [],
         value_score: item.base_score || 0,
-        penetration_level: 'L1',
-        penetration_note: `音画解析异常降级：${pen.error || '未知错误'}`,
-        is_talking_head: false,
-        keyframes: [],
-        contact_sheet_path: '',
-        contact_sheet_abs: '',
-        transcript: '',
-        deleted_source: deleteSource,
-      });
-      continue;
-    }
-
-    const lvl = ['L4', 'L3', 'L2', 'L1'].includes(pen.penetration_level) ? pen.penetration_level : 'L1';
-    levelCounts[lvl] += 1;
-    packs.push({
-      video_key: item.video_key,
-      platform: item.platform,
-      video_id: item.video_id,
-      url: item.url,
-      original_title: item.title,
-      clean_title_hint: cleanEditorialTitle(item.title),
-      author: item.author,
-      author_sec_uid: dlMeta.author_sec_uid || item.author_sec_uid || '',
-      author_avatar: dlMeta.author_avatar || item.author_avatar || '',
-      creator_zone: Boolean(item.creator_zone),
-      media_kind: finalKind,
-      published_at: item.published_at,
-      collected_at: getBeijingDateString(),
-      duration: pen.duration || item.duration,
-      cover_url: item.cover_url,
-      source_list: item.source_list,
-      digg_count: item.digg_count,
-      comment_count: item.comment_count,
-      top_comments: dlMeta.comments || [],
-      value_score: item.base_score || 0,
-      penetration_level: lvl,
-      penetration_note: pen.penetration_note || '',
-      is_talking_head: Boolean(pen.is_talking_head),
-      keyframes: pen.keyframes || [],
-      best_cover_index: Number(pen.best_cover_index || 1),
-      contact_sheet_path: pen.contact_sheet_path || '',
-      contact_sheet_abs: pen.contact_sheet_abs || '',
-      local_video_path: cachedVideoRel,
-      video_compression: videoCompression,
-      transcript: pen.transcript || '',
-      deleted_source: Boolean(pen.deleted_source),
-      elapsed_sec: pen.elapsed_sec || 0,
-    });
+        penetration_level: lvl,
+        penetration_note: pen.penetration_note || '',
+        is_talking_head: Boolean(pen.is_talking_head),
+        keyframes: pen.keyframes || [],
+        best_cover_index: Number(pen.best_cover_index || 1),
+        contact_sheet_path: pen.contact_sheet_path || '',
+        contact_sheet_abs: pen.contact_sheet_abs || '',
+        local_video_path: cachedVideoRel,
+        video_compression: videoCompression,
+        transcript: pen.transcript || '',
+        deleted_source: Boolean(pen.deleted_source),
+        elapsed_sec: pen.elapsed_sec || 0,
+      },
+      packJsonPath
+    );
   }
 
   const guardStore = createDatabase(DB_PATH, CONFIG_PATH);
@@ -1362,41 +1451,7 @@ async function cmdPrepare(args) {
   });
   guardStore.close();
 
-  const readyPayload = {
-    ok: true,
-    prepared_at: new Date().toISOString(),
-    run_meta: {
-      mode: plan.mode,
-      platforms: plan.platforms || ['douyin'],
-      scopes: plan.scopes || ['favorite', 'like'],
-      scanned_count: plan.scanned_count || candidates.length,
-      already_known_count: plan.already_known_count || 0,
-      target_count: targets.length,
-      download_failed_count: downloadFailed,
-      level_counts: levelCounts,
-      started_at: startedAt,
-      prepare_duration_sec: Math.max(1, Math.round((Date.now() - t0) / 1000)),
-      creator_init_ids: Array.isArray(plan.creator_init_ids) ? plan.creator_init_ids : [],
-      creator_cold_archive: Array.isArray(plan.creator_cold_archive) ? plan.creator_cold_archive : [],
-      cold_archive_candidates: coldCandidates.map((c) => ({
-        video_key: c.video_key,
-        platform: c.platform,
-        video_id: c.video_id,
-        title: c.title,
-        author: c.author,
-        url: c.url,
-        source_list: c.source_list,
-        digg_count: c.digg_count,
-        comment_count: c.comment_count,
-        value_score: c.base_score || 0,
-        published_at: c.published_at,
-      })),
-    },
-    storage_status: guardRes.storage,
-    editorial_contract: EDITORIAL_CONTRACT,
-    user_style_memory: styleMemory,
-    packs,
-  };
+  const readyPayload = buildReadyPayload(guardRes.storage, false);
 
   await reportProgress({
     active: targets.length > 0,
@@ -1406,7 +1461,6 @@ async function cmdPrepare(args) {
     current_title: '',
   });
 
-  const outPath = path.resolve(String(args.out || path.join(WORK_DIR, 'packs_ready.json')));
   fs.writeFileSync(outPath, JSON.stringify(readyPayload, null, 2), 'utf8');
 
   // Auto-chunk into small forced-injection batches (default 3 videos/batch) so Agents never suffer context dilution or laziness
@@ -1422,6 +1476,7 @@ async function cmdPrepare(args) {
         batch_size: manifest.batch_size,
         batch_count: manifest.total_batches,
         target_count: targets.length,
+        resumed_count: resumedCount,
         video_target_count: videoTargetCount,
         cached_video_count: cachedVideoCount,
         video_cache_enabled: cacheVideoEnabled,
@@ -1753,15 +1808,31 @@ async function cmdCommit(args) {
   const shouldFinalizeRun = !isSingleIncremental && allBatchesDone;
 
   if (shouldFinalizeRun) {
+    const knownAfterCommit = store.getKnownVideoKeys();
     const shouldArchiveRest = meta.mode === 'initial_top15' || Boolean(args['archive-rest']);
     if (shouldArchiveRest && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
-      coldArchived += store.archiveColdItems(meta.cold_archive_candidates);
+      const cleanCold = meta.cold_archive_candidates.filter((x) => x?.video_key && !knownAfterCommit.penetrated.has(x.video_key));
+      coldArchived += store.archiveColdItems(cleanCold);
     }
+    const creatorColdToArchive = [];
     if (Array.isArray(meta.creator_cold_archive) && meta.creator_cold_archive.length > 0) {
-      coldArchived += store.archiveColdItems(meta.creator_cold_archive);
+      creatorColdToArchive.push(...meta.creator_cold_archive);
+    }
+    // Also archive unselected creator-pool items when Agent overrode default top15 via --ids in incremental mode
+    if (!shouldArchiveRest && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
+      for (const c of meta.cold_archive_candidates) {
+        if (c?.source_list === '关注博主') creatorColdToArchive.push(c);
+      }
+    }
+    if (creatorColdToArchive.length > 0) {
+      const cleanCreatorCold = creatorColdToArchive.filter((x) => x?.video_key && !knownAfterCommit.penetrated.has(x.video_key));
+      coldArchived += store.archiveColdItems(cleanCreatorCold);
     }
     if (Array.isArray(meta.creator_init_ids) && meta.creator_init_ids.length > 0) {
       for (const cid of meta.creator_init_ids) store.markCreatorSynced(cid, true);
+    }
+    if (Array.isArray(meta.creator_synced_ids) && meta.creator_synced_ids.length > 0) {
+      for (const cid of meta.creator_synced_ids) store.markCreatorSynced(cid, false);
     }
     if (meta.mode === 'initial_top15' && aggSuccessCount > 0) {
       store.saveConfig({ initial_completed: true });
@@ -1786,7 +1857,7 @@ async function cmdCommit(args) {
       {
         mode: meta.mode || 'manual',
         platforms: meta.platforms || ['douyin'],
-        scopes: meta.scopes || ['favorite', 'like'],
+        scopes: meta.scopes || ['favorite'],
         status: failedCount === 0 ? 'success' : 'partial',
         scanned_count: meta.scanned_count || aggSuccessCount,
         target_count: targetCount,
@@ -1805,7 +1876,7 @@ async function cmdCommit(args) {
       0
     );
 
-    store.setSetting('last_scheduled_run_date', getBeijingDateString());
+    store.setSetting('last_scheduled_run_date', resolveScheduledRunDate(startedAt, finishedAt));
     store.setSetting('last_scheduled_run_at', finishedAt);
   } else if (batchEntry) {
     summaryText = `第 ${batchNum} / ${totalBatches} 批质检通过并已入库 ${items.length} 条，剩余 ${remainingBatches} 批待处理`;
@@ -1838,7 +1909,7 @@ async function cmdCommit(args) {
     ? `【请勿停手，继续执行下一批】第 ${batchNum}/${totalBatches} 批已通过硬质检入库，还剩 ${remainingBatches} 批未完成。请立即执行 node "${__filename}" next-batch（或 MCP clipvault_next_batch）领取下一批！`
     : meta.mode === 'initial_top15'
       ? `【请用自然大白话一并告知主人（绝不提 JSON/CLI/SQLite）】① 建议把当前对话“置顶”，以后每晚自动穿透战报与随时查收藏都在这里；② 本次所有新视频已压缩缓存到本地，点开卡片就能在双栏放映室里边播边看重点高亮与热评（当前软件+视频共占 ${storageNow.total_label} / ${storageNow.max_limit_gb}G 上限）；③ 告诉主人你已经接管她的视频知识库，随时可以直接这样使唤你：“帮我查之前藏的 XX 教程”、“把这个博主加进重点关注”、“把之前没缓存的旧视频也缓存成可播放”、“把每晚定时或空间上限改一下”。`
-      : `【请用简短大白话汇报】告知主人本次穿透成功条数、本地可播放条数、L4/L3/L2/L1 分布以及当前总占用（${storageNow.total_label} / ${storageNow.max_limit_gb}G）；若 plan 发现有重点博主缺主页链接，顺手自然问一下主人。`;
+      : `【请用简短大白话汇报】告知主人本次穿透成功条数、本地可播放条数、L4/L3/L2/L1 分布以及当前总占用（${storageNow.total_label} / ${storageNow.max_limit_gb}G）；若自动寻人遇到重名重点博主候选，顺手请主人确认哪一位。`;
 
   console.log(
     JSON.stringify(
@@ -1894,7 +1965,7 @@ async function cmdCreators() {
         missing_profile_url_nicknames: missingUrl,
         agent_hint:
           missingUrl.length > 0
-            ? `以下重点关注博主缺少主页链接，无法拉取其近 1 年历史作品：${missingUrl.join('、')}。请你用大白话问主人要一下主页分享链接后用 follow 命令补全。`
+            ? `以下重点关注博主尚未补全主页地址：${missingUrl.join('、')}。运行 plan 或 follow 时系统将自动从库内已有视频反查或抖音站内搜人定位主页（仅重名时才需向主人确认哪一位，无需让主人手动找链接）。`
             : '所有重点关注博主均已就绪。',
       },
       null,
@@ -1917,7 +1988,7 @@ async function cmdFollow(args) {
     process.exit(1);
   }
   const store = createDatabase(DB_PATH, CONFIG_PATH);
-  const creator = store.upsertFollowedCreator({
+  let creator = store.upsertFollowedCreator({
     platform,
     nickname,
     profile_url: profileUrl,
@@ -1926,9 +1997,40 @@ async function cmdFollow(args) {
     history_days: args['history-days'] ? Number(args['history-days']) : 365,
     recent_hours: args['recent-hours'] ? Number(args['recent-hours']) : 48,
   });
+
+  let autoResolve = null;
+  if (creator && !creator.sec_uid && !creator.profile_url && creator.nickname && !args['no-resolve']) {
+    const authFile = path.join(AUTH_DIR, `${platform}_cookies.json`);
+    const knownUrls = store.findKnownVideoUrlsByAuthor(creator.nickname, platform, 3);
+    const rArgs = ['--action', 'resolve-creator', '--auth-file', authFile, '--nickname', creator.nickname];
+    if (knownUrls.length > 0) rArgs.push('--video-url', knownUrls.join(','));
+    const rRes = await runAdapter(platform, rArgs, 160_000);
+    autoResolve = {
+      resolved: Boolean(rRes.ok && rRes.resolved),
+      via: rRes.via || '',
+      ambiguous: Boolean(rRes.ambiguous),
+      candidates: Array.isArray(rRes.candidates) ? rRes.candidates.slice(0, 3) : [],
+      reason: rRes.reason || '',
+    };
+    if (rRes.ok && rRes.resolved && rRes.creator?.sec_uid) {
+      const updated = store.upsertFollowedCreator({
+        platform,
+        sec_uid: rRes.creator.sec_uid,
+        nickname: rRes.creator.nickname || creator.nickname,
+        avatar_url: rRes.creator.avatar_url || creator.avatar_url,
+        profile_url: rRes.creator.profile_url || '',
+        signature: rRes.creator.signature || creator.signature,
+        follower_count: rRes.creator.follower_count || creator.follower_count,
+        initial_top_n: creator.initial_top_n,
+        history_days: creator.history_days,
+        recent_hours: creator.recent_hours,
+      });
+      if (updated) creator = updated;
+    }
+  }
   store.close();
   await notifyLiveServer({ reason: 'creator_added', creator_id: creator?.id });
-  console.log(JSON.stringify({ ok: Boolean(creator), creator }, null, 2));
+  console.log(JSON.stringify({ ok: Boolean(creator), creator, auto_resolve: autoResolve }, null, 2));
 }
 
 async function cmdUnfollow(args) {

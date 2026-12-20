@@ -9,6 +9,7 @@ import { listAdapters, getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { evaluateScheduleStatus } from './schedule.mjs';
 import { resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard } from './video-cache.mjs';
+import { resolveDemoAssetsDir } from './demo-showcase.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +20,7 @@ const DATA_DIR = RUNTIME.dataDir;
 const DB_PATH = RUNTIME.dbPath;
 const CONFIG_MIRROR_PATH = RUNTIME.configPath;
 const MEDIA_DIR = RUNTIME.mediaDir;
+const DEMO_ASSETS_DIR = resolveDemoAssetsDir(APP_ROOT);
 const AUTH_DIR = RUNTIME.authDir;
 const WORK_DIR = RUNTIME.workDir;
 const INBOX_DIR = RUNTIME.inboxDir;
@@ -30,7 +32,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '2.1.0';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '2.2.0';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -478,13 +480,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Serve local keyframe images & optional saved MP4 videos safely (with HTTP Range for instant seeking!)
-    if (method === 'GET' && pathname.startsWith('/api/media/')) {
-      const decoded = safeDecodeUri(pathname.slice('/api/media/'.length));
+    const serveRangedMedia = (baseDir, relEncoded) => {
+      const decoded = safeDecodeUri(relEncoded);
       if (decoded === null) return sendJson(res, 400, { error: '无效的媒体路径编码' });
       const rel = decoded.replace(/^\/+/, '');
-      const resolved = path.resolve(MEDIA_DIR, rel);
-      if (!isInsideDir(resolved, MEDIA_DIR) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      const resolved = path.resolve(baseDir, rel);
+      if (!isInsideDir(resolved, baseDir) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
         return sendJson(res, 404, { error: '媒体文件不存在' });
       }
       const stat = fs.statSync(resolved);
@@ -520,7 +521,16 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'public, max-age=3600',
       });
       fs.createReadStream(resolved).pipe(res);
-      return;
+    };
+
+    // Serve local keyframe images & optional saved MP4 videos safely (with HTTP Range for instant seeking!)
+    if (method === 'GET' && pathname.startsWith('/api/media/')) {
+      return serveRangedMedia(MEDIA_DIR, pathname.slice('/api/media/'.length));
+    }
+
+    // Serve built-in showcase demo video & keyframes safely (with HTTP Range 206 streaming!)
+    if (method === 'GET' && pathname.startsWith('/api/demo-assets/')) {
+      return serveRangedMedia(DEMO_ASSETS_DIR, pathname.slice('/api/demo-assets/'.length));
     }
 
     // Master preferences config (read by UI & external Agents)
@@ -674,6 +684,34 @@ const server = http.createServer(async (req, res) => {
       const created = store.upsertFollowedCreator(payload);
       if (!created) return sendJson(res, 400, { ok: false, error: '请提供博主名称或抖音主页链接' });
       broadcast('vault_updated', { reason: 'creator_added', creator_id: created.id });
+
+      // Non-blocking background auto-resolve if profile/sec_uid is still missing and platform auth cookie exists
+      const authFileBg = path.join(AUTH_DIR, `${platformId}_cookies.json`);
+      if (!created.sec_uid && !created.profile_url && created.nickname && fs.existsSync(authFileBg)) {
+        const knownUrls = store.findKnownVideoUrlsByAuthor(created.nickname, platformId, 3);
+        const rArgs = ['--action', 'resolve-creator', '--auth-file', authFileBg, '--nickname', created.nickname];
+        if (knownUrls.length > 0) rArgs.push('--video-url', knownUrls.join(','));
+        runAdapter(platformId, rArgs, 160_000)
+          .then((rRes) => {
+            if (rRes?.ok && rRes.resolved && rRes.creator?.sec_uid) {
+              store.upsertFollowedCreator({
+                platform: platformId,
+                sec_uid: rRes.creator.sec_uid,
+                nickname: rRes.creator.nickname || created.nickname,
+                avatar_url: rRes.creator.avatar_url || created.avatar_url,
+                profile_url: rRes.creator.profile_url || '',
+                signature: rRes.creator.signature || created.signature,
+                follower_count: rRes.creator.follower_count || created.follower_count,
+                initial_top_n: created.initial_top_n,
+                history_days: created.history_days,
+                recent_hours: created.recent_hours,
+              });
+              broadcast('vault_updated', { reason: 'creator_resolved', creator_id: created.id });
+            }
+          })
+          .catch(() => {});
+      }
+
       return sendJson(res, 200, { ok: true, creator: created });
     }
     const creatorDelMatch = pathname.match(/^\/api\/creators\/(\d+)$/);
@@ -766,7 +804,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/demo/load') {
-      const result = store.loadDemoData();
+      const result = store.loadDemoData(APP_ROOT);
       broadcast('vault_updated', { reason: 'demo_load', ...result });
       return sendJson(res, 200, { ok: true, ...result });
     }

@@ -6,7 +6,51 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export type ThemeId = 'liquid-glass' | 'warm-paper' | 'starry-obsidian';
+export type VisualEffectsMode = 'basic' | 'smooth' | 'particle';
 export type PenetrationLevel = 'L4' | 'L3' | 'L2' | 'L1' | 'L0';
+
+export const FX_MODE_STORAGE_KEY = 'clipvault-fx-mode';
+
+export function readSavedFxMode(): VisualEffectsMode {
+  try {
+    const v = localStorage.getItem(FX_MODE_STORAGE_KEY);
+    if (v === 'basic' || v === 'smooth' || v === 'particle') return v;
+  } catch {}
+  return 'smooth';
+}
+
+const SLOT_ACCENT_LIGHT: Record<number, string> = {
+  [-1]: '#64748B',
+  0: '#2563EB',
+  1: '#0D9488',
+  2: '#D97706',
+  3: '#3B82F6',
+  4: '#A855F7',
+  5: '#EA580C',
+  6: '#16A34A',
+  7: '#92400E',
+  8: '#7C3AED',
+  9: '#EC4899',
+};
+
+const SLOT_ACCENT_DARK: Record<number, string> = {
+  [-1]: '#94A3B8',
+  0: '#60A5FA',
+  1: '#2DD4BF',
+  2: '#FBBF24',
+  3: '#818CF8',
+  4: '#E879F9',
+  5: '#FB923C',
+  6: '#34D399',
+  7: '#FDBA74',
+  8: '#C084FC',
+  9: '#F472B6',
+};
+
+export function getCategoryAccentHex(slot: number, isDark = false): string {
+  const map = isDark ? SLOT_ACCENT_DARK : SLOT_ACCENT_LIGHT;
+  return map[slot] ?? (isDark ? '#7DA6FF' : '#0071E3');
+}
 
 // 轻量通俗默认参考分类（绝不限制：Agent 与用户可自由新建任意人话分类，均自动匹配高级矿物色）
 export const CATEGORIES = [
@@ -119,7 +163,13 @@ export function safeHttpUrl(raw?: string): string {
 
 export function safeMediaSrc(raw?: string): string {
   if (!raw) return '';
-  if (raw.startsWith('/api/media/') || raw.startsWith('data:image/svg+xml;base64,')) return raw;
+  if (
+    raw.startsWith('/api/media/') ||
+    raw.startsWith('/api/demo-assets/') ||
+    raw.startsWith('data:image/svg+xml;base64,')
+  ) {
+    return raw;
+  }
   return safeHttpUrl(raw);
 }
 
