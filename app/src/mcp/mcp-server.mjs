@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * ClipVault 2.0 Zero-Dependency Local MCP Server (stdio JSON-RPC 2.0)
- * 像 AI 界的 USB-C 接口：让任意支持 MCP 的 Agent（Claude / Cursor / Antigravity / OpenClaw / Codex 等）
- * 不仅能在自己的对话框里查视频、看关键帧/热评/逐字稿，还能全权维护 ClipVault 的日常运维：
- * 重点关注博主管理、1年内15精品专区查阅、卡片内容编辑与风格学习、穿透配置与策略管理。
+ * ClipVault 3.0 Zero-Dependency Local MCP Server (stdio JSON-RPC 2.0 · 19 Tools)
+ * 像 AI 界的 USB-C 接口：让任意支持 MCP 的 Agent（Claude / Cursor / Antigravity / OpenClaw / Codex / 豆包等）
+ * 既能管好「主知识库 + 重点博主专区」，也能在严格隔离的「复利视频工作站」里管理对标博主、
+ * 立即/排期拆解爆款结构、产出复刻资产包（可一键交接豆包/Codex 剪辑、阿杜导演等 AI 剪辑工具），并只读检索主人的「个人知识沉淀池」。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,6 +13,8 @@ import readline from 'node:readline';
 import { createDatabase } from '../server/db.mjs';
 import { resolveRuntimePaths } from '../server/paths.mjs';
 import { computeStorageStatus, enforceStorageGuard } from '../server/video-cache.mjs';
+import { buildBaselineDeconstruct, buildRemixAssetPack } from '../server/compound-engine.mjs';
+import { computeVideoKey, detectPlatform, getBeijingDateString } from '../server/parser.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,9 +27,9 @@ const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json
 const APP_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '2.6.1');
+    return String(pkg.version || '3.1.0');
   } catch {
-    return '2.6.1';
+    return '3.1.0';
   }
 })();
 
@@ -73,6 +75,14 @@ function buildAgentReminder(store) {
   if (l1Count > 0) {
     reminders.push(
       `库内有 ${l1Count} 条此前下载失败降级为 L1 的视频，可调用 clipvault_repair_queue(action="repair") 自动补录校验。`
+    );
+  }
+  const pendingCompound = store.listCompoundTasks({ status: 'pending' });
+  if (pendingCompound.length > 0) {
+    const nowCnt = pendingCompound.filter((t) => t.mode === 'now').length;
+    const nextCnt = pendingCompound.length - nowCnt;
+    reminders.push(
+      `「复利视频工作站」有 ${pendingCompound.length} 条待拆解任务（立即拆解 ${nowCnt} / 下次顺便拆 ${nextCnt}），请调用 clipvault_compound_list 查看并用 clipvault_compound_commit 提交结构化爆款拆解（严格保持 workspace_scope='benchmark'，绝不混入主库或重点博主区）。`
     );
   }
   return reminders;
@@ -250,8 +260,82 @@ const TOOLS = [
     },
   },
   {
+    name: 'clipvault_compound_list',
+    description: '【3.0 复利视频工作站 · 严格域隔离】查看独立的「复利视频工作站」总览：全部对标博主（role=benchmark）、对标爆款视频与拆解状态、待拆解任务队列（立即/下次）、黄金3秒钩子库、评论选题池与主人自媒体人设档案。对标数据永远与主知识库和重点关注博主区严格隔离。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platform: { type: 'string', description: '可选平台筛选：all / douyin / channels / bilibili / xiaohongshu / kuaishou' },
+        deconstruct_status: { type: 'string', description: '可选拆解状态筛选：all / done / queued_now / queued_next / running' },
+        author: { type: 'string', description: '可选按对标博主昵称筛选' },
+        q: { type: 'string', description: '可选关键词搜索' },
+      },
+    },
+  },
+  {
+    name: 'clipvault_compound_manage',
+    description: '【3.0 复利视频工作站管理】管理对标博主池、把普通视频移入/移出复利工作站、投递跨平台视频链接到拆解队列（支持立即拆解 now 或下次穿透一起拆 next），或更新主人自媒体账号人设。所有移入对标区的博主和视频会自动从主知识库与重点博主区隐藏隔离。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['add_creator', 'remove_creator', 'move_to_benchmark', 'restore_to_vault', 'enqueue_url', 'save_persona'],
+          description: '操作类型',
+        },
+        platform: { type: 'string', description: '平台 ID（douyin / channels / bilibili / xiaohongshu / kuaishou）' },
+        nickname: { type: 'string', description: '对标博主昵称（add_creator 时使用）' },
+        profile_url: { type: 'string', description: '对标博主主页链接（可选）' },
+        sec_uid: { type: 'string', description: '可选 sec_uid / mid' },
+        niche: { type: 'string', description: '赛道标签（如 AI干货 / 口播知识）' },
+        benchmark_note: { type: 'string', description: '对标学习备注' },
+        mode: { type: 'string', enum: ['now', 'next'], description: 'now=现在一键拆解，next=下次穿透顺便拆解（默认 next）' },
+        migrate_existing_videos: { type: 'boolean', description: 'add_creator 时是否把该博主已有视频自动隔离迁入工作站（默认 true）' },
+        creator_id: { type: 'number', description: 'remove_creator 时的对标博主 ID' },
+        restore_videos_to_vault: { type: 'boolean', description: 'remove_creator 时是否把其视频移回普通主库（默认 false）' },
+        ids: { type: 'array', items: { type: 'number' }, description: 'move_to_benchmark / restore_to_vault 时的视频 ID 数组' },
+        url: { type: 'string', description: 'enqueue_url 时的单条视频链接' },
+        title: { type: 'string', description: 'enqueue_url 时的可选视频标题' },
+        author: { type: 'string', description: 'enqueue_url 时的可选博主名' },
+        persona: { type: 'object', description: 'save_persona 时的自媒体人设对象 {account_name, niche, audience, tone, signature_cta, custom_rules}' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'clipvault_compound_commit',
+    description: '【3.0 复利视频工作站 · 提交深度爆款拆解】为指定对标视频写入深度结构化爆款拆解（黄金3秒钩子、五段式情绪节奏切片、爆款成因、评论区痛点选题、一键复刻脚本骨架与分镜表），自动标记对应任务完成，并返回包含本地视频/关键帧/封面绝对路径的复刻资产包供 Agent 或剪辑软件直接复用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: '对标视频条目 ID（与 video_key 二选一）' },
+        video_key: { type: 'string', description: '或传 video_key（如 douyin:74xxx / bilibili:BV1xxx）' },
+        deconstruct: {
+          type: 'object',
+          description: '结构化拆解对象：{ hook_type, hook_line, hook_why, pacing_segments: [{phase, start, end, color, purpose, summary}], viral_drivers: string[], comment_topics: string[], cta_pattern, visual_style, target_audience, remix_skeleton, remix_storyboard: [{shot, time, visual, copy, tip}], confidence_note }',
+        },
+        benchmark_niche: { type: 'string', description: '可选：更新赛道标签' },
+        benchmark_note: { type: 'string', description: '可选：更新对标笔记' },
+      },
+      required: ['deconstruct'],
+    },
+  },
+  {
+    name: 'clipvault_distillery_search',
+    description: '【只读】检索主人在「个人知识沉淀池」中亲自总结的永久沉淀笔记与已保存关键帧路径。沉淀池属于主人独有核心资产，Agent 仅可只读查阅以辅助回答或创作，严禁擅自修改或删除。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '可选搜索关键词（留空则返回全部沉淀笔记列表）' },
+        category: { type: 'string', description: '可选分类筛选' },
+        maturity: { type: 'string', enum: ['all', 'seed', 'refining', 'distilled'], description: '可选成熟度筛选：seed(萌芽) / refining(提炼中) / distilled(已入沉淀池)' },
+        limit: { type: 'number', description: '最大返回条数（默认 15）' },
+      },
+    },
+  },
+  {
     name: 'clipvault_stats',
-    description: '查看本地 ClipVault 知识库总览、领域分布、L1-L4 穿透等级统计、重点关注博主状态、本地存储占用、待提交批次数、最新批次战报与关键文件路径。',
+    description: '查看本地 ClipVault 知识库总览、领域分布、L1-L4 穿透等级统计、重点关注博主状态、复利视频工作站隔离统计、个人知识沉淀池统计、6 大原生平台能力、本地存储占用、待提交批次数、最新批次战报与关键文件路径。',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -562,6 +646,241 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    if (name === 'clipvault_compound_list') {
+      const overview = store.getCompoundStudioOverview({
+        platform: args.platform || 'all',
+        deconstruct_status: args.deconstruct_status || 'all',
+        author: args.author || 'all',
+        q: args.q || '',
+      });
+      const reminder = buildAgentReminder(store);
+      return {
+        ok: true,
+        isolation_rule: '复利视频工作站严格与主知识库及重点关注博主区隔离（workspace_scope=benchmark / role=benchmark），绝不混入普通列表。',
+        stats: overview.stats,
+        creators: overview.creators,
+        tasks: overview.tasks.slice(0, 40),
+        persona: overview.persona,
+        hook_type_counts: overview.hook_type_counts,
+        hooks_count: overview.hooks_library.length,
+        comment_topics_count: overview.comment_topics_pool.length,
+        items: overview.items.slice(0, 40).map((it) => ({
+          id: it.id,
+          video_key: it.video_key,
+          platform: it.platform,
+          title: it.title,
+          author: it.author,
+          duration: it.duration,
+          digg_count: it.digg_count,
+          penetration_level: it.penetration_level,
+          deconstruct_status: it.deconstruct_status,
+          benchmark_niche: it.benchmark_niche,
+          benchmark_note: it.benchmark_note,
+          local_video_path: it.local_video_path,
+          hook_type: it.deconstruct?.hook_type || '',
+          hook_line: it.deconstruct?.hook_line || '',
+          pacing_count: Array.isArray(it.deconstruct?.pacing_segments) ? it.deconstruct.pacing_segments.length : 0,
+        })),
+        ...(reminder.length > 0 ? { _agent_reminder: reminder } : {}),
+      };
+    }
+
+    if (name === 'clipvault_compound_manage') {
+      const action = String(args.action || '').trim();
+      const mode = args.mode === 'now' ? 'now' : 'next';
+
+      if (action === 'add_creator') {
+        const platformId = String(args.platform || detectPlatform('', args.profile_url || '') || 'douyin').trim().toLowerCase();
+        const created = store.upsertFollowedCreator({
+          platform: platformId,
+          nickname: args.nickname,
+          profile_url: args.profile_url || '',
+          sec_uid: args.sec_uid || '',
+          niche: args.niche || '',
+          benchmark_note: args.benchmark_note || '',
+          role: 'benchmark',
+          benchmark_schedule: mode,
+          migrate_existing_videos: args.migrate_existing_videos !== false,
+        });
+        if (!created) return { error: '请至少提供对标博主昵称或主页链接' };
+        const task = store.enqueueCompoundTask({
+          target_type: 'creator',
+          target_id: created.id,
+          platform: created.platform,
+          title: `对标博主 @${created.nickname}`,
+          url: created.profile_url || '',
+          author: created.nickname,
+          mode,
+        });
+        return {
+          ok: true,
+          action,
+          creator: created,
+          task,
+          isolation_note: `对标博主 @${created.nickname} 及其关联视频已隔离进「复利视频工作站」，不会出现在主知识库和重点关注博主专区。`,
+        };
+      }
+
+      if (action === 'remove_creator') {
+        const cid = Number(args.creator_id || 0);
+        if (!cid) return { error: '请提供有效的 creator_id' };
+        const ok = store.removeFollowedCreator(cid, { restoreVideosToVault: Boolean(args.restore_videos_to_vault) });
+        return ok ? { ok: true, action, removed_id: cid, restored_to_vault: Boolean(args.restore_videos_to_vault) } : { error: '未找到对应对标博主' };
+      }
+
+      if (action === 'move_to_benchmark' || action === 'restore_to_vault') {
+        const ids = Array.isArray(args.ids) ? args.ids.map(Number).filter(Boolean) : [];
+        if (!ids.length) return { error: '请提供非空视频 ids 数组' };
+        const scope = action === 'restore_to_vault' ? 'vault' : 'benchmark';
+        const moved = store.setVideoWorkspaceScope(ids, scope, {
+          deconstruct_status: scope === 'benchmark' ? (mode === 'now' ? 'queued_now' : 'queued_next') : 'none',
+          benchmark_niche: args.niche || '',
+          benchmark_note: args.benchmark_note,
+        });
+        const tasks = [];
+        if (scope === 'benchmark') {
+          for (const it of moved) {
+            const t = store.enqueueCompoundTask({
+              target_type: 'video',
+              target_id: it.id,
+              video_key: it.video_key,
+              platform: it.platform,
+              title: it.title,
+              url: it.url,
+              author: it.author,
+              mode,
+            });
+            tasks.push(t);
+            if (mode === 'now' && ((it.transcript && it.transcript.length >= 25) || (Array.isArray(it.key_points) && it.key_points.length >= 2))) {
+              const dec = buildBaselineDeconstruct(it);
+              store.saveVideoDeconstruct(it.id, dec, { status: 'done' });
+            }
+          }
+        }
+        return {
+          ok: true,
+          action,
+          scope,
+          mode,
+          moved_count: moved.length,
+          ids: moved.map((m) => m.id),
+          tasks,
+        };
+      }
+
+      if (action === 'enqueue_url') {
+        const url = String(args.url || '').trim();
+        if (!url) return { error: '请提供视频链接 url' };
+        const platform = String(args.platform || detectPlatform('', url) || 'douyin').trim().toLowerCase();
+        const title = String(args.title || '').trim() || `${platform.toUpperCase()} 对标爆款待拆解`;
+        const author = String(args.author || '').trim();
+        const videoKey = computeVideoKey({ platform, url, title, author });
+        const today = getBeijingDateString();
+        const imp = store.importItems(
+          [
+            {
+              video_key: videoKey,
+              platform,
+              source_list: '对标',
+              title,
+              author,
+              url,
+              collected_at: today,
+              published_at: today,
+              category: String(args.niche || '').trim() || '对标拆解',
+              penetration_level: 'L1',
+              tldr: mode === 'now' ? '已投递复利工作站，等待立即深度拆解' : '已排入下次穿透顺便拆解',
+              workspace_scope: 'benchmark',
+              deconstruct_status: mode === 'now' ? 'queued_now' : 'queued_next',
+              benchmark_niche: String(args.niche || '').trim(),
+              benchmark_note: String(args.benchmark_note || '').trim(),
+            },
+          ],
+          'mcp_compound_url',
+          `MCP 投递对标视频：${title}`
+        );
+        const itemId = imp.touched_ids?.[0] || 0;
+        const item = itemId ? store.getItemById(itemId) : null;
+        const task = store.enqueueCompoundTask({
+          target_type: 'video',
+          target_id: itemId,
+          video_key: item?.video_key || videoKey,
+          platform,
+          title: item?.title || title,
+          url,
+          author,
+          mode,
+        });
+        return { ok: true, action, item_id: itemId, video_key: item?.video_key || videoKey, task };
+      }
+
+      if (action === 'save_persona') {
+        const saved = store.saveCreatorPersona(args.persona || {});
+        return { ok: true, action, persona: saved };
+      }
+
+      return { error: `未知的 action: ${action}` };
+    }
+
+    if (name === 'clipvault_compound_commit') {
+      let targetId = Number(args.id || 0);
+      if (!targetId && args.video_key) {
+        const row = store.db.prepare('SELECT id FROM videos WHERE video_key = ?').get(String(args.video_key).trim());
+        if (row) targetId = Number(row.id);
+      }
+      if (!targetId) return { error: '请提供有效的视频 id 或 video_key' };
+      const existing = store.getItemById(targetId);
+      if (!existing) return { error: `未找到 ID=${targetId} 的视频条目` };
+      if (existing.workspace_scope !== 'benchmark') {
+        store.setVideoWorkspaceScope([targetId], 'benchmark', { deconstruct_status: 'running' });
+      }
+      const updated = store.saveVideoDeconstruct(targetId, args.deconstruct || {}, {
+        status: 'done',
+        benchmark_niche: args.benchmark_niche !== undefined ? String(args.benchmark_niche) : undefined,
+        benchmark_note: args.benchmark_note !== undefined ? String(args.benchmark_note) : undefined,
+      });
+      const pack = buildRemixAssetPack(updated, store.getCreatorPersona(), RUNTIME.mediaDir);
+      return {
+        ok: true,
+        id: updated.id,
+        title: updated.title,
+        workspace_scope: updated.workspace_scope,
+        deconstruct_status: updated.deconstruct_status,
+        deconstruct: updated.deconstruct,
+        remix_asset_pack: pack,
+      };
+    }
+
+    if (name === 'clipvault_distillery_search') {
+      const lim = Math.max(1, Math.min(40, Number(args.limit) || 15));
+      const notes = store
+        .listDistilledNotes({
+          q: args.query || '',
+          category: args.category || 'all',
+          maturity: args.maturity || 'all',
+        })
+        .slice(0, lim);
+      return {
+        read_only_policy: '个人沉淀池属于主人独有知识资产，MCP 严格只读，不可由 Agent 擅自修改或删除。',
+        total: notes.length,
+        distillery_dir: store.distilleryDir,
+        notes: notes.map((n) => ({
+          id: n.id,
+          title: n.title,
+          summary: n.summary,
+          category: n.category,
+          tags: n.tags,
+          maturity: n.maturity,
+          pinned: n.pinned,
+          content_md: n.content_md,
+          markdown_path: n.markdown_path,
+          saved_frames: n.saved_frames,
+          source_videos: n.source_videos,
+          updated_at: n.updated_at,
+        })),
+      };
+    }
+
     if (name === 'clipvault_stats') {
       const stats = store.getStats();
       const storage = computeStorageStatus({ appRoot: APP_ROOT, dataDir: RUNTIME.dataDir, mediaDir: RUNTIME.mediaDir, store });
@@ -569,17 +888,21 @@ async function handleToolCall(name, args = {}) {
       const reminder = buildAgentReminder(store);
       return {
         version: APP_VERSION,
+        native_platforms: ['douyin', 'channels', 'bilibili', 'xiaohongshu', 'kuaishou', 'youtube'],
         counts: stats.counts,
         levels: stats.levels,
         categories: stats.categories,
         followed_creators: stats.followed_creators,
         creator_zone_count: stats.creator_zone_count,
+        compound_stats: stats.compound_stats,
+        distillery_stats: stats.distillery_stats,
         pending_batches: batchInfo ? batchInfo.pending_count : 0,
         total_batches: batchInfo ? batchInfo.total_batches : 0,
         storage,
         recent_runs: stats.recent_runs.slice(0, 5),
         catalog_index_path: store.catalogIndexPath,
         style_memory_path: store.styleMemoryMirrorPath,
+        distillery_dir: store.distilleryDir,
         pipeline_cli: path.resolve(APP_ROOT, 'src', 'server', 'pipeline.mjs'),
         ...(reminder.length > 0 ? { _agent_reminder: reminder } : {}),
       };

@@ -1,0 +1,20 @@
+{
+  "id": "bilibili",
+  "name": "哔哩哔哩 B站",
+  "short": "B站",
+  "runner": "python",
+  "entry": "fetch_bilibili.py",
+  "scopes": ["favorite", "like"],
+  "login_url": "https://www.bilibili.com/",
+  "auth_mode": "cookie_window",
+  "specialty_tags": ["官方AI/CC字幕直拉", "全收藏夹API直扫", "UP主WBI搜人+热评"],
+  "capabilities": {
+    "catalog": true,
+    "creator_catalog": true,
+    "resolve_creator": true,
+    "download": true,
+    "official_subtitles": true,
+    "comments": true
+  },
+  "description": "B站专精适配器：直调官方收藏夹与 WBI UP 主投稿接口（毫秒级零漏抓），优先直拉官方 CC/AI 精准字幕省去漫长转写，自动抓取高赞热评并无损封装 DASH 音视频流。"
+}

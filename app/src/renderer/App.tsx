@@ -3,7 +3,6 @@ import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import { Toaster, toast } from 'sonner';
 import {
   ArrowUp,
-  ArrowUpCircle,
   Calendar,
   CalendarRange,
   Download,
@@ -24,6 +23,7 @@ import {
   api,
   buildQuery,
   type AppConfig,
+  type DistilledNote,
   type FeedbackStatus,
   type FilterState,
   type IntegrationInfo,
@@ -56,9 +56,13 @@ import { CinemaParticleField, type CinemaParticleHandle, type CinemaParticleTrig
 import { CommandPalette } from './components/CommandPalette';
 import { PlatformHubModal } from './components/PlatformHubModal';
 import { ImportModal } from './components/ImportModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsTabId } from './components/SettingsModal';
 import { CreatorZoneView } from './components/CreatorZoneView';
+import { CompoundStudioView } from './components/CompoundStudioView';
+import { DistilleryView } from './components/DistilleryView';
+import { AiEditingHandoffModal } from './components/AduDirectorHandoffModal';
 import { StarFeedbackDialog } from './components/StarFeedbackDialog';
+import { UpdatePromptDialog } from './components/UpdatePromptDialog';
 import { ViewingFocusPopover } from './components/ViewingFocusPopover';
 import { OnboardingGuide, type OnboardingMode } from './components/OnboardingGuide';
 import {
@@ -137,14 +141,20 @@ export default function App() {
   const [hubTab, setHubTab] = React.useState<'strategy' | 'reports' | 'agent'>('strategy');
   const [importOpen, setImportOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
-  const [settingsTab, setSettingsTab] = React.useState<'appearance' | 'storage' | 'guide' | 'memory' | 'about'>('appearance');
+  const [settingsTab, setSettingsTab] = React.useState<SettingsTabId>('appearance');
   const [storage, setStorage] = React.useState<StorageStatus | null>(null);
   const [creatorZoneOpen, setCreatorZoneOpen] = React.useState(false);
   const [creatorZoneInitId, setCreatorZoneInitId] = React.useState<number | null>(null);
+  const [compoundStudioOpen, setCompoundStudioOpen] = React.useState(false);
+  const [distilleryOpen, setDistilleryOpen] = React.useState(false);
+  const [distilleryInitNoteId, setDistilleryInitNoteId] = React.useState<number | null>(null);
+  const [aiEditingOpen, setAiEditingOpen] = React.useState(false);
+  const [distilledNotes, setDistilledNotes] = React.useState<DistilledNote[]>([]);
   const [drawerListOverride, setDrawerListOverride] = React.useState<VideoItem[] | null>(null);
   const [progress, setProgress] = React.useState<PenetrationProgress | null>(null);
   const [updateInfo, setUpdateInfo] = React.useState<UpdateCheckResult | null>(null);
   const [updateBannerHidden, setUpdateBannerHidden] = React.useState(false);
+  const [updatePreviewOpen, setUpdatePreviewOpen] = React.useState(false);
   const [feedbackStatus, setFeedbackStatus] = React.useState<FeedbackStatus | null>(null);
   const [starDialogOpen, setStarDialogOpen] = React.useState(false);
 
@@ -283,10 +293,15 @@ export default function App() {
 
   const fetchAll = React.useCallback(async (overrideFilters?: FilterState) => {
     const activeFilters = overrideFilters ?? filtersRef.current;
-    const [itemsRes, statsRes] = await Promise.all([api.listItems(activeFilters), api.getStats()]);
+    const [itemsRes, statsRes, notesRes] = await Promise.all([
+      api.listItems(activeFilters),
+      api.getStats(),
+      api.listDistilledNotes().catch(() => ({ ok: true, notes: [] as DistilledNote[], total: 0 })),
+    ]);
     setItems(itemsRes.items || []);
     setGlobalMatchCount(itemsRes.global_match_count ?? (itemsRes.items?.length || 0));
     setStats(statsRes);
+    setDistilledNotes(notesRes.notes || []);
   }, []);
 
   React.useEffect(() => {
@@ -372,8 +387,38 @@ export default function App() {
   }, []);
 
   const openHubTab = React.useCallback((tab: 'strategy' | 'reports' | 'agent' = 'strategy') => {
+    if (tab === 'strategy') {
+      // Directly open Settings -> 平台与抓取 so users always find platforms & 收藏/喜爱 in one familiar home!
+      setSettingsTab('platforms');
+      setSettingsOpen(true);
+      return;
+    }
     setHubTab(tab);
     setHubOpen(true);
+  }, []);
+
+  const handleToggleUpdateAutoPush = React.useCallback(async (enabled: boolean) => {
+    try {
+      await api.setUpdateAutoPush(enabled, enabled);
+      setUpdateInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              auto_push_enabled: enabled,
+              should_prompt: enabled && prev.has_update && prev.dismissed_version !== prev.latest_version,
+            }
+          : prev
+      );
+      if (!enabled) {
+        setUpdateBannerHidden(true);
+        setUpdatePreviewOpen(false);
+        toast.success('已取消自动推送更新；以后仅当你手动点「检查更新」时才会检测');
+      } else {
+        toast.success('已重新开启新版本自动推送提醒');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新提醒偏好保存失败');
+    }
   }, []);
 
   const handleSaveConfig = React.useCallback(async (next: AppConfig) => {
@@ -402,8 +447,22 @@ export default function App() {
           'config_updated',
           'creator_added',
           'creator_removed',
+          'creator_resolved',
           'adapter_login',
           'adapter_check-auth',
+          'compound_running',
+          'compound_deconstructed',
+          'compound_failed',
+          'compound_creator_added',
+          'compound_creator_removed',
+          'compound_creator_ready',
+          'compound_videos_moved',
+          'compound_url_added',
+          'compound_queued_next',
+          'compound_task_removed',
+          'channels_uploaded',
+          'distillery_updated',
+          'distillery_deleted',
         ]);
         if (data.reason && !silentReasons.has(data.reason)) {
           const ins = Number(data.inserted || 0);
@@ -438,7 +497,7 @@ export default function App() {
     return () => es.close();
   }, [fetchAll, refreshStorage]);
 
-  // Global keyboard shortcuts: Ctrl+K (Command Palette), Ctrl+I (Import)
+  // Global keyboard shortcuts: Ctrl+K (Command Palette), Ctrl+I (Import), Ctrl+, (Settings)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -447,6 +506,9 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
         e.preventDefault();
         setImportOpen(true);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen((o) => !o);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -478,13 +540,37 @@ export default function App() {
 
   const handleHardDelete = React.useCallback(
     async (id: number) => {
-      await api.deleteItem(id);
+      const res = await api.deleteItem(id);
       setSelectedId(null);
       setDrawerFallbackItem(null);
-      toast.success('已彻底删除');
+      const parts: string[] = ['已彻底删除该视频'];
+      if (res.freed_bytes && res.freed_bytes > 0) {
+        parts.push(`释放 ${(res.freed_bytes / (1024 * 1024)).toFixed(1)} MB 空间`);
+      }
+      if (res.preserved_notes_count && res.preserved_notes_count > 0) {
+        parts.push(`关联的 ${res.preserved_notes_count} 篇个人沉淀笔记已永久保留`);
+      }
+      toast.success(parts.join(' · '));
       await fetchAll();
+      void refreshStorage();
     },
-    [fetchAll]
+    [fetchAll, refreshStorage]
+  );
+
+  const handleReleaseVideoMedia = React.useCallback(
+    async (target: VideoItem) => {
+      const res = await api.releaseItemMedia(target.id);
+      if (res.item) {
+        setItems((prev) => prev.map((it) => (it.id === res.item.id ? { ...it, ...res.item } : it)));
+        setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === res.item.id ? { ...it, ...res.item } : it)) : prev));
+        if (drawerFallbackItem?.id === res.item.id) setDrawerFallbackItem(res.item);
+      }
+      if (res.storage) setStorage(res.storage);
+      else void refreshStorage();
+      const mb = ((res.freed_bytes || 0) / (1024 * 1024)).toFixed(1);
+      toast.success(`已释放本地视频缓存（腾出 ${mb} MB），文字卡片与沉淀笔记完整保留`);
+    },
+    [drawerFallbackItem?.id, refreshStorage]
   );
 
   const handleLoadDemo = React.useCallback(
@@ -494,10 +580,12 @@ export default function App() {
       if (openCinema && res.demo_item) {
         demoOpenedForTourRef.current = true;
         setCreatorZoneOpen(false);
+        setCompoundStudioOpen(false);
+        setDistilleryOpen(false);
         setDrawerFallbackItem(res.demo_item);
         setSelectedId(res.demo_item.id);
       } else {
-        toast.success('已载入内置 2.0 实机演示视频，点开即可体验双栏放映室');
+        toast.success('已载入内置 3.1 实机演示视频，点开即可体验双栏放映室');
       }
       return res.demo_item ?? null;
     },
@@ -538,6 +626,8 @@ export default function App() {
 
   const handleStartTour = React.useCallback((mode: OnboardingMode) => {
     setCreatorZoneOpen(false);
+    setCompoundStudioOpen(false);
+    setDistilleryOpen(false);
     setSelectedId(null);
     setDrawerFallbackItem(null);
     setTourMode(mode);
@@ -574,6 +664,7 @@ export default function App() {
     if (existingDemo) {
       demoOpenedForTourRef.current = true;
       setCreatorZoneOpen(false);
+      setCompoundStudioOpen(false);
       setDrawerFallbackItem(existingDemo);
       setSelectedId(existingDemo.id);
       return;
@@ -583,6 +674,8 @@ export default function App() {
 
   const handleEnsureMainViewForTour = React.useCallback(() => {
     setCreatorZoneOpen(false);
+    setCompoundStudioOpen(false);
+    setDistilleryOpen(false);
     setSelectedId(null);
     setDrawerFallbackItem(null);
   }, []);
@@ -697,8 +790,76 @@ export default function App() {
   };
 
   const handleOpenCreatorZone = React.useCallback((creatorId: number | null = null) => {
+    setCompoundStudioOpen(false);
+    setDistilleryOpen(false);
     setCreatorZoneInitId(creatorId);
     setCreatorZoneOpen(true);
+  }, []);
+
+  const handleOpenCompoundStudio = React.useCallback(() => {
+    setCreatorZoneOpen(false);
+    setDistilleryOpen(false);
+    setCompoundStudioOpen(true);
+  }, []);
+
+  const handleOpenDistillery = React.useCallback((noteId: number | null = null) => {
+    setCreatorZoneOpen(false);
+    setCompoundStudioOpen(false);
+    setDistilleryInitNoteId(noteId);
+    setDistilleryOpen(true);
+  }, []);
+
+  const handleMoveVideoToBenchmark = React.useCallback(
+    async (target: VideoItem) => {
+      try {
+        const res = await api.moveVideosWorkspace({ ids: [target.id], scope: 'benchmark', mode: 'now' });
+        const movedItem = res.items?.[0];
+        if (movedItem) {
+          setDrawerFallbackItem(movedItem);
+          setDrawerListOverride((prev) =>
+            prev ? prev.map((x) => (x.id === movedItem.id ? movedItem : x)) : prev
+          );
+        }
+        await fetchAll();
+        toast.success(
+          movedItem?.deconstruct_status === 'done'
+            ? '已移入「复利视频工作站」并完成首版爆款拆解（已从主库与重点博主区隔离）'
+            : '已移入「复利视频工作站」并排入立即拆解（已从主库与重点博主区隔离）'
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '移入工作站失败');
+      }
+    },
+    [fetchAll]
+  );
+
+  const handleMoveVideoToVault = React.useCallback(
+    async (target: VideoItem) => {
+      try {
+        await api.moveVideosWorkspace({ ids: [target.id], scope: 'vault' });
+        if (compoundStudioOpen) {
+          setDrawerListOverride((prev) => (prev ? prev.filter((x) => x.id !== target.id) : prev));
+          setSelectedId(null);
+          setDrawerFallbackItem(null);
+        } else {
+          const fresh = await api.getItem(target.id).catch(() => null);
+          if (fresh) setDrawerFallbackItem(fresh);
+        }
+        await fetchAll();
+        toast.success('已移回主知识库并退出对标隔离区');
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '移回普通库失败');
+      }
+    },
+    [compoundStudioOpen, fetchAll]
+  );
+
+  const handleDeconstructUpdated = React.useCallback((updated: VideoItem) => {
+    setDrawerFallbackItem((prev) => (prev?.id === updated.id ? updated : prev));
+    setDrawerListOverride((prev) =>
+      prev ? prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)) : prev
+    );
+    setItems((prev) => prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)));
   }, []);
 
   const handleFollowAuthorName = React.useCallback(
@@ -891,7 +1052,7 @@ export default function App() {
       />
 
       <div
-        data-receded={creatorZoneOpen ? 'true' : 'false'}
+        data-receded={creatorZoneOpen || compoundStudioOpen || distilleryOpen ? 'true' : 'false'}
         className="cv-workspace-shell relative z-10 grid grid-cols-[248px_minmax(0,1fr)] max-md:grid-cols-1 h-dvh overflow-hidden"
       >
         <Sidebar
@@ -911,6 +1072,9 @@ export default function App() {
           }}
           onUpdateFilters={updateFilters}
           onOpenCreatorZone={handleOpenCreatorZone}
+          onOpenCompoundStudio={handleOpenCompoundStudio}
+          onOpenDistillery={handleOpenDistillery}
+          onOpenAiEditing={() => setAiEditingOpen(true)}
           onFollowAuthor={handleFollowAuthorName}
           onOpenPlatformHub={() => openHubTab('strategy')}
           onOpenSettings={(tab = 'appearance') => {
@@ -987,71 +1151,7 @@ export default function App() {
             </div>
           </header>
 
-          {/* GitHub Release Update Notification Ribbon (Gentle, Skippable) */}
-          <AnimatePresence>
-            {updateInfo?.should_prompt && !updateBannerHidden && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                className="overflow-hidden border-b border-[var(--cv-done)]/28 bg-[var(--cv-done-soft)]/75 shrink-0"
-              >
-                <div className="px-6 py-2 flex items-center justify-between gap-3 flex-wrap text-[12px]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <ArrowUpCircle className="w-4 h-4 text-[var(--cv-done)] shrink-0" />
-                    <span className="font-bold text-[var(--cv-ink)] shrink-0">
-                      发现新版本 v{updateInfo.latest_version}
-                    </span>
-                    <span className="text-[var(--cv-ink-2)] truncate">
-                      当前 v{updateInfo.current_version}
-                      {updateInfo.release_name ? ` · ${updateInfo.release_name}` : ' · GitHub 已发布新安装包'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      className="h-7 px-2.5 text-[11.5px]"
-                      onClick={() => openExternalLink(updateInfo.release_url)}
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      <span>去 GitHub 更新</span>
-                    </Button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSettingsTab('about');
-                        setSettingsOpen(true);
-                      }}
-                      className="text-[11.5px] font-semibold text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] px-1.5 py-1 cursor-pointer"
-                    >
-                      更新内容
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setUpdateBannerHidden(true);
-                        await api.dismissUpdate(updateInfo.latest_version).catch(() => {});
-                        setUpdateInfo((prev) => (prev ? { ...prev, should_prompt: false, dismissed_version: prev.latest_version } : prev));
-                        toast.info(`已跳过 v${updateInfo.latest_version} 提醒，之后仍可在设置里手动检查更新`);
-                      }}
-                      className="text-[11.5px] text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] px-1.5 py-1 cursor-pointer"
-                    >
-                      跳过此版本
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="本次收起更新提示"
-                      onClick={() => setUpdateBannerHidden(true)}
-                      className="p-1 rounded text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+          {/* Update notifications are now delivered via the sleek floating UpdatePromptDialog (cancelable) */}
 
           {/* Live Penetration Progress Ribbon (Only visible while Agent is actively penetrating) */}
           <AnimatePresence>
@@ -1585,6 +1685,7 @@ export default function App() {
                             selected={it.id === selectedId}
                             isFreshArrival={freshIds.has(it.id)}
                             isPinned={focusResult.pinnedIds.has(it.id)}
+                            isDistilled={Boolean(stats?.distillery_stats?.distilled_video_keys?.includes(it.video_key) || stats?.distillery_stats?.distilled_video_ids?.includes(it.id))}
                             onOpen={handleOpenVideoCard}
                             onToggleStar={handleToggleStarCard}
                             onQuickStatus={handleQuickStatusCard}
@@ -1607,6 +1708,7 @@ export default function App() {
                     selected={it.id === selectedId}
                     isFreshArrival={freshIds.has(it.id)}
                     isPinned={focusResult.pinnedIds.has(it.id)}
+                    isDistilled={Boolean(stats?.distillery_stats?.distilled_video_keys?.includes(it.video_key) || stats?.distillery_stats?.distilled_video_ids?.includes(it.id))}
                     onOpen={handleOpenVideoCard}
                     onToggleStar={handleToggleStarCard}
                     onQuickStatus={handleQuickStatusCard}
@@ -1620,7 +1722,7 @@ export default function App() {
 
           {/* Gentle Q-Bounce Back-to-Top Floating Button when scrolling deep into the vault */}
           <AnimatePresence>
-            {showBackTop && !creatorZoneOpen && selectedId === null && (
+            {showBackTop && !creatorZoneOpen && !compoundStudioOpen && selectedId === null && (
               <motion.button
                 key="cv-back-to-top"
                 type="button"
@@ -1673,6 +1775,68 @@ export default function App() {
         )}
       </AnimatePresence>
 
+      {/* v3.0 Isolated Compound Video Studio (复利视频工作站 · 对标博主与爆款拆解隔离区) */}
+      <AnimatePresence>
+        {compoundStudioOpen && (
+          <CompoundStudioView
+            fxMode={fxMode}
+            integration={integration}
+            onExit={() => {
+              setCompoundStudioOpen(false);
+              setDrawerListOverride(null);
+            }}
+            onOpenItem={(it, list) => {
+              setDrawerListOverride(list);
+              setDrawerFallbackItem(it);
+              setSelectedId(it.id);
+            }}
+            onRefreshVault={fetchAll}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Personal Knowledge Distillery (个人知识沉淀池 · 永久独立资产域) */}
+      <AnimatePresence>
+        {distilleryOpen && (
+          <motion.div
+            key="cv-distillery-overlay"
+            initial={{ opacity: 0, scale: 0.985 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.985 }}
+            transition={{ duration: fxMode === 'basic' ? 0.1 : 0.22 }}
+            className="fixed inset-0 z-40"
+          >
+            <DistilleryView
+              initialNoteId={distilleryInitNoteId}
+              fxMode={fxMode}
+              onParticleTrigger={handleParticleTrigger}
+              onExit={() => {
+                setDistilleryOpen(false);
+                setDistilleryInitNoteId(null);
+              }}
+              onJumpToVideo={async (vid) => {
+                const fresh = await api.getItem(vid).catch(() => null);
+                if (fresh) {
+                  setDrawerFallbackItem(fresh);
+                  setSelectedId(fresh.id);
+                } else {
+                  toast.info('该原视频已释放或移除，你的沉淀笔记已安全保存在这里');
+                }
+              }}
+              onNotesChanged={async () => {
+                await fetchAll();
+                void refreshStorage();
+              }}
+              onOpenExternal={(url) => {
+                const desktop = (window as unknown as { clipvaultDesktop?: { openExternal?: (u: string) => void } }).clipvaultDesktop;
+                if (desktop?.openExternal) desktop.openExternal(url);
+                else window.open(url, '_blank', 'noopener,noreferrer');
+              }}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Dual-Pane Cinema Study Studio */}
       <ReadingDrawer
         item={selectedItem}
@@ -1685,11 +1849,20 @@ export default function App() {
         onOpenCreatorZone={handleOpenCreatorZone}
         isSnoozed={Boolean(selectedItem && viewingFocus.snoozedVideoIds.includes(selectedItem.id))}
         onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
+        onMoveToBenchmark={handleMoveVideoToBenchmark}
+        onMoveToVault={handleMoveVideoToVault}
+        onDeconstructUpdated={handleDeconstructUpdated}
+        distilledNotes={distilledNotes}
+        onDistilledNoteSaved={async () => {
+          await fetchAll();
+        }}
+        onOpenDistillery={(noteId) => handleOpenDistillery(noteId ?? null)}
+        onReleaseVideoMedia={handleReleaseVideoMedia}
         onClose={() => {
           const closingDemo = Boolean(selectedItem?.is_demo);
           setSelectedId(null);
           setDrawerFallbackItem(null);
-          if (!creatorZoneOpen) setDrawerListOverride(null);
+          if (!creatorZoneOpen && !compoundStudioOpen) setDrawerListOverride(null);
           if (closingDemo && demoOpenedForTourRef.current && (tourPhase === 'closed' || tourPhase === 'tour')) {
             setTourPhase('demo-cleanup');
             return;
@@ -1790,6 +1963,12 @@ export default function App() {
         integration={integration}
         updateInfo={updateInfo}
         onCheckUpdate={refreshUpdate}
+        onToggleUpdateAutoPush={handleToggleUpdateAutoPush}
+        onPreviewUpdatePush={() => setUpdatePreviewOpen(true)}
+        onOpenPenetrationReports={() => {
+          setHubTab('reports');
+          setHubOpen(true);
+        }}
         feedbackStatus={feedbackStatus}
         onOpenStarDialog={() => {
           setSettingsOpen(false);
@@ -1797,6 +1976,15 @@ export default function App() {
         }}
         onStartTour={handleStartTour}
         onLaunchDemoVideo={() => void handleLoadDemo(true)}
+        onOpenAiEditing={() => setAiEditingOpen(true)}
+      />
+
+      {/* Global Open AI Editing Tools Hub (Doubao/Codex, AduDirector, Remotion/FFmpeg, Jianying) */}
+      <AiEditingHandoffModal
+        open={aiEditingOpen}
+        context={{ kind: 'setup' }}
+        onClose={() => setAiEditingOpen(false)}
+        onOpenExternal={openExternalLink}
       />
 
       {/* First-Run / On-Demand Pink-Heart Spotlight Onboarding & Post-Demo Cleanup Prompt */}
@@ -1827,6 +2015,33 @@ export default function App() {
         onOpenChange={setStarDialogOpen}
         feedback={feedbackStatus}
         onFeedbackUpdated={setFeedbackStatus}
+      />
+
+      {/* Sleek Floating Auto-Update Push Card (with Cancel Auto-Push & Skip Version) */}
+      <UpdatePromptDialog
+        open={Boolean(updatePreviewOpen || (updateInfo?.should_prompt && !updateBannerHidden && updateInfo?.auto_push_enabled !== false))}
+        updateInfo={updateInfo}
+        previewMode={updatePreviewOpen && !(updateInfo?.has_update)}
+        onCloseSession={() => {
+          setUpdatePreviewOpen(false);
+          setUpdateBannerHidden(true);
+        }}
+        onSkipVersion={async (ver) => {
+          setUpdatePreviewOpen(false);
+          setUpdateBannerHidden(true);
+          if (updateInfo?.has_update) {
+            await api.dismissUpdate(ver).catch(() => {});
+            setUpdateInfo((prev) => (prev ? { ...prev, should_prompt: false, dismissed_version: ver } : prev));
+          }
+          toast.info(`已跳过 v${ver} 更新提醒，随时可在「设置 → 版本与更新」手动检测`);
+        }}
+        onDisableAutoPush={() => void handleToggleUpdateAutoPush(false)}
+        onOpenExternal={openExternalLink}
+        onOpenAboutSettings={() => {
+          setUpdatePreviewOpen(false);
+          setSettingsTab('about');
+          setSettingsOpen(true);
+        }}
       />
 
       {/* Apple / HarmonyOS-Style Iridescent Dual-Pane Fluid Micro-Sand Engine (Pre-warmed in particle mode, 0% idle cost) */}

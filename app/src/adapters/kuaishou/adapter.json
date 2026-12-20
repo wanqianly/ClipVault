@@ -1,0 +1,19 @@
+{
+  "id": "kuaishou",
+  "name": "快手",
+  "short": "快手",
+  "runner": "python",
+  "entry": "fetch_kuaishou.py",
+  "scopes": ["favorite", "like"],
+  "login_url": "https://www.kuaishou.com/",
+  "auth_mode": "cookie_window",
+  "specialty_tags": ["GraphQL实时拦截", "无水印直链下载", "热评+博主搜人"],
+  "capabilities": {
+    "catalog": true,
+    "creator_catalog": true,
+    "resolve_creator": true,
+    "download": true,
+    "comments": true
+  },
+  "description": "快手专精适配器：基于页面 GraphQL 响应拦截精准获取收藏/喜爱/博主主页作品与热评，提取无水印 H.264 视频直链并执行 ffprobe 时长完整性校验。"
+}

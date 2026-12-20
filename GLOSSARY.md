@@ -77,3 +77,25 @@ _Avoid_: Cache cleaner, disk quota
 **Interactive Tour**:
 The optional first-run guided walkthrough (`skip` / `brief` / `detailed`) using a soft dimmed backdrop with a luminous pink-rimmed heart spotlight and a built-in playable **Demo Video**.
 _Avoid_: Pop-up tutorial, wizard
+
+### Compound Video Studio & Multi-Platform Specialization (v3.0)
+
+**Compound Video Studio** (复利视频工作站):
+The dedicated self-media benchmark & viral-deconstruction workspace directly under **Creator Zone**, strictly isolated from the Main Vault and **Creator Zone** so benchmark inspiration never pollutes personal knowledge curation.
+_Avoid_: Second dashboard, marketing tab, clone tool
+
+**Benchmark Creator** (对标博主):
+A creator tracked with `role = 'benchmark'` exclusively inside **Compound Video Studio** for content-format analysis and hook/pacing deconstruction; never shown in **Creator Zone** or Main Vault author filters.
+_Avoid_: Followed creator, VIP author
+
+**Benchmark Video** (对标视频):
+A video scoped to `workspace_scope = 'benchmark'` for structured viral breakdown (**Golden 3s Hook**, 5-phase **Pacing Ribbon**, **Viral Drivers**, **Comment Topics**, and **Remix Asset Pack** with exact local disk paths).
+_Avoid_: Normal card, mixed item
+
+**Domain Isolation** (双域强隔离):
+The database-enforced boundary guaranteeing that `workspace_scope = 'benchmark'` videos and `role = 'benchmark'` creators never leak into Main Vault lists, statistics, search, related links, or **Creator Zone**, even across automated nightly syncs.
+_Avoid_: UI filter hiding
+
+**Native Platform Adapter**:
+A platform-specialized ingestion module adhering to `ADAPTER_SPEC.md` (`douyin`, `channels`, `bilibili`, `xiaohongshu`, `kuaishou`), tailored to each platform's authentic mechanics (e.g., Bilibili official/AI subtitles to skip Whisper, WeChat Channels local MP4 zero-risk ingest, Xiaohongshu carousel + video dual-mode).
+_Avoid_: Generic scraper

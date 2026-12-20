@@ -17,9 +17,13 @@ import {
   EyeOff,
   FileText,
   Film,
+  Flame,
+  FolderOpen,
+  Gem,
   Grid2x2,
   Heart,
   Image as ImageIcon,
+  Layers,
   Link,
   Loader2,
   Maximize2,
@@ -27,11 +31,13 @@ import {
   Pause,
   Pencil,
   Play,
+  RotateCcw,
   Save,
   Search,
   ShieldCheck,
   SkipBack,
   SkipForward,
+  Sparkles,
   Star,
   Trash2,
   UserCheck,
@@ -39,18 +45,25 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, type FollowedCreator, type KeyframeItem, type StorageStatus, type VideoItem } from '@/lib/api';
 import {
-  CATEGORIES,
+  api,
+  type DistilledNote,
+  type FollowedCreator,
+  type KeyframeItem,
+  type StorageStatus,
+  type VideoItem,
+} from '@/lib/api';
+import {
   cn,
-  CONTENT_TYPES,
   copyToClipboard,
   formatCompactNum,
   formatContentType,
   getCategoryAccentHex,
   getCategorySlot,
+  HOOK_TYPE_META,
   parseTimecodeToSeconds,
   PENETRATION_META,
   PLATFORM_META,
@@ -61,6 +74,15 @@ import {
 } from '@/lib/utils';
 import { Button } from './ui/button';
 import type { CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './CinemaParticleField';
+import { ConfirmDialog } from './ConfirmDialog';
+import {
+  buildInitialEditForm,
+  CardEditDeck,
+  computeEditDirtySections,
+  type CardEditFormState,
+  type EditSectionId,
+} from './CardEditDeck';
+import { DistillNoteComposer } from './DistillNoteComposer';
 
 interface CaptureDesktopBridge {
   captureRect?: (rect: ParticleRect) => Promise<RawBgraBitmap | null>;
@@ -91,6 +113,13 @@ interface ReadingDrawerProps {
   onOpenCreatorZone?: (creatorId?: number | null) => void;
   isSnoozed?: boolean;
   onToggleSnoozeVideo?: (item: VideoItem) => void;
+  onMoveToBenchmark?: (item: VideoItem) => Promise<void>;
+  onMoveToVault?: (item: VideoItem) => Promise<void>;
+  onDeconstructUpdated?: (updated: VideoItem) => void;
+  distilledNotes?: DistilledNote[];
+  onDistilledNoteSaved?: (note: DistilledNote) => Promise<void> | void;
+  onOpenDistillery?: (noteId?: number) => void;
+  onReleaseVideoMedia?: (item: VideoItem) => Promise<void>;
   onClose: () => void;
   onStep: (delta: -1 | 1) => void;
   onPatch: (id: number, patch: Partial<VideoItem> & { record_style_learning?: boolean }) => Promise<VideoItem | void>;
@@ -236,6 +265,13 @@ export function ReadingDrawer({
   onOpenCreatorZone,
   isSnoozed = false,
   onToggleSnoozeVideo,
+  onMoveToBenchmark,
+  onMoveToVault,
+  onDeconstructUpdated,
+  distilledNotes = [],
+  onDistilledNoteSaved,
+  onOpenDistillery,
+  onReleaseVideoMedia,
   onClose,
   onStep,
   onPatch,
@@ -243,7 +279,8 @@ export function ReadingDrawer({
   onHardDelete,
   onJumpRelated,
 }: ReadingDrawerProps) {
-  const [activeTab, setActiveTab] = React.useState<'highlights' | 'explainer' | 'comments' | 'transcript'>('highlights');
+  const [activeTab, setActiveTab] = React.useState<'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript'>('highlights');
+  const [deconstructing, setDeconstructing] = React.useState(false);
   const [notesDraft, setNotesDraft] = React.useState('');
   const [saveState, setSaveState] = React.useState<'' | 'saving' | 'saved'>('');
   const [autoFollow, setAutoFollow] = React.useState(true);
@@ -282,23 +319,50 @@ export function ReadingDrawer({
   const [hoverNorm, setHoverNorm] = React.useState<number | null>(null);
   const tabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
 
-  // Edit mode state
+  // Structured Edit Mode + Precision Stacked Distill Mode + Confirmation Guards
   const [editMode, setEditMode] = React.useState(false);
+  const [editSection, setEditSection] = React.useState<EditSectionId>('basic');
   const [savingEdit, setSavingEdit] = React.useState(false);
   const [rememberStyle, setRememberStyle] = React.useState(true);
-  const [editForm, setEditForm] = React.useState({
+  const [editInitialForm, setEditInitialForm] = React.useState<CardEditFormState>(() => ({
     title: '',
     tldr: '',
     category: '未分类',
     content_type: '想法观点',
-    tagsText: '',
+    tags: [],
+    key_points: [],
+    steps: [],
     pitfalls: '',
     comment_highlights: '',
-    keyPointsText: '',
-    stepsText: '',
-    resourcesText: '',
     plain_explainer: '',
-  });
+    resources: [],
+    transcript: '',
+  }));
+  const [editForm, setEditForm] = React.useState<CardEditFormState>(() => ({
+    title: '',
+    tldr: '',
+    category: '未分类',
+    content_type: '想法观点',
+    tags: [],
+    key_points: [],
+    steps: [],
+    pitfalls: '',
+    comment_highlights: '',
+    plain_explainer: '',
+    resources: [],
+    transcript: '',
+  }));
+  const [distillMode, setDistillMode] = React.useState(false);
+  const [stackFront, setStackFront] = React.useState<'video' | 'companion'>('video');
+  const [distillDirty, setDistillDirty] = React.useState(false);
+  const [confirmSaveEditOpen, setConfirmSaveEditOpen] = React.useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
+  const [deletingItem, setDeletingItem] = React.useState(false);
+  const [pendingDiscardAction, setPendingDiscardAction] = React.useState<null | {
+    title: string;
+    description: string;
+    run: () => void;
+  }>(null);
   const saveTimer = React.useRef<number | null>(null);
   const chapterRefs = React.useRef<Record<number, HTMLButtonElement | null>>({});
   const lyricRefs = React.useRef<Record<number, HTMLButtonElement | null>>({});
@@ -414,11 +478,19 @@ export function ReadingDrawer({
   React.useEffect(() => {
     setNotesDraft(item?.user_notes ?? '');
     setSaveState('');
-    setActiveTab('highlights');
+    setActiveTab(item?.workspace_scope === 'benchmark' ? 'deconstruct' : 'highlights');
+    setDeconstructing(false);
     setTranscriptQuery('');
     setLightboxFrame(null);
     setShowSheetMode(false);
     setEditMode(false);
+    setEditSection('basic');
+    setDistillMode(false);
+    setStackFront('video');
+    setDistillDirty(false);
+    setConfirmSaveEditOpen(false);
+    setConfirmDeleteOpen(false);
+    setPendingDiscardAction(null);
     setIsPlaying(false);
     setCurrentTime(0);
     setMediaDuration(0);
@@ -595,22 +667,91 @@ export function ReadingDrawer({
     }
   };
 
-  const openEditMode = React.useCallback((target: VideoItem) => {
-    setEditForm({
-      title: target.title || '',
-      tldr: target.tldr || '',
-      category: target.category || '未分类',
-      content_type: target.content_type || '想法观点',
-      tagsText: (target.tags || []).join(', '),
-      pitfalls: target.pitfalls || '',
-      comment_highlights: target.comment_highlights || '',
-      keyPointsText: (target.key_points || []).join('\n'),
-      stepsText: (target.steps || []).join('\n'),
-      resourcesText: (target.resources || []).join('\n'),
-      plain_explainer: target.plain_explainer || '',
-    });
-    setEditMode(true);
-  }, []);
+  const linkedDistilledNotes = React.useMemo(() => {
+    if (!item) return [];
+    return distilledNotes.filter((n) =>
+      n.source_videos.some((sv) => sv.video_key === item.video_key || sv.video_id === item.id)
+    );
+  }, [distilledNotes, item]);
+
+  const editHasDirty = React.useMemo(() => {
+    if (!editMode) return false;
+    return Object.values(computeEditDirtySections(editForm, editInitialForm)).some(Boolean);
+  }, [editMode, editForm, editInitialForm]);
+
+  const openEditMode = React.useCallback(
+    (target: VideoItem, initialSection: EditSectionId = 'basic') => {
+      const doOpen = () => {
+        const init = buildInitialEditForm(target);
+        setEditInitialForm(init);
+        setEditForm(init);
+        setEditSection(initialSection);
+        setDistillMode(false);
+        setEditMode(true);
+      };
+      if (distillMode && distillDirty) {
+        setPendingDiscardAction({
+          title: '切换前确认：沉淀笔记尚未入池',
+          description: '当前右侧个人沉淀笔记有尚未确认写入的改动，切换去编辑卡片将暂时收起沉淀栏（新草稿会本地暂存）。确认继续吗？',
+          run: doOpen,
+        });
+        return;
+      }
+      doOpen();
+    },
+    [distillMode, distillDirty]
+  );
+
+  const requestExitEdit = React.useCallback(
+    (afterExit?: () => void) => {
+      if (editMode && editHasDirty) {
+        setPendingDiscardAction({
+          title: '放弃未保存的卡片修改？',
+          description: '你对这张卡片的修改尚未保存，关闭编辑后未保存的改动将被还原。',
+          run: () => {
+            setEditMode(false);
+            afterExit?.();
+          },
+        });
+        return;
+      }
+      setEditMode(false);
+      afterExit?.();
+    },
+    [editMode, editHasDirty]
+  );
+
+  const toggleDistillMode = React.useCallback(() => {
+    if (distillMode) {
+      if (distillDirty) {
+        setPendingDiscardAction({
+          title: '退出个人沉淀笔记栏？',
+          description: '右侧个人笔记还有尚未点「确认沉淀入池」的改动（新建草稿会自动暂存在本地）。确认退出沉淀视图回到普通双栏吗？',
+          run: () => {
+            setDistillMode(false);
+            setDistillDirty(false);
+          },
+        });
+        return;
+      }
+      setDistillMode(false);
+      return;
+    }
+    const enter = () => {
+      setEditMode(false);
+      setStackFront('video');
+      setDistillMode(true);
+    };
+    if (editMode && editHasDirty) {
+      setPendingDiscardAction({
+        title: '进入沉淀笔记前确认',
+        description: '当前卡片编辑区还有未保存改动，直接进入沉淀笔记将放弃卡片编辑。确认继续吗？',
+        run: enter,
+      });
+      return;
+    }
+    enter();
+  }, [distillMode, distillDirty, editMode, editHasDirty]);
 
   const handleSaveEdit = async () => {
     if (!item) return;
@@ -619,27 +760,80 @@ export function ReadingDrawer({
       const patch = {
         title: editForm.title.trim() || item.title,
         tldr: editForm.tldr.trim(),
-        category: editForm.category,
+        category: editForm.category.trim() || '未分类',
         content_type: editForm.content_type,
-        tags: editForm.tagsText.split(/[,，\s#]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8),
+        tags: editForm.tags.map((s) => s.trim()).filter(Boolean).slice(0, 8),
         pitfalls: editForm.pitfalls.trim(),
         comment_highlights: editForm.comment_highlights.trim(),
-        key_points: editForm.keyPointsText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
-        steps: editForm.stepsText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
-        resources: editForm.resourcesText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        key_points: editForm.key_points.map((s) => s.trim()).filter(Boolean),
+        steps: editForm.steps.map((s) => s.trim()).filter(Boolean),
+        resources: editForm.resources.map((s) => s.trim()).filter(Boolean),
         plain_explainer: editForm.plain_explainer.trim(),
+        transcript: editForm.transcript.trim(),
         record_style_learning: rememberStyle,
       };
       const updated = await onPatch(item.id, patch);
+      setConfirmSaveEditOpen(false);
       setEditMode(false);
       const learned = updated && typeof updated === 'object' ? (updated as VideoItem)._style_learned : 0;
       toast.success(
         learned && learned > 0
-          ? `已保存修改，并记住 ${learned} 处你的改写风格（下次整理自动对齐）`
-          : '已保存修改'
+          ? `已确认保存修改，并记住 ${learned} 处你的改写风格（下次整理自动对齐）`
+          : '已确认保存修改'
       );
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmedHardDelete = async () => {
+    if (!item || deletingItem) return;
+    setDeletingItem(true);
+    setConfirmDeleteOpen(false);
+    try {
+      if (videoRef.current && !videoRef.current.paused) {
+        try {
+          videoRef.current.pause();
+        } catch {}
+      }
+      // Special Ember Vortex Incineration Particle FX for Deletion (active in smooth & particle modes!)
+      if (fxMode !== 'basic' && onParticleTrigger) {
+        const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+        const shell = dialogShellRef.current;
+        const r = shell?.getBoundingClientRect();
+        const rect =
+          r && r.width > 40 && r.height > 40
+            ? { left: r.left, top: r.top, width: r.width, height: r.height }
+            : lastOpenMetaRef.current.rect;
+        const desktopCap = (window as unknown as { clipvaultDesktop?: CaptureDesktopBridge }).clipvaultDesktop?.captureRect;
+        let rawBitmap: RawBgraBitmap | null = null;
+        if (desktopCap && rect) {
+          rawBitmap = await Promise.race([
+            desktopCap(rect).catch(() => null),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 110)),
+          ]);
+        }
+        const liveFrame = rawBitmap ? null : captureLiveVideoFrame();
+        const fallbackCover =
+          safeMediaSrc(item.cover_url) ||
+          (item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '');
+        closeAlreadyFiredRef.current = true;
+        onParticleTrigger({
+          mode: 'delete',
+          rect,
+          radius: 20,
+          accentHex: '#F97316',
+          isDark,
+          rawBitmap: rawBitmap || undefined,
+          domShell: rawBitmap ? undefined : shell,
+          mediaSource: rawBitmap ? undefined : liveFrame,
+          coverSrc: rawBitmap || liveFrame ? undefined : fallbackCover,
+          layout: 'cinema',
+        });
+      }
+      await onHardDelete(item.id);
+    } finally {
+      setDeletingItem(false);
     }
   };
 
@@ -657,13 +851,16 @@ export function ReadingDrawer({
         return;
       }
       if (e.key === 'Escape') {
-        if (tourActive) return;
+        if (tourActive || confirmDeleteOpen || confirmSaveEditOpen || pendingDiscardAction) return;
         if (editMode) {
           e.preventDefault();
-          setEditMode(false);
+          requestExitEdit();
           return;
         }
         closeHandlerRef.current();
+      } else if (e.altKey && e.key.toLowerCase() === 's' && distillMode) {
+        e.preventDefault();
+        setStackFront((cur) => (cur === 'video' ? 'companion' : 'video'));
       } else if (e.code === 'Space' && localVideoSrc && !editMode) {
         e.preventDefault();
         togglePlay();
@@ -777,6 +974,53 @@ export function ReadingDrawer({
   const isNoteOrArticle = Boolean(
     item && !localVideoSrc && /图文轮播|长图文|图文笔记|文章/.test(item.penetration_note || '')
   );
+  const isBenchmark = item?.workspace_scope === 'benchmark';
+
+  const handleRunDeconstructHere = async () => {
+    if (!item || deconstructing) return;
+    setDeconstructing(true);
+    try {
+      const res = await api.deconstructVideo(item.id, { mode: 'now' });
+      if (res.item) onDeconstructUpdated?.(res.item);
+      toast.success(res.instant ? '已完成结构化爆款拆解！' : '已启动本地拉取与一键拆解，稍后自动刷新');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '拆解失败');
+    } finally {
+      setDeconstructing(false);
+    }
+  };
+
+  const handleCopyRemixPackHere = async () => {
+    if (!item) return;
+    try {
+      const pack = await api.getRemixPack(item.id);
+      await copyToClipboard(pack.markdown);
+      toast.success('已复制完整复刻素材包（含本地原片与关键帧绝对路径 + 节奏骨架 + 你的人设）');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '复制素材包失败');
+    }
+  };
+
+  const handleRevealLocalAssetHere = async () => {
+    if (!item) return;
+    try {
+      const pack = await api.getRemixPack(item.id);
+      const target = pack.local_video_abs || pack.keyframe_dir_abs || pack.cover_abs;
+      if (!target) {
+        toast.info('该视频尚未缓存本地文件，先点左侧「缓存视频播放」即可本地定位');
+        return;
+      }
+      const desktop = (window as unknown as { clipvaultDesktop?: { revealPath?: (p: string) => Promise<boolean> } }).clipvaultDesktop;
+      if (desktop?.revealPath && (await desktop.revealPath(target))) {
+        toast.success('已在资源管理器中定位本地视频/素材位置');
+      } else {
+        await copyToClipboard(target);
+        toast.success(`已复制本地素材精确路径：${target}`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '定位本地素材失败');
+    }
+  };
 
   const open = Boolean(item);
   const url = item ? safeHttpUrl(item.url) : '';
@@ -843,6 +1087,31 @@ export function ReadingDrawer({
   const handleCloseWithParticles = React.useCallback(() => {
     if (closingInFlightRef.current) return;
 
+    // Guard unsaved edits or unconfirmed personal distillation notes before closing!
+    if (editMode && editHasDirty) {
+      setPendingDiscardAction({
+        title: '放弃未保存的编辑并关闭？',
+        description: '卡片编辑区还有未保存改动，直接关闭将丢失本次编辑。',
+        run: () => {
+          setEditMode(false);
+          onClose();
+        },
+      });
+      return;
+    }
+    if (distillMode && distillDirty) {
+      setPendingDiscardAction({
+        title: '个人沉淀笔记尚未确认入池',
+        description: '右侧个人笔记还有尚未点「确认沉淀入池」的内容（新建草稿会本地暂存）。确认先关闭放映室吗？',
+        run: () => {
+          setDistillMode(false);
+          setDistillDirty(false);
+          onClose();
+        },
+      });
+      return;
+    }
+
     if (fxMode !== 'particle' || !onParticleTrigger || !item) {
       onClose();
       return;
@@ -908,7 +1177,7 @@ export function ReadingDrawer({
       layout: 'cinema',
     });
     onClose();
-  }, [fxMode, onParticleTrigger, item, captureLiveVideoFrame, onClose]);
+  }, [fxMode, onParticleTrigger, item, captureLiveVideoFrame, onClose, editMode, editHasDirty, distillMode, distillDirty]);
   closeHandlerRef.current = handleCloseWithParticles;
 
   // Capture cinema shell geometry + cover/frame so HarmonyOS-style Fluid Micro-Sand Particle FX
@@ -1064,32 +1333,41 @@ export function ReadingDrawer({
                     {item.author && (
                       <div className="hidden lg:inline-flex items-center gap-1 shrink-0">
                         <span className="text-[12px] text-[var(--cv-ink-2)] font-medium">@{item.author}</span>
-                        {onToggleFollowCreator && (
-                          <button
-                            type="button"
-                            onClick={() => void onToggleFollowCreator(item)}
-                            className={cn(
-                              'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors',
-                              matchedCreator
-                                ? 'bg-[var(--cv-accent)] border-[var(--cv-accent)] text-[var(--cv-accent-ink)]'
-                                : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)]'
+                        {isBenchmark ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300">
+                            <Flame className="w-3 h-3" />
+                            <span>对标域</span>
+                          </span>
+                        ) : (
+                          <>
+                            {onToggleFollowCreator && (
+                              <button
+                                type="button"
+                                onClick={() => void onToggleFollowCreator(item)}
+                                className={cn(
+                                  'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors',
+                                  matchedCreator
+                                    ? 'bg-[var(--cv-accent)] border-[var(--cv-accent)] text-[var(--cv-accent-ink)]'
+                                    : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)]'
+                                )}
+                              >
+                                {matchedCreator ? <UserCheck className="w-3 h-3" /> : <UserPlus className="w-3 h-3" />}
+                                <span>{matchedCreator ? '已重点关注' : '重点关注'}</span>
+                              </button>
                             )}
-                          >
-                            {matchedCreator ? <UserCheck className="w-3 h-3" /> : <UserPlus className="w-3 h-3" />}
-                            <span>{matchedCreator ? '已重点关注' : '重点关注'}</span>
-                          </button>
-                        )}
-                        {matchedCreator && onOpenCreatorZone && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleCloseWithParticles();
-                              onOpenCreatorZone(matchedCreator.id);
-                            }}
-                            className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] hover:underline cursor-pointer"
-                          >
-                            专区 ↗
-                          </button>
+                            {matchedCreator && onOpenCreatorZone && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleCloseWithParticles();
+                                  onOpenCreatorZone(matchedCreator.id);
+                                }}
+                                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] hover:underline cursor-pointer"
+                              >
+                                专区 ↗
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     )}
@@ -1129,16 +1407,60 @@ export function ReadingDrawer({
                       })}
                     </div>
 
+                    {isBenchmark && (
+                      <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 shrink-0">
+                        <Flame className="w-3 h-3" />
+                        复利工作站
+                      </span>
+                    )}
+
+                    {/* Crown-Jewel Personal Distillery Trigger (Transforms Dual-Pane -> Precision 2-Card Stack + Right Note Column) */}
+                    {!item.is_demo && (
+                      <Button
+                        size="sm"
+                        variant={distillMode ? 'primary' : 'subtle'}
+                        data-distill-trigger="true"
+                        onClick={toggleDistillMode}
+                        title="点击进入沉淀模式：左侧视频与AI讲解叠放（点底层随时上浮），右侧展开你的独立沉淀笔记栏"
+                        className={cn(
+                          !distillMode &&
+                            linkedDistilledNotes.length > 0 &&
+                            'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:border-emerald-500'
+                        )}
+                      >
+                        <Gem className="w-3.5 h-3.5" />
+                        <span>
+                          {distillMode
+                            ? '退出沉淀'
+                            : linkedDistilledNotes.length > 0
+                              ? `已沉淀 (${linkedDistilledNotes.length})`
+                              : '沉淀笔记'}
+                        </span>
+                      </Button>
+                    )}
+
                     <Button
                       size="sm"
                       variant={editMode ? 'primary' : 'subtle'}
-                      onClick={() => (editMode ? setEditMode(false) : openEditMode(item))}
+                      onClick={() => (editMode ? requestExitEdit() : openEditMode(item, 'basic'))}
                     >
                       <Pencil className="w-3.5 h-3.5" />
                       <span>{editMode ? '取消编辑' : '编辑'}</span>
                     </Button>
 
-                    {onToggleSnoozeVideo && !item.is_demo && (
+                    {!isBenchmark && !item.is_demo && onMoveToBenchmark && (
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        onClick={() => void onMoveToBenchmark(item)}
+                        title="划入「复利视频工作站」进行爆款拆解（自动从普通库隐身）"
+                      >
+                        <Flame className="w-3.5 h-3.5 text-amber-500" />
+                        <span className="hidden xl:inline">复利拆解</span>
+                      </Button>
+                    )}
+
+                    {onToggleSnoozeVideo && !item.is_demo && !isBenchmark && (
                       <Button
                         size="sm"
                         variant="subtle"
@@ -1196,16 +1518,138 @@ export function ReadingDrawer({
                   </div>
                 </header>
 
-                {/* Dual-Pane Cinema Study Body: Left Large Video Stage (~60%) + Right Companion Reading (~40%) */}
-                <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(0,1.46fr)_minmax(0,1fr)] overflow-hidden">
-                  {/* LEFT PANE: Top-Left Large Video Stage + Below Scrubber + Live Spotlight + Synced Filmstrip */}
-                  <section
-                    data-tour="cinema-stage"
-                    data-snap="left-pane"
-                    className="flex flex-col min-h-0 p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller"
+                {/* Dual-Pane Cinema Study Body OR Precision 2-Card Stacked Distill Mode (keeps <video> mounted at all times!) */}
+                <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+                  <div
+                    data-distill-stack={distillMode ? stackFront : 'off'}
+                    className={cn(
+                      'min-h-0 overflow-hidden',
+                      distillMode
+                        ? 'relative flex-1 lg:flex-none lg:w-[49%] bg-[var(--cv-inset)]/82'
+                        : 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1.46fr)_minmax(0,1fr)]'
+                    )}
                   >
+                    {/* PANEL A: Video Stage + Optical Ruler + Live Spotlight + Synced Filmstrip */}
+                    <motion.section
+                      data-tour="cinema-stage"
+                      data-snap="left-pane"
+                      data-stack-card="video"
+                      animate={
+                        distillMode
+                          ? stackFront === 'video'
+                            ? { y: 54, scale: 1, opacity: 1 }
+                            : { y: 0, scale: 0.966, opacity: 0.96 }
+                          : { y: 0, scale: 1, opacity: 1 }
+                      }
+                      transition={
+                        isBasicFx
+                          ? { duration: 0.1 }
+                          : { type: 'spring', stiffness: 370, damping: 30, mass: 0.84 }
+                      }
+                      style={
+                        distillMode
+                          ? {
+                              zIndex: stackFront === 'video' ? 20 : 10,
+                              height: 'calc(100% - 70px)',
+                              transformOrigin: 'top center',
+                            }
+                          : undefined
+                      }
+                      className={cn(
+                        'flex flex-col min-h-0 overflow-hidden',
+                        distillMode
+                          ? cn(
+                              'absolute inset-x-3 top-3 rounded-[16px] border bg-[var(--cv-surface-elevated)]',
+                              stackFront === 'video'
+                                ? 'border-[var(--cv-border-strong)] shadow-[0_22px_50px_-14px_rgba(0,0,0,0.34)]'
+                                : 'border-[var(--cv-border)] shadow-md hover:border-[var(--cv-accent)]/60'
+                            )
+                          : 'p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller'
+                      )}
+                    >
+                      {/* Precision 52px Stack Handle Bar on Top of Video Panel (Visible in Distill Mode) */}
+                      {distillMode && (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          data-stack-peek="video"
+                          onClick={() => setStackFront('video')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setStackFront('video');
+                            }
+                          }}
+                          className={cn(
+                            'h-[52px] px-3 border-b border-[var(--cv-border)] flex items-center justify-between gap-2 shrink-0 select-none transition-colors cursor-pointer',
+                            stackFront === 'video'
+                              ? 'bg-[var(--cv-topbar)]'
+                              : 'bg-gradient-to-r from-[var(--cv-accent-soft)]/70 via-[var(--cv-surface-elevated)] to-[var(--cv-surface-elevated)] hover:from-[var(--cv-accent-soft)]'
+                          )}
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            {ambientBackdropSrc && (
+                              <img
+                                src={ambientBackdropSrc}
+                                alt=""
+                                className="w-8 h-6 rounded-[5px] object-cover border border-[var(--cv-border)] shrink-0"
+                              />
+                            )}
+                            <span className="inline-flex items-center gap-1 text-[12px] font-bold text-[var(--cv-ink)] shrink-0">
+                              <Film className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
+                              <span>视频面板</span>
+                            </span>
+                            {localVideoSrc && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  togglePlay();
+                                }}
+                                title={isPlaying ? '暂停播放' : '继续播放'}
+                                className="h-6 px-2 rounded-full bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                              >
+                                {isPlaying ? <Pause className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5 fill-current" />}
+                                <span className="font-mono-num">{formatClock(effectiveTimeSec)}</span>
+                              </button>
+                            )}
+                            {stackFront !== 'video' && (
+                              <div className="hidden sm:block flex-1 h-1.5 rounded-full bg-[var(--cv-inset)] overflow-hidden max-w-[110px]">
+                                <div
+                                  className="h-full rounded-full bg-[var(--cv-accent)]"
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <span
+                            className={cn(
+                              'px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0',
+                              stackFront === 'video'
+                                ? 'bg-[var(--cv-inset)] text-[var(--cv-ink-muted)]'
+                                : 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] shadow-xs'
+                            )}
+                          >
+                            {stackFront === 'video' ? '当前顶层' : '点击上浮 ⇅'}
+                          </span>
+                        </div>
+                      )}
+
+                      <div
+                        className={cn(
+                          distillMode
+                            ? 'flex-1 min-h-0 flex flex-col gap-2.5 p-3 overflow-y-auto cv-scroller bg-[var(--cv-inset)]/45'
+                            : 'contents'
+                        )}
+                      >
                     {/* TOP-LEFT HERO VIDEO / KEYFRAME SLIDESHOW STAGE (Large + Ambient Cinema Glow for 9:16 Portrait!) */}
-                    <div data-snap="video-stage" className="relative flex-1 min-h-[260px] lg:min-h-[340px] rounded-[16px] overflow-hidden border border-[var(--cv-border-strong)] bg-[#080B13] flex items-center justify-center shadow-lg group">
+                    <div
+                      data-snap="video-stage"
+                      className={cn(
+                        'relative flex-1 rounded-[16px] overflow-hidden border border-[var(--cv-border-strong)] bg-[#080B13] flex items-center justify-center shadow-lg group',
+                        distillMode ? 'min-h-[210px]' : 'min-h-[260px] lg:min-h-[340px]'
+                      )}
+                    >
                       {/* Ambient Cinema Glow Layer eliminates stark pitch-black sidebars on 9:16 vertical Douyin videos */}
                       {ambientBackdropSrc && (
                         <>
@@ -1621,6 +2065,37 @@ export function ReadingDrawer({
                         })()}
                       </div>
 
+                      {/* Benchmark Narrative Pacing Color Ribbon (Only in Compound Video Studio Anatomy Mode!) */}
+                      {isBenchmark && item.deconstruct?.pacing_segments && item.deconstruct.pacing_segments.length > 0 && (
+                        <div className="flex items-center gap-1 pt-0.5">
+                          {item.deconstruct.pacing_segments.map((seg, idx) => {
+                            const palette: Record<string, string> = {
+                              rose: 'bg-rose-500/15 border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-500/25',
+                              amber: 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25',
+                              blue: 'bg-sky-500/15 border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/25',
+                              violet: 'bg-violet-500/15 border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/25',
+                              emerald: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25',
+                              cyan: 'bg-cyan-500/15 border-cyan-500/40 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25',
+                            };
+                            return (
+                              <button
+                                key={`${seg.phase}-${idx}`}
+                                type="button"
+                                onClick={() => seekToSeconds(parseTimecodeToSeconds(seg.start), true)}
+                                title={`${seg.start}-${seg.end} ${seg.phase}：${seg.summary}（点击秒跳）`}
+                                className={cn(
+                                  'flex-1 min-w-0 px-2 py-1 rounded-[7px] border text-[10.5px] font-semibold truncate cursor-pointer transition-colors text-left',
+                                  palette[seg.color] || palette.blue
+                                )}
+                              >
+                                <span className="font-mono-num opacity-75 mr-1">{seg.start}</span>
+                                <span>{seg.phase}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
                       {/* Playback Controls Row */}
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                         <div className="flex items-center gap-1.5">
@@ -1906,171 +2381,133 @@ export function ReadingDrawer({
                         {item.published_at && <span>· 原发 {item.published_at}</span>}
                       </div>
                     </div>
-                  </section>
-
-                  {/* RIGHT PANE: Full-Information Companion Study Deck (Zero Info Lost!) */}
-                  <aside
-                    data-tour="cinema-notes"
-                    data-snap="right-pane"
-                    className="flex flex-col min-h-0 bg-[var(--cv-surface-elevated)] overflow-hidden"
-                  >
-                    {editMode ? (
-                      /* FULL EDIT MODE WITH STYLE LEARNING */
-                      <div className="cv-scroller flex-1 overflow-y-auto p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--cv-border)]">
-                          <div>
-                            <div className="text-[13.5px] font-bold text-[var(--cv-ink)]">编辑卡片内容（所见即所得）</div>
-                            <div className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                              修改后会自动记入 AI 风格记忆，下次整理自动对齐你的习惯
-                            </div>
-                          </div>
-                          <Button size="sm" variant="primary" disabled={savingEdit} onClick={handleSaveEdit}>
-                            <Save className="w-3.5 h-3.5" />
-                            <span>{savingEdit ? '保存中...' : '保存修改'}</span>
-                          </Button>
-                        </div>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">事件标题（8~18 字）</span>
-                          <input
-                            type="text"
-                            value={editForm.title}
-                            onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))}
-                            className="w-full h-9 px-3 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[13px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">核心记忆钩子（≤2 行）</span>
-                          <textarea
-                            rows={2}
-                            value={editForm.tldr}
-                            onChange={(e) => setEditForm((f) => ({ ...f, tldr: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[13px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <label className="block space-y-1">
-                            <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">主题分类</span>
-                            <input
-                              type="text"
-                              list="cv-category-datalist"
-                              value={editForm.category}
-                              onChange={(e) => setEditForm((f) => ({ ...f, category: e.target.value }))}
-                              className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                            />
-                            <datalist id="cv-category-datalist">
-                              {CATEGORIES.map((c) => <option key={c} value={c} />)}
-                            </datalist>
-                          </label>
-                          <label className="block space-y-1">
-                            <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">内容体裁</span>
-                            <select
-                              value={editForm.content_type}
-                              onChange={(e) => setEditForm((f) => ({ ...f, content_type: e.target.value }))}
-                              className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)]"
-                            >
-                              {CONTENT_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
-                            </select>
-                          </label>
-                        </div>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">标签（逗号或空格分隔）</span>
-                          <input
-                            type="text"
-                            value={editForm.tagsText}
-                            onChange={(e) => setEditForm((f) => ({ ...f, tagsText: e.target.value }))}
-                            className="w-full h-8.5 px-3 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">核心重点讲解（每行一条，支持 [MM:SS] 时间码）</span>
-                          <textarea
-                            rows={4}
-                            value={editForm.keyPointsText}
-                            onChange={(e) => setEditForm((f) => ({ ...f, keyPointsText: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">前提限制与避坑提醒</span>
-                          <textarea
-                            rows={2}
-                            value={editForm.pitfalls}
-                            onChange={(e) => setEditForm((f) => ({ ...f, pitfalls: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">实操步骤（每行一步）</span>
-                          <textarea
-                            rows={3}
-                            value={editForm.stepsText}
-                            onChange={(e) => setEditForm((f) => ({ ...f, stepsText: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">提及工具 / 仓库（每行一个）</span>
-                          <textarea
-                            rows={2}
-                            value={editForm.resourcesText}
-                            onChange={(e) => setEditForm((f) => ({ ...f, resourcesText: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">评论区精华与避坑补充</span>
-                          <textarea
-                            rows={2}
-                            value={editForm.comment_highlights}
-                            onChange={(e) => setEditForm((f) => ({ ...f, comment_highlights: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="block space-y-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-ink-2)]">通俗解读与背景补充</span>
-                          <textarea
-                            rows={3}
-                            value={editForm.plain_explainer}
-                            onChange={(e) => setEditForm((f) => ({ ...f, plain_explainer: e.target.value }))}
-                            className="w-full px-3 py-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                          />
-                        </label>
-
-                        <label className="flex items-center gap-2 text-[12px] text-[var(--cv-ink-2)] cursor-pointer pt-1">
-                          <input
-                            type="checkbox"
-                            checked={rememberStyle}
-                            onChange={(e) => setRememberStyle(e.target.checked)}
-                            className="accent-[var(--cv-accent)]"
-                          />
-                          <span>顺便记住本次改写风格，让 Agent 下次自动贴合我的表达偏好</span>
-                        </label>
                       </div>
-                    ) : (
-                      <>
+                    </motion.section>
+
+                    {/* PANEL B: Companion Study Deck (or Structured CardEditDeck) */}
+                    <motion.aside
+                      data-tour="cinema-notes"
+                      data-snap="right-pane"
+                      data-stack-card="companion"
+                      animate={
+                        distillMode
+                          ? stackFront === 'companion'
+                            ? { y: 54, scale: 1, opacity: 1 }
+                            : { y: 0, scale: 0.966, opacity: 0.96 }
+                          : { y: 0, scale: 1, opacity: 1 }
+                      }
+                      transition={
+                        isBasicFx
+                          ? { duration: 0.1 }
+                          : { type: 'spring', stiffness: 370, damping: 30, mass: 0.84 }
+                      }
+                      style={
+                        distillMode
+                          ? {
+                              zIndex: stackFront === 'companion' ? 20 : 10,
+                              height: 'calc(100% - 70px)',
+                              transformOrigin: 'top center',
+                            }
+                          : undefined
+                      }
+                      className={cn(
+                        'flex flex-col min-h-0 bg-[var(--cv-surface-elevated)] overflow-hidden',
+                        distillMode
+                          ? cn(
+                              'absolute inset-x-3 top-3 rounded-[16px] border',
+                              stackFront === 'companion'
+                                ? 'border-[var(--cv-border-strong)] shadow-[0_22px_50px_-14px_rgba(0,0,0,0.34)]'
+                                : 'border-[var(--cv-border)] shadow-md hover:border-[var(--cv-accent)]/60'
+                            )
+                          : ''
+                      )}
+                    >
+                      {/* Precision 52px Stack Handle Bar on Top of AI Companion Panel (Visible in Distill Mode) */}
+                      {distillMode && (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          data-stack-peek="companion"
+                          onClick={() => setStackFront('companion')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setStackFront('companion');
+                            }
+                          }}
+                          className={cn(
+                            'h-[52px] px-3 border-b border-[var(--cv-border)] flex items-center justify-between gap-2 shrink-0 select-none transition-colors cursor-pointer',
+                            stackFront === 'companion'
+                              ? 'bg-[var(--cv-topbar)]'
+                              : 'bg-gradient-to-r from-amber-500/12 via-[var(--cv-surface-elevated)] to-[var(--cv-surface-elevated)] hover:from-amber-500/20'
+                          )}
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span className="inline-flex items-center gap-1 text-[12px] font-bold text-[var(--cv-ink)] shrink-0">
+                              <BookOpenText className="w-3.5 h-3.5 text-amber-500" />
+                              <span>AI 讲解 · 口播逐字稿</span>
+                            </span>
+                            {(currentChapter?.text || currentLyric?.text) && (
+                              <span className="text-[11px] text-[var(--cv-ink-2)] truncate">
+                                {currentChapter?.tc || currentLyric?.tc ? `[${currentChapter?.tc || currentLyric?.tc}] ` : ''}
+                                {currentChapter?.text || currentLyric?.text}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={cn(
+                              'px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0',
+                              stackFront === 'companion'
+                                ? 'bg-[var(--cv-inset)] text-[var(--cv-ink-muted)]'
+                                : 'bg-amber-500 text-white shadow-xs'
+                            )}
+                          >
+                            {stackFront === 'companion' ? '当前顶层' : '点击上浮 ⇅'}
+                          </span>
+                        </div>
+                      )}
+
+                      {editMode ? (
+                        <CardEditDeck
+                          initialForm={editInitialForm}
+                          form={editForm}
+                          section={editSection}
+                          onSectionChange={setEditSection}
+                          onChange={setEditForm}
+                          rememberStyle={rememberStyle}
+                          onRememberStyleChange={setRememberStyle}
+                          currentTimeLabel={formatClock(effectiveTimeSec)}
+                          saving={savingEdit}
+                          onRequestSave={() => setConfirmSaveEditOpen(true)}
+                          onRequestCancel={() => requestExitEdit()}
+                          onResetForm={() => setEditForm(editInitialForm)}
+                        />
+                      ) : (
+                        <>
                         {/* Sticky Top Memory Hook + 4 Clean Companion Tabs */}
                         <div className="p-4 pb-3 border-b border-[var(--cv-border)] space-y-3 shrink-0">
                           {item.tldr && (
                             <div
                               data-snap="hook-card"
-                              className="px-3.5 py-2.5 rounded-[11px] border border-[var(--cv-border)]"
+                              className="group/hook relative px-3.5 py-2.5 rounded-[11px] border border-[var(--cv-border)]"
                               style={{
                                 backgroundColor: 'color-mix(in oklab, var(--pigment) 7%, var(--cv-inset))',
                                 borderLeft: '3.5px solid var(--pigment)',
                               }}
                             >
-                              <div className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--cv-ink-muted)] mb-0.5">
-                                核心记忆钩子
+                              <div className="flex items-center justify-between gap-2 mb-0.5">
+                                <span className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--cv-ink-muted)]">
+                                  核心记忆钩子
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditMode(item, 'basic')}
+                                  title="直接编辑基础标题与记忆钩子"
+                                  className="opacity-0 group-hover/hook:opacity-100 focus-visible:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-[var(--cv-accent)] hover:bg-[var(--cv-surface)] cursor-pointer transition-opacity"
+                                >
+                                  <Pencil className="w-2.5 h-2.5" />
+                                  <span>改这里</span>
+                                </button>
                               </div>
                               <p className="m-0 text-[13.5px] font-semibold leading-snug text-[var(--cv-ink)]">
                                 {item.tldr}
@@ -2083,7 +2520,9 @@ export function ReadingDrawer({
                             role="tablist"
                             aria-label="伴读知识分栏"
                             onKeyDown={(e) => {
-                              const order: Array<typeof activeTab> = ['highlights', 'explainer', 'comments', 'transcript'];
+                              const order: Array<typeof activeTab> = isBenchmark
+                                ? ['deconstruct', 'highlights', 'explainer', 'comments', 'transcript']
+                                : ['highlights', 'explainer', 'comments', 'transcript'];
                               const idx = order.indexOf(activeTab);
                               if (e.key === 'ArrowRight') {
                                 e.preventDefault();
@@ -2105,9 +2544,13 @@ export function ReadingDrawer({
                                 tabRefs.current[order[order.length - 1]]?.focus();
                               }
                             }}
-                            className="grid grid-cols-4 p-0.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-inset)]"
+                            className={cn(
+                              'grid p-0.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-inset)]',
+                              isBenchmark ? 'grid-cols-5' : 'grid-cols-4'
+                            )}
                           >
                             {[
+                              ...(isBenchmark ? [{ id: 'deconstruct', label: '✦ 拆解', count: 0 }] : []),
                               { id: 'highlights', label: '重点讲解', count: parsedChapters.length },
                               { id: 'explainer', label: '通俗解读', count: 0 },
                               { id: 'comments', label: '评论热评', count: commentsCount },
@@ -2156,6 +2599,179 @@ export function ReadingDrawer({
                           aria-labelledby={`cv-studio-tab-${activeTab}`}
                           className="cv-scroller flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
                         >
+                          {activeTab === 'deconstruct' && isBenchmark && (
+                            <div className="space-y-4">
+                              {/* Quick Remix Action Strip */}
+                              <div className="flex items-center justify-between gap-2 flex-wrap p-2.5 rounded-[11px] border border-amber-500/30 bg-amber-500/8">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <Button size="sm" variant="primary" onClick={() => void handleCopyRemixPackHere()} className="h-7.5 px-2.5 text-[11.5px]">
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>一键复制复刻素材包</span>
+                                  </Button>
+                                  <Button size="sm" variant="subtle" onClick={() => void handleRevealLocalAssetHere()} className="h-7.5 px-2.5 text-[11.5px]" title="在资源管理器中直接打开视频/关键帧所在文件夹">
+                                    <FolderOpen className="w-3.5 h-3.5" />
+                                    <span>打开素材位置</span>
+                                  </Button>
+                                  <Button size="sm" variant="subtle" disabled={deconstructing} onClick={() => void handleRunDeconstructHere()} className="h-7.5 px-2.5 text-[11.5px]">
+                                    {deconstructing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5 text-amber-500" />}
+                                    <span>{item.deconstruct ? '重新拆解' : '立即一键拆解'}</span>
+                                  </Button>
+                                </div>
+                                {onMoveToVault && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onMoveToVault(item)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] hover:bg-[var(--cv-surface)] cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>移回普通库</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              {item.deconstruct ? (
+                                <>
+                                  {/* Golden 3s Hook Anatomy */}
+                                  <section className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--cv-ink-muted)] inline-flex items-center gap-1">
+                                        <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                                        黄金 3 秒钩子公式
+                                      </span>
+                                      {item.deconstruct.hook_type && (
+                                        <span
+                                          className="px-2 py-0.5 rounded-full text-[11px] font-bold"
+                                          style={{
+                                            color: HOOK_TYPE_META[item.deconstruct.hook_type]?.color || 'var(--cv-accent)',
+                                            backgroundColor: HOOK_TYPE_META[item.deconstruct.hook_type]?.bg || 'var(--cv-accent-soft)',
+                                          }}
+                                        >
+                                          {item.deconstruct.hook_type}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {item.deconstruct.hook_line && (
+                                      <div className="text-[13.5px] font-bold text-[var(--cv-ink)] leading-snug">
+                                        “{item.deconstruct.hook_line}”
+                                      </div>
+                                    )}
+                                    {item.deconstruct.hook_why && (
+                                      <p className="m-0 text-[12px] text-[var(--cv-ink-2)] leading-relaxed">
+                                        {item.deconstruct.hook_why}
+                                      </p>
+                                    )}
+                                  </section>
+
+                                  {/* Viral Drivers */}
+                                  {item.deconstruct.viral_drivers?.length > 0 && (
+                                    <section className="space-y-1.5">
+                                      <div className="text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                                        爆款底层驱动力
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {item.deconstruct.viral_drivers.map((drv, idx) => (
+                                          <span
+                                            key={idx}
+                                            className="px-2.5 py-1 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)]"
+                                          >
+                                            • {drv}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </section>
+                                  )}
+
+                                  {/* Clickable Narrative Pacing Breakdown */}
+                                  {item.deconstruct.pacing_segments?.length > 0 && (
+                                    <section className="space-y-2">
+                                      <div className="text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                                        叙事节奏逐段拆解（点击秒跳原片）
+                                      </div>
+                                      <div className="space-y-1.5">
+                                        {item.deconstruct.pacing_segments.map((seg, idx) => (
+                                          <button
+                                            key={idx}
+                                            type="button"
+                                            onClick={() => seekToSeconds(parseTimecodeToSeconds(seg.start), true)}
+                                            className="w-full text-left p-2.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/70 hover:border-[var(--cv-accent)] transition-colors cursor-pointer space-y-1"
+                                          >
+                                            <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                                              <span className="font-bold text-[var(--cv-ink)]">{seg.phase}</span>
+                                              <span className="font-mono-num text-[11px] text-[var(--cv-accent)] font-semibold">
+                                                {seg.start} – {seg.end}
+                                              </span>
+                                            </div>
+                                            <p className="m-0 text-[12.5px] text-[var(--cv-ink-2)] leading-relaxed">{seg.summary}</p>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </section>
+                                  )}
+
+                                  {/* Comment Topic Mine */}
+                                  {item.deconstruct.comment_topics?.length > 0 && (
+                                    <section className="space-y-1.5">
+                                      <div className="text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                                        评论区衍生选题矿山
+                                      </div>
+                                      <div className="space-y-1.5">
+                                        {item.deconstruct.comment_topics.map((tp, idx) => (
+                                          <div
+                                            key={idx}
+                                            className="p-2.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-between gap-2 text-[12px]"
+                                          >
+                                            <span className="text-[var(--cv-ink)]">{tp}</span>
+                                            <button
+                                              type="button"
+                                              onClick={async () => {
+                                                await copyToClipboard(tp);
+                                                toast.success('已复制选题灵感');
+                                              }}
+                                              className="text-[11px] text-[var(--cv-accent)] hover:underline shrink-0 cursor-pointer"
+                                            >
+                                              复制
+                                            </button>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </section>
+                                  )}
+
+                                  {/* Remix Skeleton & Storyboard */}
+                                  {item.deconstruct.remix_skeleton && (
+                                    <section className="space-y-1.5">
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                                          可直接换血的二创口播骨架
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            await copyToClipboard(item.deconstruct?.remix_skeleton || '');
+                                            toast.success('已复制二创口播骨架');
+                                          }}
+                                          className="text-[11px] text-[var(--cv-accent)] hover:underline cursor-pointer"
+                                        >
+                                          复制骨架
+                                        </button>
+                                      </div>
+                                      <pre className="m-0 p-3 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-inset)] text-[12px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink)] font-sans">
+                                        {item.deconstruct.remix_skeleton}
+                                      </pre>
+                                    </section>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="p-8 rounded-[14px] border border-dashed border-[var(--cv-border)] text-center space-y-3">
+                                  <div className="text-[13.5px] font-bold text-[var(--cv-ink)]">尚未生成爆款结构拆解</div>
+                                  <p className="text-[12px] text-[var(--cv-ink-muted)] m-0">
+                                    点击上方「立即一键拆解」，系统会自动提炼黄金 3 秒钩子、叙事节奏色带、评论区衍生选题与可直接复刻的二创骨架。
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
                           {activeTab === 'highlights' && (
                             <>
                               {/* Synced Timeline Key Points */}
@@ -2163,6 +2779,14 @@ export function ReadingDrawer({
                                 <section className="space-y-2">
                                   <div className="flex items-center justify-between text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
                                     <span>时间轴重点讲解（播到哪段亮哪段 · 点击跳播）</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditMode(item, 'points')}
+                                      className="inline-flex items-center gap-1 text-[10.5px] font-medium normal-case text-[var(--cv-accent)] hover:underline cursor-pointer"
+                                    >
+                                      <Pencil className="w-2.5 h-2.5" />
+                                      <span>编辑重点</span>
+                                    </button>
                                   </div>
                                   <div className="space-y-2">
                                     {parsedChapters.map((ch) => {
@@ -2318,9 +2942,19 @@ export function ReadingDrawer({
                             <>
                               {item.plain_explainer ? (
                                 <section className="rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/70 p-4 space-y-2">
-                                  <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--cv-accent)]">
-                                    <BookOpenText className="w-4 h-4" />
-                                    <span>Agent 通俗解读与背景补充</span>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--cv-accent)]">
+                                      <BookOpenText className="w-4 h-4" />
+                                      <span>Agent 通俗解读与背景补充</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditMode(item, 'notes')}
+                                      className="inline-flex items-center gap-1 text-[11px] text-[var(--cv-accent)] hover:underline cursor-pointer"
+                                    >
+                                      <Pencil className="w-2.5 h-2.5" />
+                                      <span>编辑解读</span>
+                                    </button>
                                   </div>
                                   <p className="m-0 text-[13.5px] leading-[1.75] text-[var(--cv-ink)] whitespace-pre-wrap">
                                     {item.plain_explainer}
@@ -2469,6 +3103,15 @@ export function ReadingDrawer({
                                     <Button
                                       size="sm"
                                       variant="subtle"
+                                      onClick={() => openEditMode(item, 'transcript')}
+                                      title="直接编辑修正逐字稿错字"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                      <span>修正错字</span>
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="subtle"
                                       onClick={async () => {
                                         await copyToClipboard(item.transcript);
                                         toast.success('已复制完整逐字稿');
@@ -2559,21 +3202,95 @@ export function ReadingDrawer({
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              if (window.confirm(`确认彻底删除「${item.title}」吗？此操作不可撤销。`)) {
-                                void onHardDelete(item.id);
-                              }
-                            }}
-                            title="彻底删除此条目"
+                            onClick={() => setConfirmDeleteOpen(true)}
+                            title="彻底删除此视频（你的个人沉淀笔记永不被删）"
                             className="h-8 w-8 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] hover:text-[var(--cv-danger)] hover:border-[var(--cv-danger)] flex items-center justify-center cursor-pointer shrink-0"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </footer>
-                      </>
-                    )}
-                  </aside>
+                        </>
+                      )}
+                    </motion.aside>
+                  </div>
+
+                  {/* Independent Right Personal Distillery Note Column (Shown when Distill Mode is active) */}
+                  {distillMode && (
+                    <div className="w-full lg:w-[51%] min-w-0 h-full overflow-hidden">
+                      <DistillNoteComposer
+                        item={item}
+                        currentTimeLabel={formatClock(effectiveTimeSec)}
+                        currentQuoteText={currentLyric?.text || currentChapter?.text || item.tldr || ''}
+                        activeKeyframe={
+                          (activeFrameIdx >= 0 && keyframes[activeFrameIdx]) || currentSlide || keyframes[0] || null
+                        }
+                        allNotes={distilledNotes}
+                        onNoteSaved={(saved) => onDistilledNoteSaved?.(saved)}
+                        onOpenDistillery={(noteId) => {
+                          setDistillMode(false);
+                          onClose();
+                          onOpenDistillery?.(noteId);
+                        }}
+                        onReleaseVideoMedia={onReleaseVideoMedia}
+                        onExitDistillMode={toggleDistillMode}
+                        onDirtyChange={setDistillDirty}
+                      />
+                    </div>
+                  )}
                 </div>
+
+                {/* Native <dialog> Confirmation Guards (Every important personal action confirmed!) */}
+                <ConfirmDialog
+                  open={confirmSaveEditOpen}
+                  tone="primary"
+                  title="确认保存卡片修改？"
+                  description={`将更新《${editForm.title.trim() || item.title}》的卡片内容。`}
+                  details={[
+                    rememberStyle
+                      ? '已开启「风格记忆」：系统会自动记录你的改写偏好，供 Agent 下次整理自动对齐'
+                      : '未开启风格记忆：仅更新当前这张卡片内容',
+                  ]}
+                  confirmLabel="确认保存"
+                  cancelLabel="继续编辑"
+                  busy={savingEdit}
+                  onConfirm={handleSaveEdit}
+                  onCancel={() => setConfirmSaveEditOpen(false)}
+                />
+
+                <ConfirmDialog
+                  open={confirmDeleteOpen}
+                  tone="danger"
+                  title={`确认彻底删除这条视频？`}
+                  description={`将从知识库彻底移除《${item.title}》，此操作不可撤销。`}
+                  details={[
+                    item.local_video_path
+                      ? '同时删除本地缓存的 MP4 视频文件，立即释放硬盘占用空间'
+                      : '仅移除本条视频卡片元数据，并将编号加入冷归档防止重复抓回',
+                    linkedDistilledNotes.length > 0
+                      ? `✅ 你关联的 ${linkedDistilledNotes.length} 篇「个人沉淀笔记」及独立备份的关键帧将 100% 永久保留，绝不被连带删除！`
+                      : '如果你有特别想留下的心得，建议先点顶栏「✦ 沉淀笔记」留存后再删视频',
+                  ]}
+                  confirmLabel="确认彻底删除"
+                  cancelLabel="先保留"
+                  busy={deletingItem}
+                  onConfirm={handleConfirmedHardDelete}
+                  onCancel={() => setConfirmDeleteOpen(false)}
+                />
+
+                <ConfirmDialog
+                  open={Boolean(pendingDiscardAction)}
+                  tone="warning"
+                  title={pendingDiscardAction?.title || '确认离开？'}
+                  description={pendingDiscardAction?.description || ''}
+                  confirmLabel="确认继续"
+                  cancelLabel="留在这里"
+                  onConfirm={() => {
+                    const fn = pendingDiscardAction?.run;
+                    setPendingDiscardAction(null);
+                    fn?.();
+                  }}
+                  onCancel={() => setPendingDiscardAction(null)}
+                />
 
                 {/* Keyframe / Contact-Sheet Fullscreen Lightbox */}
                 <AnimatePresence>

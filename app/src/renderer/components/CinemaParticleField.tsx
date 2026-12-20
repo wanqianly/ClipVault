@@ -14,7 +14,7 @@ export interface RawBgraBitmap {
 }
 
 export interface CinemaParticleTrigger {
-  mode: 'open' | 'close';
+  mode: 'open' | 'close' | 'delete';
   rect?: ParticleRect | null;
   /** Outer corner radius in CSS px so rounded dialogs dissolve cleanly without dark corner ears */
   radius?: number;
@@ -56,7 +56,7 @@ uniform vec4 u_rect;       // left, top, width, height (CSS px)
 uniform vec2 u_viewport;   // vw, vh (CSS px)
 uniform float u_dpr;
 uniform float u_progress;  // 0.0 -> 1.0
-uniform float u_mode;      // 0.0 = open (coalesce), 1.0 = close (dissolve)
+uniform float u_mode;      // 0.0 = open (coalesce), 1.0 = close (dissolve), 2.0 = delete (ember incineration)
 uniform float u_seed;
 uniform vec2 u_grid;       // cols, rows
 uniform vec3 u_accent;
@@ -132,16 +132,25 @@ void main() {
   vec2 aspectUV = vec2(a_uv.x * (u_rect.z / max(1.0, u_rect.w)), a_uv.y);
   float warp = waveWarp(aspectUV, u_seed);
 
-  // Open sweeps top-left -> bottom-right (matches CSS linear-gradient(126deg, ...));
-  // Close sweeps top-right -> bottom-left for a graceful natural recoil.
-  float waveBase = u_mode > 0.5
+  // Open sweeps top-left -> bottom-right; Close sweeps top-right -> bottom-left;
+  // Delete (u_mode > 1.5) ignites organically from outer edges & bottom sweeping inward & upward!
+  float isDelete = step(1.5, u_mode);
+  float distToEdge = min(min(a_uv.x, 1.0 - a_uv.x), min(a_uv.y, 1.0 - a_uv.y)) * 2.0; // 0 at border, 1 at center
+  float deleteWave = distToEdge * 0.52 + a_uv.y * 0.48;
+  float standardWave = u_mode > 0.5
     ? ((1.0 - a_uv.x) * 0.58 + a_uv.y * 0.42)
     : (a_uv.x * 0.58 + a_uv.y * 0.42);
-  float waveCoord = clamp(waveBase + warp + (a_rand.x - 0.5) * 0.065, 0.0, 1.0);
+  float waveBase = mix(standardWave, deleteWave, isDelete);
+  float waveCoord = clamp(waveBase + warp * mix(1.0, 1.45, isDelete) + (a_rand.x - 0.5) * mix(0.065, 0.11, isDelete), 0.0, 1.0);
 
-  // Local particle lifecycle [0..1]: 0 = 100% locked sharp home pixel, 1 = fully dispersed fluid sand
+  // Local particle lifecycle [0..1]: 0 = 100% locked sharp home pixel, 1 = fully dispersed fluid sand / rising embers
   float localT;
-  if (u_mode > 0.5) {
+  if (u_mode > 1.5) {
+    // DELETE (Ember Vortex Incineration): crisp burn wave peels pixels into rising sparks & ash
+    float span = 0.54;
+    float startAt = waveCoord * (1.0 - span);
+    localT = clamp((u_progress - startAt) / span, 0.0, 1.0);
+  } else if (u_mode > 0.5) {
     // CLOSE (Dissolve): starts solid everywhere at progress=0 -> peels cleanly into silk sand -> vanishes
     float span = 0.58;
     float startAt = waveCoord * (1.0 - span);
@@ -162,77 +171,116 @@ void main() {
 
   if (flowT > 0.0005) {
     float scaleRef = min(u_rect.z, u_rect.w);
-    // Low per-grain speed variance keeps neighboring pixels braided into cohesive HarmonyOS silk sand streams!
-    float driftMag = scaleRef * (0.34 + 0.065 * a_rand.y);
-    vec2 breeze = u_mode > 0.5 ? vec2(0.42, -0.26) : vec2(-0.26, 0.18);
-    vec2 advPos = aspectUV * 0.96;
-    vec2 totalDisp = vec2(0.0);
+    if (isDelete > 0.5) {
+      // Ember Incineration physics: slight inward collapse + strong rising thermal updraft + curling sparks!
+      float driftMag = max(140.0, scaleRef * (0.48 + 0.22 * a_rand.y));
+      vec2 toCenter = vec2(0.5 - a_uv.x, 0.42 - a_uv.y);
+      vec2 updraft = vec2((a_rand.x - 0.5) * 0.36 + toCenter.x * 0.32, -0.96 - 0.48 * a_rand.y);
+      vec2 advPos = aspectUV * 1.45;
+      vec2 totalDisp = vec2(0.0);
+      float dt = flowT / 3.0;
+      for (int s = 0; s < 3; s++) {
+        vec2 vel = fastCurl(advPos, u_seed + 4.3) * 0.95 + updraft * (0.45 + 0.55 * float(s) / 2.0);
+        totalDisp += vel * dt;
+        advPos += vel * dt * 0.92;
+      }
+      vec2 sparkJitter = vec2(
+        cos(a_rand.w * 6.2831 + flowT * 8.2),
+        sin(a_rand.w * 6.2831 - flowT * 6.4)
+      ) * (2.0 + 7.0 * a_rand.z) * pow(flowT, 1.3);
+      posPx += totalDisp * driftMag + sparkJitter;
+    } else {
+      // Low per-grain speed variance keeps neighboring pixels braided into cohesive HarmonyOS silk sand streams!
+      float driftMag = scaleRef * (0.34 + 0.065 * a_rand.y);
+      vec2 breeze = u_mode > 0.5 ? vec2(0.42, -0.26) : vec2(-0.26, 0.18);
+      vec2 advPos = aspectUV * 0.96;
+      vec2 totalDisp = vec2(0.0);
 
-    // 3-step analytical curl advection: creates long, silky, curved vortex ribbons
-    float dt = flowT / 3.0;
-    for (int s = 0; s < 3; s++) {
-      vec2 vel = fastCurl(advPos, u_seed) * 1.56 + breeze * (0.42 + 0.58 * float(s) / 2.0);
-      totalDisp += vel * dt;
-      advPos += vel * dt * 0.78;
+      // 3-step analytical curl advection: creates long, silky, curved vortex ribbons
+      float dt = flowT / 3.0;
+      for (int s = 0; s < 3; s++) {
+        vec2 vel = fastCurl(advPos, u_seed) * 1.56 + breeze * (0.42 + 0.58 * float(s) / 2.0);
+        totalDisp += vel * dt;
+        advPos += vel * dt * 0.78;
+      }
+
+      // Ultra-tight micro-scatter preserves fluid ribbon cohesion instead of random static scatter
+      vec2 microScatter = vec2(
+        cos(a_rand.w * 6.2831 + flowT * 3.4),
+        sin(a_rand.w * 6.2831 - flowT * 2.9)
+      ) * (1.4 + 4.8 * a_rand.z) * pow(flowT, 1.45);
+
+      posPx += totalDisp * driftMag + microScatter;
     }
-
-    // Ultra-tight micro-scatter preserves fluid ribbon cohesion instead of random static scatter
-    vec2 microScatter = vec2(
-      cos(a_rand.w * 6.2831 + flowT * 3.4),
-      sin(a_rand.w * 6.2831 - flowT * 2.9)
-    ) * (1.4 + 4.8 * a_rand.z) * pow(flowT, 1.45);
-
-    posPx += totalDisp * driftMag + microScatter;
   }
 
   vec2 ndc = (posPx / u_viewport) * 2.0 - 1.0;
   gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 
-  // ZERO-GAP LOCKED PIXEL -> ULTRA-FINE SPARKLING MICRO-SAND GRAINS (1.35 - 3.3px)
+  // ZERO-GAP LOCKED PIXEL -> ULTRA-FINE SPARKLING MICRO-SAND GRAINS (or glowing rising embers in delete mode!)
   float cellPx = max(u_rect.z / u_grid.x, u_rect.w / u_grid.y);
   float lockedSize = (cellPx + 0.85) * u_dpr;
-  float sandSize = (1.35 + a_rand.z * 2.05) * u_dpr;
+  float sandSize = (1.35 + a_rand.z * mix(2.05, 2.65, isDelete)) * u_dpr;
   float detachGate = smoothstep(0.0, 0.085, localT);
-  float endShrink = 1.0 - smoothstep(0.56, 1.0, localT) * 0.48;
+  float endShrink = 1.0 - smoothstep(0.56, 1.0, localT) * mix(0.48, 0.62, isDelete);
   gl_PointSize = mix(lockedSize, sandSize * endShrink, detachGate);
 
   // CRITICAL ALIGNMENT FIX:
   // Multiply rimWave & all color tinting by detachGate (EXACTLY 0.0 when localT == 0.0)!
   // Guarantees 100.00% bit-exact original pixel RGB before dissolve begins & on rest frames.
-  float rimWave = exp(-pow((localT - 0.12) / 0.075, 2.0)) * detachGate;
-  float twinkle = 0.72 + 0.28 * sin(a_rand.w * 44.0 + u_progress * 19.0);
-  v_edgeGlow = rimWave;
+  float rimWave = exp(-pow((localT - 0.12) / mix(0.075, 0.09, isDelete), 2.0)) * detachGate;
+  float twinkle = 0.72 + 0.28 * sin(a_rand.w * 44.0 + u_progress * mix(19.0, 31.0, isDelete));
+  v_edgeGlow = rimWave * mix(1.0, 1.45, isDelete);
   v_detached = detachGate;
   v_sparkle = twinkle * smoothstep(0.06, 0.25, localT);
 
-  // HarmonyOS 7 iridescent light-sense rim palette (ONLY applied once a grain actually detaches!)
-  vec3 prismA = vec3(0.08, 0.74, 0.90); // Luminous Cyan
-  vec3 prismB = vec3(0.42, 0.46, 0.96); // Sapphire Indigo
-  vec3 prismC = vec3(0.88, 0.34, 0.70); // Iridescent Rose
-  vec3 prismD = vec3(0.96, 0.66, 0.14); // Warm Gold
-  float specT = fract(a_uv.x * 0.82 + a_uv.y * 0.56 + warp * 1.4 + a_rand.x * 0.20);
-  vec3 spectral = specT < 0.33
-    ? mix(prismA, prismB, specT * 3.0)
-    : specT < 0.66
-      ? mix(prismB, prismC, (specT - 0.33) * 3.0)
-      : mix(prismC, prismD, (specT - 0.66) * 3.0);
-  spectral = mix(spectral, u_accent, 0.26);
+  vec3 finalRgb;
+  if (isDelete > 0.5) {
+    // Ember Incineration Palette: Molten Gold-White Burn Front -> Crimson Sparks -> Cooling Charcoal Ash
+    vec3 moltenGold = vec3(1.00, 0.80, 0.24);
+    vec3 crimsonFlame = vec3(0.96, 0.24, 0.11);
+    vec3 ashChar = u_isDark > 0.5 ? vec3(0.28, 0.22, 0.24) : vec3(0.22, 0.16, 0.18);
+    float isHotSpark = step(0.62, a_rand.z);
+    vec3 burnEdgeCol = mix(crimsonFlame, moltenGold, clamp(rimWave * 1.15 + a_rand.x * 0.28, 0.0, 1.0));
+    vec3 coolingCol = mix(ashChar, mix(crimsonFlame, moltenGold, a_rand.y * 0.65), isHotSpark * (1.0 - smoothstep(0.45, 0.95, localT)));
+    float charMix = smoothstep(0.10, 0.52, localT) * detachGate;
+    finalRgb = mix(baseCol, coolingCol, charMix * 0.88);
+    finalRgb = mix(finalRgb, burnEdgeCol, clamp(rimWave * 0.92, 0.0, 0.95));
+    finalRgb += vec3(rimWave * 0.34, rimWave * 0.14, rimWave * 0.02);
+  } else {
+    // HarmonyOS 7 iridescent light-sense rim palette (ONLY applied once a grain actually detaches!)
+    vec3 prismA = vec3(0.08, 0.74, 0.90); // Luminous Cyan
+    vec3 prismB = vec3(0.42, 0.46, 0.96); // Sapphire Indigo
+    vec3 prismC = vec3(0.88, 0.34, 0.70); // Iridescent Rose
+    vec3 prismD = vec3(0.96, 0.66, 0.14); // Warm Gold
+    float specT = fract(a_uv.x * 0.82 + a_uv.y * 0.56 + warp * 1.4 + a_rand.x * 0.20);
+    vec3 spectral = specT < 0.33
+      ? mix(prismA, prismB, specT * 3.0)
+      : specT < 0.66
+        ? mix(prismB, prismC, (specT - 0.33) * 3.0)
+        : mix(prismC, prismD, (specT - 0.66) * 3.0);
+    spectral = mix(spectral, u_accent, 0.26);
 
-  // Light-theme neutral surfaces (white/warm-paper) receive rich jewel chroma & slight contrast lift ONLY once airborne
-  float luma = dot(baseCol, vec3(0.299, 0.587, 0.114));
-  float sat = max(baseCol.r, max(baseCol.g, baseCol.b)) - min(baseCol.r, min(baseCol.g, baseCol.b));
-  float neutralLightBoost = (1.0 - smoothstep(0.08, 0.30, sat)) * smoothstep(0.60, 0.94, luma) * (1.0 - u_isDark);
+    // Light-theme neutral surfaces (white/warm-paper) receive rich jewel chroma & slight contrast lift ONLY once airborne
+    float luma = dot(baseCol, vec3(0.299, 0.587, 0.114));
+    float sat = max(baseCol.r, max(baseCol.g, baseCol.b)) - min(baseCol.r, min(baseCol.g, baseCol.b));
+    float neutralLightBoost = (1.0 - smoothstep(0.08, 0.30, sat)) * smoothstep(0.60, 0.94, luma) * (1.0 - u_isDark);
 
-  float rimTint = rimWave * (u_isDark > 0.5 ? 0.58 : 0.72);
-  float dustTint = smoothstep(0.10, 0.65, localT) * (0.22 * a_rand.z + neutralLightBoost * 0.64) * detachGate;
-  vec3 finalRgb = mix(baseCol, spectral, clamp(rimTint + dustTint, 0.0, 0.86));
-  // Subtle deepening on airborne white-paper grains so iridescent ribbons stand out vividly on light themes
-  finalRgb *= 1.0 - neutralLightBoost * detachGate * 0.14;
-  finalRgb += vec3(rimWave * (u_isDark > 0.5 ? 0.28 : 0.12));
+    float rimTint = rimWave * (u_isDark > 0.5 ? 0.58 : 0.72);
+    float dustTint = smoothstep(0.10, 0.65, localT) * (0.22 * a_rand.z + neutralLightBoost * 0.64) * detachGate;
+    finalRgb = mix(baseCol, spectral, clamp(rimTint + dustTint, 0.0, 0.86));
+    // Subtle deepening on airborne white-paper grains so iridescent ribbons stand out vividly on light themes
+    finalRgb *= 1.0 - neutralLightBoost * detachGate * 0.14;
+    finalRgb += vec3(rimWave * (u_isDark > 0.5 ? 0.28 : 0.12));
+  }
 
   // Crisp alpha lifecycle with seamless zero-ghost handoff
   float alpha;
-  if (u_mode > 0.5) {
+  if (u_mode > 1.5) {
+    float sparkPersist = step(0.62, a_rand.z) * 0.16;
+    alpha = texel.a * (1.0 - smoothstep(0.50 + sparkPersist, 1.0, localT));
+    alpha *= mix(1.0, 0.64 + 0.36 * twinkle, smoothstep(0.12, 0.45, localT));
+  } else if (u_mode > 0.5) {
     alpha = texel.a * (1.0 - smoothstep(0.56, 1.0, localT));
     alpha *= mix(1.0, 0.58 + 0.42 * twinkle, smoothstep(0.14, 0.48, localT));
   } else {
@@ -843,7 +891,7 @@ function applyRevealMask(el: HTMLElement, progress: number) {
 }
 
 interface ActiveSim {
-  mode: 'open' | 'close';
+  mode: 'open' | 'close' | 'delete';
   rect: ParticleRect;
   radius: number;
   born: number;
@@ -965,7 +1013,7 @@ export const CinemaParticleField = React.memo(
       g.uniform2f(uniforms.u_viewport, vw, vh);
       g.uniform1f(uniforms.u_dpr, dpr);
       g.uniform1f(uniforms.u_progress, Math.max(0, Math.min(1, progress)));
-      g.uniform1f(uniforms.u_mode, sim.mode === 'close' ? 1.0 : 0.0);
+      g.uniform1f(uniforms.u_mode, sim.mode === 'delete' ? 2.0 : sim.mode === 'close' ? 1.0 : 0.0);
       g.uniform1f(uniforms.u_seed, sim.seed);
       g.uniform2f(uniforms.u_grid, b.cols, b.rows);
       g.uniform3f(uniforms.u_accent, sim.accentRgb[0], sim.accentRgb[1], sim.accentRgb[2]);
@@ -1054,7 +1102,7 @@ export const CinemaParticleField = React.memo(
           rect,
           radius: opts.radius ?? 20,
           born: performance.now(),
-          duration: opts.mode === 'open' ? 720 : 840,
+          duration: opts.mode === 'open' ? 720 : opts.mode === 'delete' ? 780 : 840,
           seed: Math.random() * 10 + 1,
           accentRgb: hexToRgbNorm(opts.accentHex),
           isDark,

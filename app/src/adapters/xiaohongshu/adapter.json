@@ -1,0 +1,20 @@
+{
+  "id": "xiaohongshu",
+  "name": "小红书",
+  "short": "小红书",
+  "runner": "python",
+  "entry": "fetch_xiaohongshu.py",
+  "scopes": ["favorite", "like"],
+  "login_url": "https://www.xiaohongshu.com/",
+  "auth_mode": "cookie_window",
+  "specialty_tags": ["高清图文轮播全收", "短视频无水印直链", "高赞评论+正文保留"],
+  "capabilities": {
+    "catalog": true,
+    "creator_catalog": true,
+    "resolve_creator": true,
+    "download": true,
+    "comments": true,
+    "image_notes": true
+  },
+  "description": "小红书专精适配器：双形态专精（图文笔记自动下全高清无水印轮播图与完整正文、短视频下无水印 H.264 直链），保留 xsec_token 链接与高赞热评，遇风控验证诚实暂停绝不硬绕。"
+}

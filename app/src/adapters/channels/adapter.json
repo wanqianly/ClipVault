@@ -1,0 +1,20 @@
+{
+  "id": "channels",
+  "name": "微信视频号",
+  "short": "视频号",
+  "runner": "python",
+  "entry": "fetch_channels.py",
+  "scopes": ["favorite"],
+  "login_url": "https://channels.weixin.qq.com/",
+  "auth_mode": "local_inbox_and_assistant",
+  "specialty_tags": ["本地MP4零风控直通", "拖拽秒入拆解", "视频号助手安全窗"],
+  "capabilities": {
+    "catalog": true,
+    "creator_catalog": false,
+    "resolve_creator": false,
+    "download": true,
+    "local_upload": true,
+    "comments": false
+  },
+  "description": "微信视频号专精适配器：因视频号无公开个人收藏夹网页接口，原生提供「拖入/收件箱 MP4 零风控直通引擎 + 视频号助手安全扫码窗」，保存的视频号 MP4 拖进来即可自动转写、抽帧、本地秒播并进复利工作站拆解。"
+}

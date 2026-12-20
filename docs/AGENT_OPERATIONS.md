@@ -1,7 +1,7 @@
-# ClipVault 2.2 Agent 日常运维与故障自愈参考（AGENT_OPERATIONS.md）
+# ClipVault 3.1 Agent 日常运维与故障自愈参考（AGENT_OPERATIONS.md）
 
-> 按需查阅的参考手册（标准穿透流水线见 [AGENT_BOOTSTRAP.md](../AGENT_BOOTSTRAP.md)，术语表见 [GLOSSARY.md](../GLOSSARY.md)）。
-> 所有维护操作优先通过 15 工具 MCP Server 执行，无 MCP 环境等价调用 `pipeline.mjs` / `search-cli.mjs`。
+> 按需查阅的参考手册（标准穿透流水线见 [AGENT_BOOTSTRAP.md](../AGENT_BOOTSTRAP.md)，术语表见 [GLOSSARY.md](../GLOSSARY.md)，升级教程见 [UPDATE_TUTORIAL_V3.1.md](UPDATE_TUTORIAL_V3.1.md)）。
+> 所有维护操作优先通过 19 工具 MCP 3.1 Server 执行，无 MCP 环境等价调用 `pipeline.mjs` / `search-cli.mjs`。
 
 ---
 
@@ -25,7 +25,14 @@
 | “以后总结再简短点、多留评论区避坑” | `clipvault_manage_config(action="add_style_rule", style_rule="...")` |
 | “帮我改一下这条视频的标题或分类” | `clipvault_update_progress(id, title/category/..., record_style_learning=true)` |
 | “找一下之前藏过的 XX 工具教程并带我做” | `clipvault_search` → `clipvault_get_video(id)` / `node search-cli.mjs search "XX"` → `get <id>` |
-| “接入 B站 / 小红书等新平台” | 阅读 `app/src/adapters/ADAPTER_SPEC.md`，按 3 命令协议新增适配器 |
+| “把这个博主加进复利工作站当对标（立即/下次拆）” | `clipvault_compound_manage(action="add_creator", platform=..., nickname=..., mode="now" \| "next")`（自动与主库和重点博主区强隔离） |
+| “把第 8 号视频移进复利工作站拆解 / 移回普通库” | `clipvault_compound_manage(action="move_to_benchmark" \| "restore_to_vault", ids=[8], mode="now")` |
+| “看看复利工作站里有哪些待拆解的对标视频” | `clipvault_compound_list` / `node pipeline.mjs compound-list` |
+| “把深度爆款拆解（钩子/节奏/脚本骨架）提交进工作站” | `clipvault_compound_commit(id, deconstruct={...})` / `node pipeline.mjs compound-commit <file.json>` |
+| “把 B站 / 小红书 / 快手 / 视频号 / YouTube 也一起打开” | `clipvault_manage_config(action="update_config", config_patch={"platforms":["douyin","channels","bilibili","xiaohongshu","kuaishou","youtube"]})`；视频号把 MP4 拖进工作站或放入 `data/channels_inbox/` 零风控入库 |
+| “查一下我在个人沉淀池里写过哪些关于 XX 的笔记” | `clipvault_distillery_search(query="XX")`（严格只读！严禁未经主人确认擅改或删除任何个人沉淀笔记） |
+| “把这条对标分镜或沉淀笔记直接剪成短视频成片” | 读取 `clipvault_compound_list` / `clipvault_distillery_search` 及本机素材路径，优先按主人选定的 AI 剪辑工具（豆包 / Codex 本机 FFmpeg/Remotion 自动剪辑、阿杜导演 `.motion`/MEP、或剪映草稿）完成出片 |
+| “接入其他自定义视频平台” | 阅读 `app/src/adapters/ADAPTER_SPEC.md`，按 3 命令协议新增适配器 |
 
 ---
 

@@ -13,6 +13,7 @@ import {
   Save,
   SlidersHorizontal,
   Terminal,
+  Upload,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -280,6 +281,18 @@ export function PlatformHubModal({
                                   <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0 line-clamp-2">
                                     {ad.description || '已接入 ClipVault 标准平台协议'}
                                   </p>
+                                  {Array.isArray(ad.specialty_tags) && ad.specialty_tags.length > 0 && (
+                                    <div className="flex flex-wrap gap-1">
+                                      {ad.specialty_tags.map((tag) => (
+                                        <span
+                                          key={tag}
+                                          className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-2)]"
+                                        >
+                                          {tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--cv-border)]/70">
                                     <span
                                       className={cn(
@@ -290,6 +303,38 @@ export function PlatformHubModal({
                                       {ad.connected ? `● ${ad.account_label || '已登录'}` : '○ 尚未登录'}
                                     </span>
                                     <div className="flex items-center gap-1.5 shrink-0">
+                                      {ad.id === 'channels' && (
+                                        <label
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500 hover:text-white cursor-pointer transition-colors"
+                                          title="直接上传微信视频号本地 MP4 零风控入库"
+                                        >
+                                          <Upload className="w-3 h-3" />
+                                          <span>传MP4</span>
+                                          <input
+                                            type="file"
+                                            accept=".mp4,.mov,.mkv,.webm,video/*"
+                                            className="hidden"
+                                            onChange={async (ev) => {
+                                              const f = ev.target.files?.[0];
+                                              ev.target.value = '';
+                                              if (!f) return;
+                                              toast.info(`正在零风控导入视频号文件 ${f.name}...`);
+                                              try {
+                                                await api.uploadChannelsVideo(f, {
+                                                  platform: 'channels',
+                                                  workspace_scope: 'vault',
+                                                  mode: 'next',
+                                                });
+                                                toast.success('已零风控导入微信视频号 MP4 到知识库！');
+                                                await loadAdapters();
+                                              } catch (err) {
+                                                toast.error(err instanceof Error ? err.message : '导入失败');
+                                              }
+                                            }}
+                                          />
+                                        </label>
+                                      )}
                                       <button
                                         type="button"
                                         disabled={Boolean(busyAdapter)}
@@ -297,7 +342,7 @@ export function PlatformHubModal({
                                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer disabled:opacity-50"
                                       >
                                         <KeyRound className="w-3 h-3" />
-                                        <span>{isLogging ? '等待登录...' : '扫码登录'}</span>
+                                        <span>{isLogging ? '等待登录...' : ad.id === 'channels' ? '助手扫码' : '扫码登录'}</span>
                                       </button>
                                       <button
                                         type="button"
@@ -319,7 +364,7 @@ export function PlatformHubModal({
                               <div className="space-y-1">
                                 <div className="flex items-center gap-1.5 font-semibold text-[13px] text-[var(--cv-ink)]">
                                   <Plug className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
-                                  <span>自由扩展其他平台（B站 / 小红书 / YouTube…）</span>
+                                  <span>继续扩展更多平台（YouTube / 知乎 / 西瓜…）</span>
                                 </div>
                                 <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
                                   无需改核心代码：把 <code className="font-mono text-[10.5px]">ADAPTER_SPEC.md</code> 发给你自己的 Agent，让它按 3 条标准命令生成插件放入 <code className="font-mono text-[10.5px]">src/adapters/</code> 即可自动出现在这里。

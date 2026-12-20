@@ -1,9 +1,22 @@
-# ClipVault 2.6 · 流体星沙 · 短视频知识策展与 AI 双栏放映工作台
+# ClipVault 3.1 · 多平台知识沉淀 · 复利工作站 · AI 剪辑生态联动
 
-> **让刷到一半的收藏不再吃灰——让任意 AI Agent 替你看完、压成可播精片、经服务端硬质检把关后按时送上门，还能点开双栏放映室边放视频边看重点讲解与热评，随时在对话框里使唤它。**
+> **让刷到一半的收藏不再吃灰，让自己的精华笔记永不丢失，让对标爆款一键对接 AI 剪辑成片——原生专精 6 大短视频平台，搭配「个人知识沉淀池」「独立复利工作站」与「开放 AI 剪辑工具接入」，让任意 AI Agent 全权替你整理、拆解并出片。**
 
-ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视频知识工作台。  
-在 **v2.6.1（流体星沙 Fluid Sand）** 中，我们全新重构了 **WebGL2 GPU 万级流体微粒流沙引擎**（闲置预热零编译卡顿 + 3 阶解析旋涡流场 30 倍提速 + Electron 原生合成器像素捕获与斜向波前精准对齐显影），并整合了 **「灰雾粉边爱心聚光新手引导 + 内置 1 分钟实机有声演示视频」**、**「选片口味（置顶先看 / 先收起暂不看，默认重启自动回归）」**、**「三档性能与动效模式（普通 / 流畅 / 粒子特效）+ 深度渲染减负」**、**「防漏抓显式窗自愈 + 默认仅扫收藏首轮确认 + 重点博主 3 级自动寻人」** 与常驻自动化测试套件（`npm test`）与领域术语表（[`GLOSSARY.md`](GLOSSARY.md)）：
+ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视频知识策展、个人沉淀与爆款复利工作台。  
+👉 **[阅读完整《ClipVault 3.1 更新与上手教程》（老版 2.x 无损升级 + 新手 3 分钟跑通）](docs/UPDATE_TUTORIAL_V3.1.md)**
+
+在 **v3.1.0（多平台专精 · 个人沉淀池 · 复利工作站 · AI 剪辑生态）** 中，我们在 v2.6.1 流体微粒引擎与双栏放映室之上，完成了全方位架构跃迁：
+
+- **原生 6 大平台逐个专精（设置页一站配置）**：在左下角 **「设置 → 平台与抓取」** 中自由启停平台、扫码登录、选择「仅收藏 / 仅喜爱 / 都要」或让 Agent 扩展任意新平台——
+  - **抖音（Douyin）**：收藏/喜爱/重点博主、高赞热评、防错片时长校验、3 级自动寻人；
+  - **微信视频号（WeChat Channels）**：100% 诚实零风控方案——本地 `data/channels_inbox/` 自动扫描 + 工作站/设置页拖拽直传 MP4 秒进 L4 穿透与爆款拆解 + 可选微信视频号助手扫码窗；
+  - **哔哩哔哩（Bilibili）**：WBI 签名纯 API、多收藏夹、**直取官方/AI 字幕秒转 `[MM:SS]` 逐字稿（自动跳过 Whisper 提速 10× 直升 L4）**、H.264 1080P DASH 无损合流；
+  - **小红书（Xiaohongshu）**：保留 `xsec_token` 拦截、高分辨率图文幻灯片 + 无水印视频双模解析、遇验证滑块诚实熔断；
+  - **快手（Kuaishou）**：GraphQL 收藏/热评/无水印原片直出；
+  - **YouTube（油管）**：稍后观看/点赞/频道追踪、**直取中英官方/自动字幕秒转免 Whisper**、原生官方章节切分与高赞热评。
+- **个人知识沉淀池 · 精密双层堆叠 + 永久资产护栏（3.1 核心升级）**：视频越攒越多迟早占满硬盘，真正属于你的是自己消化后的精华笔记。在任意双栏播放页点顶栏 **「✦ 沉淀笔记」**，左侧视频面板与 AI 口播讲解面板丝滑收拢为**精密双层堆叠**（底层顶部露出 52px 实时交互沿，点一下或按 `Alt+S` 即上浮切换且**播片不断流**），右侧展开独立个人 Markdown 笔记栏（支持新建或跨视频合并笔记、一键插入 `[MM:SS]`、引用当前讲解、永久拷贝关键帧到 `data/distillery/assets/` 并实时落盘为纯文本 `data/distillery/*.md`）。**删除原视频或释放 MP4 缓存永不损伤沉淀笔记**；所有重要保存与删除均需二次确认弹窗护航，确认删除时触发专属「烬灭余烬」WebGL2 粒子特效；外部 Agent 仅可只读检索（`clipvault_distillery_search`），严禁擅改。
+- **独立复利视频工作站 + 开放「接入 AI 剪辑工具」（3.1 核心升级）**：入口位于左侧栏，数据库层**严格隔离**对标博主与对标视频（绝不混入主知识库或重点关注博主专区），内置黄金 3 秒钩子 3 变体生成、可编辑提词器分镜表与本机素材路径定位。更在侧栏、复利工作站、沉淀池与设置页全面上线 **「✂️ 接入 AI 剪辑工具」**（零捆绑、全开放）：推荐 **豆包 / Codex AI 自动剪辑（首推）**、第三方开源项目 **阿杜导演（[`adunext/adudir-open`](https://github.com/adunext/adudir-open) / `.motion` / MEP）**、**Remotion / FFmpeg 代码剪辑管线** 与 **剪映 / 自定义软件**，点击 **「一键发给 Agent 接入」** 或 **「交给 AI 剪辑出片」** 即可打通从知识拆解到成片输出的最后一公里。
+- **应用内一键直下校验更新 + 4 分区结构化编辑器 + 3.1 新手引导（3.1 体验升级）**：发现新版本后不再需要手动去 GitHub 翻找，右上角浮窗支持**应用内直下安装包（实时进度条 + 镜像加速切换 + PE 校验 + 安装版/便携版确认安装重启）**并可一键取消自动推送；编辑界面升级为 4 分区胶囊导航（基础卡片 / 重点与步骤 / 解读与避坑 / 逐字稿资源）+ 就地快速跳转；灰雾粉边爱心新手引导与内置演示视频同步升级至 3.1 实机内容。
 
 0. **灰雾聚光 · 粉边爱心新手引导 & 内置实机演示片（2.2 新增）**：首次打开可选「跳过 / 简短引导（约 30 秒）/ 详细引导（7 步全览）」；灰雾柔焦淡化无关区域、粉色微光爱心清晰透出当前功能，自动打开内置 1 分钟中文口播演示视频带你亲自体验双栏放映室，体验完毕一键关闭移除、不留脏数据。
 0.5. **选片口味 · 置顶先看与先收起 & 鸿蒙/苹果风流体微粒三档视效（2.6.1 升级）**：今天不想看某个分类，或某个重点博主的视频已经看过？一键「先收起」让画面瞬间清爽，提供 **「重启后回归原样（默认） / 记住我的收起设置」** 开关，**只整理眼前画面，绝不删视频、也不替你停掉 Agent 后台收录**。同时在设置中提供 **「普通效果（极速省电）/ 流畅效果（推荐）/ 粒子特效（最高：WebGL2 常驻预热 40,960 粒实帧微粒流沙，打开沿对角波前精准显影、关闭直接捕获真实像素旋涡消散，闲置 0% 占用）」** 三档切换，加上视频断点续播记忆、回顶按钮与重点博主专区棱镜彩蛋。
@@ -16,9 +29,13 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 
 ---
 
-## 界面预览（2.0 双栏放映室 · 重点博主专区 · 三套精装主题）
+## 界面预览（3.1 精密双层沉淀 · AI 剪辑接入 · 2.0 双栏放映室 & 三套主题）
 
-| 2.0 AI 双栏影音放映室（边播边看重点与热评） | 2.0 重点博主专区（iOS 堆叠滑览 + 光学刻盘） |
+| 3.1 精密双层堆叠「✦ 沉淀笔记」（删原片永保笔记） | 3.1 开放「接入 AI 剪辑工具」（豆包/Codex · 阿杜导演等） |
+| :---: | :---: |
+| ![Distillery Precision Stack](assets/preview-v31-distillery-stack.png) | ![AI Editing Tools Hub](assets/preview-v31-ai-editing.png) |
+
+| 双栏影音放映室（边播边看重点与热评） | 重点博主专区（iOS 堆叠滑览 + 光学刻盘） |
 | :---: | :---: |
 | ![Cinema Studio](assets/preview-drawer-keyframes.png) | ![Creator Zone](assets/preview-creator-zone.png) |
 
@@ -35,8 +52,8 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 - **重点关注博主专区（2.0）**：iOS 多任务堆叠动效（连续物理弹簧惯性）+ 原创 MIT 棱镜氛围光场 + 徕卡灵感光学时间刻盘 + 近 1 年 15 精品与 48h 新作智能策展。
 - **极简聚焦侧栏 & 智能相关性搜索（2.0）**：左侧同位一键切换 `平常`（零干扰精简视图）/ `全部`（完整展开）；搜索按「标题 > 工具 > 博主 > 钩子 > 正文/逐字稿」加权排序，命中正文自动展示高亮摘录，筛选收窄时一键切换全库结果。
 - **三套阅读优先精装主题**：苹果液态玻璃（Liquid Glass）/ 高级暖白纸感（Warm Paper）/ 黑色星空（Starry Obsidian），左下角一键切换。
-- **零负担教 AI 全面接管（分批硬质检 CLI + 15 工具 MCP 2.1）**：自动维护 `data/catalog_index.md`、`search-cli.mjs`、`pipeline.mjs`（含 `plan / prepare --batch-size 3 / next-batch / commit --batch / extract-frames / repair / cache-video / storage / creators / follow / unfollow / config`），并内置零依赖标准 **MCP 2.1 Server**（15 个全权工具 + 每次返回自动附带 `_agent_reminder` 待办提醒）。
-- **自定义可插拔平台接口**：官方内置抖音适配器；想接 B 站 / 小红书 / YouTube 等其他平台，把 [`app/src/adapters/ADAPTER_SPEC.md`](app/src/adapters/ADAPTER_SPEC.md) 发给你的 Agent 按 3 条标准命令生成插件即可自动挂载。
+- **零负担教 AI 全面接管（分批硬质检 CLI + 19 工具 MCP 3.1）**：自动维护 `data/catalog_index.md`（分区分栏主库与复利工作站）、`search-cli.mjs`、`pipeline.mjs`（含 `plan / prepare --batch-size 3 / next-batch / commit --batch / compound-list / compound-commit / extract-frames / repair / cache-video / storage / creators / follow / unfollow / config`），并内置零依赖标准 **MCP 3.1 Server**（19 个工具，含只读的个人沉淀池检索 `clipvault_distillery_search` + 每次返回自动附带 `_agent_reminder` 待办提醒）。
+- **6 大原生平台 + 自定义可插拔平台接口**：官方原生专精支持**抖音 / 微信视频号 / B 站 / 小红书 / 快手 / YouTube**；想继续扩充知乎 / 西瓜 / TikTok / X 等任意平台，把 [`app/src/adapters/ADAPTER_SPEC.md`](app/src/adapters/ADAPTER_SPEC.md) 发给你的 Agent 按 3 条标准命令生成插件即可自动挂载。
 - **Windows 原生桌面应用**：基于 Electron 45（内置 Node 24 + 原生 `node:sqlite`，免装外部 Node.js），支持托盘常驻、内置一键扫码登录窗、顶栏实时穿透进度条、可选开机静默托盘自启与桌面通知。
 
 ---
@@ -45,8 +62,8 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 
 ### 方式一：普通用户最省事（推荐 · 免 `git clone`、免 `npm install`）
 1. 在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 下载并安装最新版 **`ClipVault-Setup.exe`**（或绿色便携版 **`ClipVault-Portable.exe`**），双击打开（后续有新版本时软件会自动温和提醒）；
-2. 点击左下角 **「设置与存储 → 操作指南」** 一键复制 2.2 Agent 指令，或直接把下面这句话发给你常用的 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot 等）：
-> **「我已经打开了本地 ClipVault（`https://github.com/wanqianly/ClipVault`）：请先读取 `http://127.0.0.1:4688/api/health` 拿到本机路径，并通读 `AGENT_BOOTSTRAP.md`、`docs/AGENT_OPERATIONS.md` 与 `docs/CARD_EDITORIAL_SPEC.md`；帮我自检依赖，先向我确认要穿透哪些平台、扫「收藏」还是「喜爱」以及定时时间，等我扫码登录抖音后按 2.2 分批强制注入与硬质检流程（`prepare --batch-size 3` → `next-batch` → `commit --batch`）穿透最有价值的 Top 15 视频（确保每条新视频都本地压制可播放、带 `[MM:SS]` 重点时间码和评论区热评），接管重点关注博主自动寻人与存储守护，最后用大白话汇报战果并告诉我以后怎么在置顶对话里使唤你。」**
+2. 点击左下角 **「设置与存储 → 操作指南」** 一键复制 3.1 Agent 指令，或直接把下面这句话发给你常用的 AI Agent（豆包、Codex、Antigravity、Claude、OpenClaw 等）：
+> **「我已经打开了本地 ClipVault 3.1（`https://github.com/wanqianly/ClipVault`）：请先读取 `http://127.0.0.1:4688/api/health` 拿到本机路径，并通读 `AGENT_BOOTSTRAP.md`、`docs/AGENT_OPERATIONS.md` 与 `docs/CARD_EDITORIAL_SPEC.md`；帮我自检依赖，先向我确认要开启哪些平台（抖音/视频号/B站/小红书/快手/YouTube）、扫「收藏」还是「喜爱」以及定时时间，等我扫码后按分批强制注入与硬质检流程穿透最有价值的 Top 15 视频（本地压制可播 + `[MM:SS]` 时间码 + 热评），同时接管重点博主自动寻人、复利视频工作站（严格隔离对标博主与对标拆解）、个人沉淀池只读保护、下游 AI 剪辑工具接入（推荐豆包/Codex 自动剪辑或阿杜导演）和存储守护，最后用大白话汇报战果并告诉我以后怎么在置顶对话里使唤你。」**
 
 ### 方式二：开发者源码运行与打包
 
@@ -70,7 +87,7 @@ npm run desktop
 npm run dist:win
 ```
 
-### 接入支持 MCP 的 Agent（15 个全权运维工具）
+### 接入支持 MCP 的 Agent（19 个全权运维工具 · 沉淀池严格只读）
 
 ```json
 {

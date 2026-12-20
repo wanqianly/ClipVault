@@ -24,6 +24,175 @@ export interface CommentItem {
   author_reply?: string;
 }
 
+export interface DeconstructSegment {
+  phase: string;
+  start: string;
+  end: string;
+  summary: string;
+  color: 'rose' | 'amber' | 'blue' | 'violet' | 'emerald' | 'cyan';
+}
+
+export interface DeconstructStoryboard {
+  time: string;
+  shot: string;
+  visual: string;
+  script: string;
+  sfx: string;
+}
+
+export interface DeconstructData {
+  hook_type: string;
+  hook_line: string;
+  hook_why: string;
+  pacing_segments: DeconstructSegment[];
+  viral_drivers: string[];
+  comment_topics: string[];
+  remix_skeleton: string;
+  storyboard: DeconstructStoryboard[];
+  deconstructed_at?: string;
+}
+
+export interface CompoundTask {
+  id: number;
+  target_type: 'creator' | 'video' | 'url';
+  target_id: number;
+  video_key: string;
+  platform: string;
+  title: string;
+  url: string;
+  author: string;
+  mode: 'now' | 'next';
+  status: 'pending' | 'running' | 'done' | 'failed';
+  progress_text: string;
+  result_summary: string;
+  error_detail: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreatorPersona {
+  account_name: string;
+  niche: string;
+  audience: string;
+  tone: string;
+  signature_cta: string;
+  custom_rules: string;
+}
+
+export interface CompoundStats {
+  creators_count: number;
+  videos_count: number;
+  deconstructed_count: number;
+  queued_now_count: number;
+  queued_next_count: number;
+  pending_tasks_count: number;
+}
+
+export interface DistilledNoteSourceVideo {
+  video_id: number;
+  video_key: string;
+  title: string;
+  author: string;
+  platform: string;
+  url: string;
+  collected_at: string;
+  released?: boolean;
+  released_at?: string;
+  still_exists?: boolean;
+  has_local_video?: boolean;
+}
+
+export interface DistilledNoteFrame {
+  id: string;
+  src: string;
+  abs_path?: string;
+  timestamp: string;
+  caption: string;
+  video_key: string;
+  video_title: string;
+}
+
+export interface DistilledNote {
+  id: number;
+  slug: string;
+  title: string;
+  summary: string;
+  content_md: string;
+  category: string;
+  tags: string[];
+  maturity: 'seed' | 'refining' | 'distilled';
+  pinned: boolean;
+  source_videos: DistilledNoteSourceVideo[];
+  saved_frames: DistilledNoteFrame[];
+  markdown_path: string;
+  word_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DistilleryStats {
+  total_notes: number;
+  seed_count: number;
+  refining_count: number;
+  distilled_count: number;
+  pinned_count: number;
+  linked_videos_count: number;
+  released_sources_count: number;
+  distilled_video_keys: string[];
+  distilled_video_ids?: number[];
+  categories: Array<{ name: string; count: number }>;
+  dir_path: string;
+}
+
+export interface AduDirectorEcosystem {
+  name: string;
+  author: string;
+  repo_url: string;
+  motion_skill_url: string;
+  mep_url: string;
+  motiongit_url: string;
+  disclaimer: string;
+  workflow_steps: string[];
+}
+
+export interface AiEditingToolLink {
+  label: string;
+  url: string;
+}
+
+export interface AiEditingToolMeta {
+  id: 'doubao_codex' | 'adudir' | 'remotion_ffmpeg' | 'jianying_custom' | string;
+  name: string;
+  short: string;
+  badge: string;
+  tagline: string;
+  best_for: string;
+  links: AiEditingToolLink[];
+  workflow_steps: string[];
+  disclaimer: string;
+}
+
+export interface AiEditingEcosystem {
+  version: string;
+  default_tool_id: string;
+  disclaimer: string;
+  tools: AiEditingToolMeta[];
+}
+
+export interface AiEditingHandoff {
+  ok: boolean;
+  kind: 'setup' | 'compound' | 'distillery';
+  tool: AiEditingToolMeta;
+  ecosystem: AduDirectorEcosystem;
+  catalog: AiEditingEcosystem;
+  title: string;
+  asset_paths: string[];
+  setup_prompt_markdown: string;
+  prompt_markdown: string;
+}
+
+export type AduDirectorHandoff = AiEditingHandoff;
+
 export interface FollowedCreator {
   id: number;
   platform: string;
@@ -36,9 +205,15 @@ export interface FollowedCreator {
   initial_top_n: number;
   history_days?: number;
   recent_hours: number;
+  role?: 'follow' | 'benchmark';
+  niche?: string;
+  benchmark_schedule?: 'now' | 'next';
+  benchmark_note?: string;
   initial_completed: boolean;
   last_sync_at: string;
   video_count: number;
+  deconstructed_count?: number;
+  queued_count?: number;
   latest_published_at: string;
   sample_cover: string;
 }
@@ -80,6 +255,11 @@ export interface VideoItem {
   comment_highlights?: string;
   comments?: CommentItem[];
   creator_zone?: boolean;
+  workspace_scope?: 'vault' | 'benchmark';
+  deconstruct_status?: 'none' | 'queued_next' | 'queued_now' | 'running' | 'done';
+  deconstruct?: DeconstructData | null;
+  benchmark_note?: string;
+  benchmark_niche?: string;
   extra_notes: string;
   transcript: string;
   raw_text: string;
@@ -237,6 +417,8 @@ export interface VaultStats {
   heatmap: Array<{ date: string; count: number }>;
   followed_creators?: FollowedCreator[];
   creator_zone_count?: number;
+  compound_stats?: CompoundStats;
+  distillery_stats?: DistilleryStats;
   recent_logs: ImportLog[];
   recent_runs: PenetrationRun[];
 }
@@ -246,6 +428,11 @@ export interface AdapterInfo {
   name: string;
   short: string;
   description: string;
+  specialty_tags?: string[];
+  auth_mode?: string;
+  capabilities?: Record<string, boolean>;
+  channels_inbox_dir?: string;
+  channels_inbox_count?: number;
   scopes: string[];
   login_url: string;
   auth_file_exists: boolean;
@@ -254,6 +441,60 @@ export interface AdapterInfo {
   last_sync_at: string;
   last_sync_status: string;
   last_sync_message: string;
+}
+
+export interface CompoundStudioOverview {
+  creators: FollowedCreator[];
+  items: VideoItem[];
+  tasks: CompoundTask[];
+  hooks_library: Array<{
+    video_id: number;
+    title: string;
+    author: string;
+    platform: string;
+    hook_type: string;
+    hook_line: string;
+    hook_why: string;
+    digg_count: number;
+    cover_url: string;
+  }>;
+  hook_type_counts: Record<string, number>;
+  comment_topics_pool: Array<{
+    video_id: number;
+    video_title: string;
+    author: string;
+    platform: string;
+    topic: string;
+  }>;
+  persona: CreatorPersona;
+  stats: CompoundStats;
+}
+
+export interface CompoundCandidates {
+  vault_creators: FollowedCreator[];
+  vault_authors: Array<{ platform: string; nickname: string; video_count: number; sample_cover: string }>;
+  vault_videos: Array<{
+    id: number;
+    video_key: string;
+    platform: string;
+    title: string;
+    author: string;
+    cover_url: string;
+    duration: string;
+    digg_count: number;
+    penetration_level: PenetrationLevel;
+    collected_at: string;
+    local_video_path?: string;
+  }>;
+}
+
+export interface RemixAssetPack {
+  ok: boolean;
+  local_video_abs: string;
+  keyframe_dir_abs: string;
+  cover_abs: string;
+  deconstruct: DeconstructData;
+  markdown: string;
 }
 
 export interface PenetrationProgress {
@@ -283,6 +524,7 @@ export interface IntegrationInfo {
   config_path: string;
   inbox_dir: string;
   media_dir: string;
+  distillery_dir?: string;
   catalog_index_path?: string;
   style_memory_path?: string;
   pipeline_cli?: string;
@@ -307,6 +549,7 @@ export interface HealthInfo {
 
 export interface UpdateCheckResult {
   ok: boolean;
+  auto_push_enabled?: boolean;
   current_version: string;
   latest_version: string;
   has_update: boolean;
@@ -393,7 +636,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     }),
-  deleteItem: (id: number) => reqJson<{ ok: boolean }>(`/api/items/${id}`, { method: 'DELETE' }),
+  deleteItem: (id: number) =>
+    reqJson<{ ok: boolean; freed_bytes?: number; preserved_notes_count?: number }>(`/api/items/${id}`, {
+      method: 'DELETE',
+    }),
+  releaseItemMedia: (id: number) =>
+    reqJson<{ ok: boolean; freed_bytes: number; item: VideoItem; storage?: StorageStatus }>(
+      `/api/items/${id}/release-media`,
+      { method: 'POST' }
+    ),
   getStats: () => reqJson<VaultStats>('/api/stats'),
   getConfig: () => reqJson<AppConfig>('/api/config'),
   saveConfig: (cfg: Partial<AppConfig>) =>
@@ -403,7 +654,8 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
   getIntegration: () => reqJson<IntegrationInfo>('/api/integration'),
-  getAdapters: () => reqJson<{ adapters: AdapterInfo[]; adapter_spec_path: string }>('/api/adapters'),
+  getAdapters: () =>
+    reqJson<{ adapters: AdapterInfo[]; adapter_spec_path: string; channels_inbox_dir?: string }>('/api/adapters'),
   checkAdapterAuth: (id: string) =>
     reqJson<{ ok: boolean; connected: boolean; status?: string; reason?: string; account_label?: string }>(
       `/api/adapters/${encodeURIComponent(id)}/check-auth`,
@@ -496,6 +748,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ version }),
     }),
+  setUpdateAutoPush: (auto_push: boolean, clear_dismissed = false) =>
+    reqJson<{ ok: boolean; auto_push_enabled: boolean }>('/api/update-check/preference', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_push, clear_dismissed }),
+    }),
   getFeedbackStatus: () => reqJson<FeedbackStatus>('/api/feedback/status'),
   submitFeedbackAction: (payload: {
     action: 'opened_video' | 'already_starred' | 'star_clicked' | 'snooze' | 'complain';
@@ -515,4 +773,204 @@ export const api = {
       { method: 'POST' }
     ),
   clearDemo: () => reqJson<{ ok: boolean; deleted: number }>('/api/demo/clear', { method: 'POST' }),
+
+  // v3.0 Compound Video Studio (复利视频工作站 · 严格域隔离)
+  getCompoundOverview: (filters?: Record<string, string>) => {
+    const p = new URLSearchParams();
+    if (filters) {
+      for (const [k, v] of Object.entries(filters)) {
+        if (v && v !== 'all') p.set(k, v);
+      }
+    }
+    const qs = p.toString();
+    return reqJson<CompoundStudioOverview>(`/api/compound/overview${qs ? `?${qs}` : ''}`);
+  },
+  getCompoundCandidates: () => reqJson<CompoundCandidates>('/api/compound/candidates'),
+  addBenchmarkCreator: (payload: {
+    platform?: string;
+    nickname?: string;
+    profile_url?: string;
+    sec_uid?: string;
+    niche?: string;
+    benchmark_schedule?: 'now' | 'next';
+    benchmark_note?: string;
+    migrate_existing_videos?: boolean;
+  }) =>
+    reqJson<{ ok: boolean; creator: FollowedCreator; task: CompoundTask }>('/api/compound/creators', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  removeBenchmarkCreator: (id: number, restoreVideos = false) =>
+    reqJson<{ ok: boolean }>(`/api/compound/creators/${id}${restoreVideos ? '?restore=1' : ''}`, {
+      method: 'DELETE',
+    }),
+  moveVideosWorkspace: (payload: {
+    ids: number[];
+    scope: 'benchmark' | 'vault';
+    mode?: 'now' | 'next';
+    benchmark_niche?: string;
+    benchmark_note?: string;
+    force_requeue?: boolean;
+  }) =>
+    reqJson<{ ok: boolean; scope: string; mode: string; moved_count: number; items: VideoItem[]; tasks: CompoundTask[] }>(
+      '/api/compound/videos/move',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  addBenchmarkUrl: (payload: {
+    url: string;
+    platform?: string;
+    title?: string;
+    author?: string;
+    mode?: 'now' | 'next';
+    benchmark_niche?: string;
+    benchmark_note?: string;
+  }) =>
+    reqJson<{ ok: boolean; item: VideoItem; task: CompoundTask }>('/api/compound/videos/add-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deconstructVideo: (
+    id: number,
+    payload: {
+      mode?: 'now' | 'next';
+      deconstruct?: DeconstructData;
+      benchmark_niche?: string;
+      benchmark_note?: string;
+    }
+  ) =>
+    reqJson<{ ok: boolean; mode?: string; instant?: boolean; item: VideoItem; task?: CompoundTask }>(
+      `/api/compound/videos/${id}/deconstruct`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  getRemixPack: (id: number) => reqJson<RemixAssetPack>(`/api/compound/videos/${id}/remix-pack`),
+  getAiEditingSetup: (toolId = 'doubao_codex') =>
+    reqJson<AiEditingHandoff>(`/api/ecosystem/ai-editing?tool=${encodeURIComponent(toolId)}`),
+  getCompoundEditingHandoff: (id: number, toolId = 'doubao_codex') =>
+    reqJson<AiEditingHandoff>(`/api/compound/videos/${id}/editing-handoff?tool=${encodeURIComponent(toolId)}`),
+  getCompoundAduHandoff: (id: number) => reqJson<AduDirectorHandoff>(`/api/compound/videos/${id}/adudir-handoff`),
+  getAduEcosystem: () => reqJson<{ ok: boolean; ecosystem: AduDirectorEcosystem; ai_editing?: AiEditingEcosystem }>('/api/ecosystem/adudir'),
+
+  // Personal Knowledge Distillery (永久独立个人沉淀池)
+  listDistilledNotes: (filters?: {
+    q?: string;
+    category?: string;
+    maturity?: string;
+    video_id?: number;
+    video_key?: string;
+    pinned_only?: boolean;
+  }) => {
+    const p = new URLSearchParams();
+    if (filters?.q?.trim()) p.set('q', filters.q.trim());
+    if (filters?.category && filters.category !== 'all') p.set('category', filters.category);
+    if (filters?.maturity && filters.maturity !== 'all') p.set('maturity', filters.maturity);
+    if (filters?.video_id) p.set('video_id', String(filters.video_id));
+    if (filters?.video_key) p.set('video_key', filters.video_key);
+    if (filters?.pinned_only) p.set('pinned_only', '1');
+    const qs = p.toString();
+    return reqJson<{ ok: boolean; notes: DistilledNote[]; total: number; stats: DistilleryStats }>(
+      `/api/distillery/notes${qs ? `?${qs}` : ''}`
+    );
+  },
+  getDistilledNote: (id: number) => reqJson<{ ok: boolean; note: DistilledNote }>(`/api/distillery/notes/${id}`),
+  createDistilledNote: (payload: {
+    title: string;
+    summary?: string;
+    content_md: string;
+    category?: string;
+    tags?: string[];
+    maturity?: 'seed' | 'refining' | 'distilled';
+    pinned?: boolean;
+    source_videos?: DistilledNoteSourceVideo[];
+    source_video?: DistilledNoteSourceVideo;
+    saved_frames?: DistilledNoteFrame[];
+  }) =>
+    reqJson<{ ok: boolean; note: DistilledNote; stats: DistilleryStats }>('/api/distillery/notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateDistilledNote: (
+    id: number,
+    patch: Partial<{
+      title: string;
+      summary: string;
+      content_md: string;
+      append_md: string;
+      category: string;
+      tags: string[];
+      maturity: 'seed' | 'refining' | 'distilled';
+      pinned: boolean;
+      source_videos: DistilledNoteSourceVideo[];
+      add_source_video: DistilledNoteSourceVideo;
+      saved_frames: DistilledNoteFrame[];
+      add_saved_frame: DistilledNoteFrame;
+    }>
+  ) =>
+    reqJson<{ ok: boolean; note: DistilledNote; stats: DistilleryStats }>(`/api/distillery/notes/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  deleteDistilledNote: (id: number) =>
+    reqJson<{ ok: boolean; stats: DistilleryStats }>(`/api/distillery/notes/${id}`, { method: 'DELETE' }),
+  copyFrameToDistillery: (payload: {
+    src: string;
+    timestamp?: string;
+    caption?: string;
+    video_key?: string;
+    video_title?: string;
+  }) =>
+    reqJson<{ ok: boolean; frame: DistilledNoteFrame }>('/api/distillery/copy-frame', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  getDistilledNoteEditingHandoff: (id: number, toolId = 'doubao_codex') =>
+    reqJson<AiEditingHandoff>(`/api/distillery/notes/${id}/editing-handoff?tool=${encodeURIComponent(toolId)}`),
+  getDistilledNoteAduHandoff: (id: number) =>
+    reqJson<AduDirectorHandoff>(`/api/distillery/notes/${id}/adudir-handoff`),
+  getCreatorPersona: () => reqJson<CreatorPersona>('/api/compound/persona'),
+  saveCreatorPersona: (persona: CreatorPersona) =>
+    reqJson<{ ok: boolean; persona: CreatorPersona }>('/api/compound/persona', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(persona),
+    }),
+  deleteCompoundTask: (id: number) =>
+    reqJson<{ ok: boolean }>(`/api/compound/tasks/${id}`, { method: 'DELETE' }),
+  uploadChannelsVideo: async (
+    file: File,
+    meta: {
+      title?: string;
+      author?: string;
+      platform?: string;
+      workspace_scope?: 'vault' | 'benchmark';
+      mode?: 'now' | 'next';
+      niche?: string;
+    }
+  ) => {
+    const p = new URLSearchParams();
+    p.set('filename', file.name || 'video.mp4');
+    if (meta.title) p.set('title', meta.title);
+    if (meta.author) p.set('author', meta.author);
+    p.set('platform', meta.platform || 'channels');
+    p.set('workspace_scope', meta.workspace_scope || 'benchmark');
+    p.set('mode', meta.mode || 'now');
+    if (meta.niche) p.set('niche', meta.niche);
+    return reqJson<{ ok: boolean; item: VideoItem; task?: CompoundTask | null }>(`/api/channels/upload?${p.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+  },
 };

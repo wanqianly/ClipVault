@@ -6,5 +6,15 @@
   "entry": "fetch_douyin.py",
   "scopes": ["favorite", "like"],
   "login_url": "https://www.douyin.com/",
-  "description": "官方内置抖音适配器：支持扫码持久化登录、收藏/喜爱双列表轻量元数据拉取、防风控人类限速与单条视频流安全下载。"
+  "auth_mode": "cookie_window",
+  "specialty_tags": ["收藏/喜爱防漏抓", "3级自动寻人", "长图文+高赞热评"],
+  "capabilities": {
+    "catalog": true,
+    "creator_catalog": true,
+    "resolve_creator": true,
+    "download": true,
+    "comments": true,
+    "image_notes": true
+  },
+  "description": "抖音专精适配器：支持扫码持久化登录、显式窗防漏抓自愈、3 级博主自动寻人、长图文/多图笔记、高赞热评与 H.264 视觉无损精压。"
 }

@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="starry-obsidian"], [data-theme="starry-obsidian"] *));
 
 /* ==========================================================================
    ClipVault Design System — 3 Curated Reading-First Themes
@@ -799,4 +800,40 @@ input[type="range"].cv-star-rating {
   .cv-heart-pulse {
     animation: none;
   }
+}
+
+/* Native <dialog> scroll containment & backdrop styling (Modern Web Guidance) */
+dialog.cv-native-dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: none;
+  outline: none;
+  border-radius: 18px;
+  background: transparent;
+  overflow: visible;
+  max-width: min(460px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+}
+dialog.cv-native-dialog::backdrop {
+  background: rgb(8 11 18 / 0.52);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Auto-sizing form textareas with stable width & graceful fallback (Modern Web Guidance) */
+.cv-autosize {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 2.8lh;
+  max-block-size: 16lh;
+}
+.cv-autosize-lg {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 9lh;
+  max-block-size: 32lh;
 }

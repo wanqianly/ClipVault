@@ -2,14 +2,24 @@ import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createDatabase } from './db.mjs';
-import { parseClipInput, getBeijingDateString } from './parser.mjs';
+import { parseClipInput, getBeijingDateString, detectPlatform, computeVideoKey, normalizeDuration } from './parser.mjs';
 import { listAdapters, getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { evaluateScheduleStatus } from './schedule.mjs';
-import { resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
+import { resolvePythonBin, resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard } from './video-cache.mjs';
 import { resolveDemoAssetsDir } from './demo-showcase.mjs';
+import {
+  buildBaselineDeconstruct,
+  buildRemixAssetPack,
+  buildAduDirectorHandoff,
+  buildAiEditingHandoff,
+  ADU_DIRECTOR_ECOSYSTEM,
+  AI_EDITING_ECOSYSTEM,
+} from './compound-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,19 +30,25 @@ const DATA_DIR = RUNTIME.dataDir;
 const DB_PATH = RUNTIME.dbPath;
 const CONFIG_MIRROR_PATH = RUNTIME.configPath;
 const MEDIA_DIR = RUNTIME.mediaDir;
+const DISTILLERY_DIR = RUNTIME.distilleryDir;
+const DISTILLERY_ASSETS_DIR = RUNTIME.distilleryAssetsDir;
 const DEMO_ASSETS_DIR = resolveDemoAssetsDir(APP_ROOT);
+fs.mkdirSync(DISTILLERY_ASSETS_DIR, { recursive: true });
 const AUTH_DIR = RUNTIME.authDir;
 const WORK_DIR = RUNTIME.workDir;
 const INBOX_DIR = RUNTIME.inboxDir;
+const CHANNELS_INBOX_DIR = path.join(DATA_DIR, 'channels_inbox');
+const PENETRATE_PY = path.join(APP_ROOT, 'tools', 'clipvault_penetrate.py');
 const PROCESSED_DIR = path.join(INBOX_DIR, '_processed');
 const FAILED_DIR = path.join(INBOX_DIR, '_failed');
+fs.mkdirSync(CHANNELS_INBOX_DIR, { recursive: true });
 
 const REPO_SLUG = 'wanqianly/ClipVault';
 const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '2.6.1';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.1.0';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -106,10 +122,35 @@ async function checkGithubUpdate(force = false) {
   const now = Date.now();
   const cacheTtlMs = 6 * 60 * 60 * 1000;
   const dismissedVersion = String(store.getSetting('update_dismissed_version') || '');
+  const autoPushEnabled = String(store.getSetting('update_auto_push') ?? '1') !== '0';
   const cachedRaw = store.getSetting('update_check_cache');
   let cached = null;
   if (cachedRaw) {
     try { cached = JSON.parse(cachedRaw); } catch {}
+  }
+
+  // If user disabled automatic update push and this is NOT an explicit manual check, return fast without hitting network!
+  if (!force && !autoPushEnabled) {
+    const latest = cached?.latest_version || APP_VERSION;
+    const hasUpdate = compareSemver(latest, APP_VERSION) > 0;
+    return {
+      ok: true,
+      cached: true,
+      offline: false,
+      auto_push_enabled: false,
+      current_version: APP_VERSION,
+      latest_version: latest,
+      has_update: hasUpdate,
+      should_prompt: false,
+      dismissed_version: dismissedVersion,
+      release_name: cached?.release_name || '',
+      release_url: cached?.release_url || REPO_RELEASES_URL,
+      repo_url: REPO_URL,
+      published_at: cached?.published_at || '',
+      release_notes: cached?.release_notes || '',
+      assets: Array.isArray(cached?.assets) ? cached.assets : [],
+      checked_at: cached?.checked_at ? new Date(Number(cached.checked_at)).toISOString() : '',
+    };
   }
 
   if (!force && cached && cached.checked_at && now - Number(cached.checked_at) < cacheTtlMs) {
@@ -118,10 +159,11 @@ async function checkGithubUpdate(force = false) {
       ok: true,
       cached: true,
       offline: Boolean(cached.offline),
+      auto_push_enabled: autoPushEnabled,
       current_version: APP_VERSION,
       latest_version: cached.latest_version || APP_VERSION,
       has_update: hasUpdate,
-      should_prompt: hasUpdate && dismissedVersion !== cached.latest_version,
+      should_prompt: hasUpdate && autoPushEnabled && dismissedVersion !== cached.latest_version,
       dismissed_version: dismissedVersion,
       release_name: cached.release_name || '',
       release_url: cached.release_url || REPO_RELEASES_URL,
@@ -165,10 +207,11 @@ async function checkGithubUpdate(force = false) {
       ok: true,
       cached: false,
       offline: false,
+      auto_push_enabled: autoPushEnabled,
       current_version: APP_VERSION,
       latest_version: latest,
       has_update: hasUpdate,
-      should_prompt: hasUpdate && dismissedVersion !== latest,
+      should_prompt: hasUpdate && autoPushEnabled && dismissedVersion !== latest,
       dismissed_version: dismissedVersion,
       release_name: snapshot.release_name,
       release_url: snapshot.release_url,
@@ -183,6 +226,7 @@ async function checkGithubUpdate(force = false) {
       ok: false,
       cached: false,
       offline: true,
+      auto_push_enabled: autoPushEnabled,
       error: String(err?.message || '网络不可达'),
       current_version: APP_VERSION,
       latest_version: cached?.latest_version || APP_VERSION,
@@ -533,6 +577,11 @@ const server = http.createServer(async (req, res) => {
       return serveRangedMedia(DEMO_ASSETS_DIR, pathname.slice('/api/demo-assets/'.length));
     }
 
+    // Serve permanent Personal Distillery quoted keyframe assets safely (independent of deletable video media!)
+    if (method === 'GET' && pathname.startsWith('/api/distillery-assets/')) {
+      return serveRangedMedia(DISTILLERY_ASSETS_DIR, pathname.slice('/api/distillery-assets/'.length));
+    }
+
     // Master preferences config (read by UI & external Agents)
     if (method === 'GET' && pathname === '/api/config') {
       return sendJson(res, 200, store.getConfig());
@@ -566,23 +615,45 @@ const server = http.createServer(async (req, res) => {
         const authFile = path.join(AUTH_DIR, `${ad.id}_cookies.json`);
         const hasAuthFile = fs.existsSync(authFile) && fs.statSync(authFile).size > 20;
         const acc = accounts.get(ad.id);
+        let extraMeta = {};
+        if (ad.id === 'channels') {
+          let inboxMp4Count = 0;
+          try {
+            inboxMp4Count = fs.readdirSync(CHANNELS_INBOX_DIR).filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f)).length;
+          } catch {}
+          extraMeta = {
+            channels_inbox_dir: CHANNELS_INBOX_DIR,
+            channels_inbox_count: inboxMp4Count,
+          };
+        }
         return {
           id: ad.id,
           name: ad.name || ad.id,
           short: ad.short || ad.name || ad.id,
           description: ad.description || '',
+          specialty_tags: Array.isArray(ad.specialty_tags) ? ad.specialty_tags : [],
+          auth_mode: ad.auth_mode || 'cookie_window',
+          capabilities: ad.capabilities || {},
           scopes: ad.scopes || ['favorite', 'like'],
           login_url: ad.login_url || '',
           auth_file_exists: hasAuthFile,
-          connected: Boolean(acc?.connected || hasAuthFile),
-          account_label: acc?.account_label || (hasAuthFile ? '已保存登录态' : ''),
+          connected: Boolean(acc?.connected || hasAuthFile || (ad.id === 'channels' && true)),
+          account_label:
+            acc?.account_label ||
+            (hasAuthFile
+              ? '已保存登录态'
+              : ad.id === 'channels'
+                ? '本地直通就绪（可选扫码视频号助手）'
+                : ''),
           last_sync_at: acc?.last_sync_at || '',
           last_sync_status: acc?.last_sync_status || 'idle',
           last_sync_message: acc?.last_sync_message || '',
+          ...extraMeta,
         };
       });
       return sendJson(res, 200, {
         adapters,
+        channels_inbox_dir: CHANNELS_INBOX_DIR,
         adapter_spec_path: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
       });
     }
@@ -640,6 +711,7 @@ const server = http.createServer(async (req, res) => {
         config_path: CONFIG_MIRROR_PATH,
         inbox_dir: INBOX_DIR,
         media_dir: MEDIA_DIR,
+        distillery_dir: DISTILLERY_DIR,
         catalog_index_path: store.catalogIndexPath,
         style_memory_path: store.styleMemoryMirrorPath,
         pipeline_cli: pipelinePath,
@@ -651,7 +723,7 @@ const server = http.createServer(async (req, res) => {
         adapter_spec_path: adapterSpecPath,
         cli_command: `node "${pipelinePath}" plan && node "${pipelinePath}" prepare --batch-size 3 && node "${pipelinePath}" next-batch && node "${pipelinePath}" commit "<batch_summaries.json>" --batch 1`,
         api_endpoint: `http://${HOST}:${PORT}/api/import`,
-        agent_prompt: `你是主人 ClipVault ${APP_VERSION} 本地短视频知识库的全权专属管家（日常穿透、保证新视频全部可播、时长校验与失败自动补录、关键帧按需定点重抽、重点博主追更、配置与存储上限调整全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词）。\n\n请严格按「分批强制注入 + 硬门禁质检」流水线干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录抖音则提醒主人扫码一次）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n}，之后新增全量穿透；同时检查「重点关注博主」：近 1 年内 15 个历史精品由你结合主人记忆挑选 + 最近 48 小时新作全收；若 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，顺手执行 node "${pipelinePath}" repair 或 MCP clipvault_repair_queue 自动补录）。\n3. 准备素材并自动切分为小批次（每批 3 条防止偷懒与上下文遗忘）：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（引擎已内置 ffprobe 时长防错片校验、ASR 语音先导 + PySceneDetect 5 信号智能抽帧、H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护）。\n4. 逐批领活、逐批提交（服务端硬门禁校验，不达标会被自动拒收打回！）：\n   - 执行 node "${pipelinePath}" next-batch（或 MCP clipvault_next_batch）领取当前 1 批（≤3 条）素材与内联红线契约；\n   - 若你读完逐字稿发现自动关键帧没截到真正重要的演示/代码/结论时刻，可随时调用 node "${pipelinePath}" extract-frames --id <ID> --timestamps "00:18,00:54,..."（或 MCP clipvault_extract_frames）亲自定点抽取最清晰无糊帧并更新封面；\n   - 严格按该批内联要求与主人风格记忆（${store.styleMemoryMirrorPath}）产出本批 summaries JSON，执行 node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>（若返回 rejected: true 必须按 violations 逐条修到通过），循环直到全部批次完成。\n5. 全部入库后用简短大白话汇报「成功条数、L4/L3/L2/L1 分布、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/加博主/重抽关键帧/补录失败视频/改定时或空间上限直接对你开口就行。\n\n全权维护指令：next-batch / extract-frames / repair / creators / follow / unfollow / config / cache-video / storage（也可直接通过 15 工具 MCP Server：${mcpPath} 操作）。`,
+        agent_prompt: `你是主人 ClipVault ${APP_VERSION} 多平台短视频知识库、「复利视频工作站」与「AI 剪辑工作流」的全权专属管家（日常多平台穿透、保证新视频全部可播、时长校验与失败自动补录、关键帧按需定点重抽、重点博主追更、复利工作站对标拆解、配置与存储上限调整、以及对接下游 AI 剪辑工具出片全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词）。\n\n原生专精支持 6 大平台：抖音（douyin）、微信视频号（channels，本地零风控 MP4 直投）、哔哩哔哩（bilibili，官方/AI 字幕秒转 L4 + 1080P）、小红书（xiaohongshu，图文幻灯片+无水印视频双模）、快手（kuaishou，GraphQL 收藏/热评/无水印原片）、YouTube（youtube，官方/自动中英字幕秒转 + 原生章节 + 稍后观看/点赞）。\n\n【双域强隔离 + 沉淀池保护铁律】\n1. 「复利视频工作站」中的对标博主（role=benchmark）与对标视频（workspace_scope=benchmark）必须严格隔离在工作站内，绝对禁止混入主知识库或重点关注博主专区！\n2. 主人的「个人知识沉淀池」（${DISTILLERY_DIR}）属于永久个人精华资产，只允许你通过只读 MCP 工具 clipvault_distillery_search 检索参考，严禁未经主人确认修改或删除任何沉淀笔记！\n\n请严格按「分批强制注入 + 硬门禁质检」流水线干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录对应平台则提醒主人扫码一次，视频号则提醒把 MP4 放进 channels_inbox 或界面直接拖入）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n}，之后新增全量穿透；同时检查「重点关注博主」：近 1 年内 15 个历史精品由你结合主人记忆挑选 + 最近 48 小时新作全收；检查 compound_benchmark_summary 里「复利视频工作站」排期/立即拆解的对标任务；若 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，顺手执行 node "${pipelinePath}" repair 或 MCP clipvault_repair_queue 自动补录）。\n3. 准备素材并自动切分为小批次（每批 3 条防止偷懒与上下文遗忘）：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（B站/YouTube 有官方字幕时自动免 Whisper 提速 10× 升 L4；引擎内置 ffprobe 时长防错片校验、PySceneDetect 5 信号智能抽帧、H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护）。\n4. 逐批领活、逐批提交（服务端硬门禁校验，不达标会被自动拒收打回！）：\n   - 执行 node "${pipelinePath}" next-batch（或 MCP clipvault_next_batch）领取当前 1 批（≤3 条）素材与内联红线契约；\n   - 若你读完逐字稿发现自动关键帧没截到真正重要的演示/代码/结论时刻，可随时调用 node "${pipelinePath}" extract-frames --id <ID> --timestamps "00:18,00:54,..."（或 MCP clipvault_extract_frames）亲自定点抽取最清晰无糊帧并更新封面；\n   - 严格按该批内联要求与主人风格记忆（${store.styleMemoryMirrorPath}）产出本批 summaries JSON，执行 node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>（若返回 rejected: true 必须按 violations 逐条修到通过），循环直到全部批次完成。\n5. 处理「复利视频工作站」对标拆解队列：调用 node "${pipelinePath}" compound-list（或 MCP clipvault_compound_list），对每个待拆解对标视频完成「黄金3秒钩子 + 5段节奏切片 + 爆款成因 + 评论选题 + 一键复刻脚本骨架」，再通过 node "${pipelinePath}" compound-commit <file.json> 或 MCP clipvault_compound_commit 提交。\n6. 下游 AI 剪辑工具联动：当主人说想把拆解脚本或沉淀笔记剪成成片时，可主动承接「豆包 / Codex 本机自动剪辑（FFmpeg / Python / Remotion / 字幕合成）」，或引导主人接入第三方开源工具如「阿杜导演」（github.com/adunext/adudir-open / .motion / MEP）或剪映草稿。\n7. 全部入库后用简短大白话汇报「主库成功条数、各平台分布、复利工作站拆解条数、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/查沉淀笔记/加重点博主/把视频丢进复利工作站拆解/一键剪成片/改定时或空间上限直接对你开口就行。\n\n全权维护指令：next-batch / extract-frames / repair / compound-list / compound-commit / creators / follow / unfollow / config / cache-video / storage（也可直接通过 19 工具 MCP Server：${mcpPath} 操作）。`,
       });
     }
 
@@ -725,6 +797,734 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, store.listCreatorZoneItems(filters));
     }
 
+    // ==================== v3.0 COMPOUND VIDEO STUDIO (复利视频工作站 · 严格域隔离) ====================
+    const runLocalDeconstructJob = async (itemId, taskId = 0) => {
+      const target = store.getItemById(itemId);
+      if (!target) return null;
+      const safeFolder = String(target.video_key || `bench_${itemId}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const itemMediaDir = path.join(MEDIA_DIR, safeFolder);
+      fs.mkdirSync(itemMediaDir, { recursive: true });
+
+      const setTaskProgress = (text, status = 'running') => {
+        if (taskId > 0) store.updateCompoundTask(taskId, { status, progress_text: text });
+      };
+
+      try {
+        store.saveVideoDeconstruct(itemId, null, { status: 'running' });
+        broadcast('vault_updated', { reason: 'compound_running', id: itemId });
+
+        let working = store.getItemById(itemId);
+        let localVideoAbs = '';
+        if (working?.local_video_path?.startsWith('/api/media/')) {
+          const rel = working.local_video_path.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+          const candidate = path.resolve(MEDIA_DIR, rel);
+          if (isInsideDir(candidate, MEDIA_DIR) && fs.existsSync(candidate) && fs.statSync(candidate).size > 10_000) {
+            localVideoAbs = candidate;
+          }
+        }
+
+        // Step 1: If missing local video and URL exists, fetch via platform-specialized adapter!
+        if (!localVideoAbs && working?.url) {
+          const plat = String(working.platform || 'douyin').toLowerCase();
+          const ad = getAdapter(plat);
+          if (ad) {
+            setTaskProgress(`正在通过 ${ad.name} 专精接口拉取原视频与热评...`);
+            const authFile = path.join(AUTH_DIR, `${plat}_cookies.json`);
+            const tmpDir = path.join(WORK_DIR, 'tmp_videos');
+            fs.mkdirSync(tmpDir, { recursive: true });
+            const tmpMp4 = path.join(tmpDir, `bench_${itemId}_${Date.now()}.mp4`);
+            const tmpMeta = path.join(tmpDir, `bench_${itemId}_${Date.now()}_meta.json`);
+            const vidPart = String(working.video_key || '').includes(':') ? String(working.video_key).split(':').slice(1).join(':') : '';
+            try {
+              const dlRes = await runAdapter(
+                plat,
+                ['--action', 'download', '--auth-file', authFile, '--video-id', vidPart, '--url', working.url, '--out', tmpMp4, '--out-meta', tmpMeta],
+                150_000
+              );
+              let extraTranscript = '';
+              let extraComments = [];
+              let extraTitle = '';
+              let extraAuthor = '';
+              if (fs.existsSync(tmpMeta)) {
+                try {
+                  const metaJson = JSON.parse(fs.readFileSync(tmpMeta, 'utf8'));
+                  if (metaJson.subtitle_transcript) extraTranscript = String(metaJson.subtitle_transcript);
+                  if (Array.isArray(metaJson.top_comments)) extraComments = metaJson.top_comments;
+                  if (metaJson.title && (!working.title || working.title.startsWith('待拆解'))) extraTitle = String(metaJson.title);
+                  if (metaJson.author && !working.author) extraAuthor = String(metaJson.author);
+                } catch {}
+              }
+              if (dlRes.ok && fs.existsSync(tmpMp4) && fs.statSync(tmpMp4).size > 10_000) {
+                const destAbs = path.join(itemMediaDir, 'video.mp4');
+                const cfg = store.getConfig();
+                const preset = cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off' ? cfg.storage.video_codec_preset : 'h264_balanced';
+                const comp = await compressVideoForCache(tmpMp4, destAbs, preset);
+                if (comp.ok && fs.existsSync(destAbs)) {
+                  localVideoAbs = destAbs;
+                  const metaPatch = {
+                    local_video_path: `/api/media/${safeFolder}/video.mp4`,
+                    ...(Number(dlRes.actual_duration_sec) > 0 ? { duration: normalizeDuration(Number(dlRes.actual_duration_sec)) } : {}),
+                  };
+                  store.updateVideoMediaMeta(itemId, metaPatch);
+                }
+              }
+              if (extraTranscript || extraComments.length || extraTitle || extraAuthor) {
+                const curItem = store.getItemById(itemId);
+                store.importItems(
+                  [
+                    {
+                      ...curItem,
+                      title: extraTitle || curItem.title,
+                      author: extraAuthor || curItem.author,
+                      transcript: extraTranscript || curItem.transcript,
+                      comments: extraComments.length ? extraComments : curItem.comments,
+                      workspace_scope: 'benchmark',
+                    },
+                  ],
+                  'compound',
+                  '对标视频元数据与字幕补全'
+                );
+              }
+            } finally {
+              try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
+              try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
+            }
+          }
+        }
+
+        working = store.getItemById(itemId);
+        // Step 2: If we have local MP4 and lack keyframes or transcript, run local Whisper + PySceneDetect!
+        const needLocalPenetrate =
+          localVideoAbs &&
+          fs.existsSync(PENETRATE_PY) &&
+          ((!working.transcript || working.transcript.length < 25) || !Array.isArray(working.keyframes) || working.keyframes.length === 0);
+        if (needLocalPenetrate) {
+          setTaskProgress('正在执行本地语音转写与多信号关键帧抽取...');
+          const py = resolvePythonBin();
+          const cfg = store.getConfig();
+          const penArgs = [
+            ...py.prefixArgs,
+            PENETRATE_PY,
+            '--video', localVideoAbs,
+            '--out-dir', itemMediaDir,
+            '--max-frames', String(cfg.penetration?.max_keyframes || 0),
+            '--whisper-model', String(cfg.penetration?.whisper_model || 'small'),
+          ];
+          if (working.transcript && working.transcript.length >= 25) penArgs.push('--skip-whisper');
+          const penRes = await new Promise((resolve) => {
+            execFile(
+              py.bin,
+              penArgs,
+              { encoding: 'utf8', maxBuffer: 15 * 1024 * 1024, timeout: 240_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } },
+              (_err, stdout) => {
+                const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+                for (let i = lines.length - 1; i >= 0; i--) {
+                  try { resolve(JSON.parse(lines[i])); return; } catch {}
+                }
+                resolve(null);
+              }
+            );
+          });
+          if (penRes && penRes.ok) {
+            const relFrames = (Array.isArray(penRes.keyframes) ? penRes.keyframes : [])
+              .map((kf) => {
+                const fname = path.basename(String(kf.path || kf.src || ''));
+                if (!fname) return null;
+                return { timestamp: kf.timestamp || '', src: `/api/media/${safeFolder}/${fname}`, caption: kf.caption || '' };
+              })
+              .filter(Boolean);
+            const coverRel = relFrames[0]?.src || working.cover_url;
+            const sheetRel = penRes.contact_sheet ? `/api/media/${safeFolder}/${path.basename(penRes.contact_sheet)}` : working.contact_sheet_path;
+            store.updateVideoMediaMeta(itemId, {
+              ...(relFrames.length ? { keyframes: relFrames } : {}),
+              ...(coverRel ? { cover_url: coverRel } : {}),
+              ...(sheetRel ? { contact_sheet_path: sheetRel } : {}),
+              ...(Number(penRes.duration_sec) > 0 ? { duration: normalizeDuration(Number(penRes.duration_sec)) } : {}),
+              penetration_level: penRes.transcript && relFrames.length ? 'L4' : penRes.transcript ? 'L3' : relFrames.length ? 'L2' : working.penetration_level,
+            });
+            if (penRes.transcript && (!working.transcript || working.transcript.length < 25)) {
+              const curItem = store.getItemById(itemId);
+              store.importItems([{ ...curItem, transcript: String(penRes.transcript), workspace_scope: 'benchmark' }], 'compound', '本地转写补全');
+            }
+          }
+        }
+
+        // Step 3: Build deterministic viral breakdown from REAL transcript/key_points/comments!
+        setTaskProgress('正在生成黄金钩子、叙事节奏与二创骨架...');
+        working = store.getItemById(itemId);
+        const deconstruct = buildBaselineDeconstruct(working);
+        const finalItem = store.saveVideoDeconstruct(itemId, deconstruct, { status: 'done' });
+        broadcast('vault_updated', { reason: 'compound_deconstructed', id: itemId, touched_ids: [itemId] });
+        return finalItem;
+      } catch (err) {
+        if (taskId > 0) {
+          store.updateCompoundTask(taskId, {
+            status: 'failed',
+            progress_text: '本地拆解遇到阻塞，已保留在工作台供 Agent 继续接管',
+            error_detail: String(err?.message || err),
+          });
+        }
+        store.saveVideoDeconstruct(itemId, null, { status: 'queued_now' });
+        broadcast('vault_updated', { reason: 'compound_failed', id: itemId });
+        return store.getItemById(itemId);
+      }
+    };
+
+    if (method === 'GET' && pathname === '/api/compound/overview') {
+      const filters = Object.fromEntries(urlObj.searchParams.entries());
+      return sendJson(res, 200, store.getCompoundStudioOverview(filters));
+    }
+
+    if (method === 'GET' && pathname === '/api/compound/candidates') {
+      const vaultVideos = store
+        .listItems({ workspace_scope: 'vault', status: 'all', sort: 'collected_desc' })
+        .filter((v) => !v.is_demo)
+        .map((v) => ({
+          id: v.id,
+          video_key: v.video_key,
+          platform: v.platform,
+          title: v.title,
+          author: v.author,
+          cover_url: v.cover_url,
+          duration: v.duration,
+          digg_count: v.digg_count,
+          penetration_level: v.penetration_level,
+          collected_at: v.collected_at,
+          local_video_path: v.local_video_path,
+        }));
+      const vaultCreators = store.listFollowedCreators('follow');
+      const authorCounts = new Map();
+      for (const v of vaultVideos) {
+        if (!v.author) continue;
+        const key = `${v.platform}:${v.author.toLowerCase()}`;
+        const prev = authorCounts.get(key) || { platform: v.platform, nickname: v.author, video_count: 0, sample_cover: v.cover_url };
+        prev.video_count += 1;
+        if (!prev.sample_cover && v.cover_url) prev.sample_cover = v.cover_url;
+        authorCounts.set(key, prev);
+      }
+      return sendJson(res, 200, {
+        vault_creators: vaultCreators,
+        vault_authors: [...authorCounts.values()].sort((a, b) => b.video_count - a.video_count).slice(0, 40),
+        vault_videos: vaultVideos.slice(0, 120),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/compound/creators') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const platformId = String(body.platform || detectPlatform('', body.profile_url || '') || 'douyin').trim().toLowerCase();
+      const mode = body.benchmark_schedule === 'now' || body.mode === 'now' ? 'now' : 'next';
+      const created = store.upsertFollowedCreator({
+        ...body,
+        platform: platformId,
+        role: 'benchmark',
+        benchmark_schedule: mode,
+        migrate_existing_videos: body.migrate_existing_videos !== false,
+      });
+      if (!created) return sendJson(res, 400, { ok: false, error: '请提供对标博主名称或主页链接' });
+
+      const task = store.enqueueCompoundTask({
+        target_type: 'creator',
+        target_id: created.id,
+        platform: created.platform,
+        title: `对标博主 @${created.nickname}`,
+        url: created.profile_url || '',
+        author: created.nickname,
+        mode,
+      });
+
+      // If mode === 'now' and migrated videos already exist in benchmark scope, kick off immediate baseline deconstruct for top 3!
+      if (mode === 'now') {
+        const benchItems = store
+          .listItems({ workspace_scope: 'benchmark', status: 'all' })
+          .filter(
+            (v) =>
+              v.deconstruct_status !== 'done' &&
+              ((created.sec_uid && v.author_sec_uid === created.sec_uid) ||
+                (created.nickname && v.author.toLowerCase() === created.nickname.toLowerCase()))
+          )
+          .slice(0, 3);
+        if (benchItems.length > 0) {
+          void (async () => {
+            for (const bi of benchItems) {
+              await runLocalDeconstructJob(bi.id, 0);
+            }
+            store.updateCompoundTask(task.id, {
+              status: 'done',
+              progress_text: `已完成 @${created.nickname} 现有 ${benchItems.length} 条视频首版拆解`,
+              result_summary: `已隔离迁移并拆解 ${benchItems.length} 条`,
+            });
+            broadcast('vault_updated', { reason: 'compound_creator_ready', creator_id: created.id });
+          })();
+        }
+      }
+
+      broadcast('vault_updated', { reason: 'compound_creator_added', creator_id: created.id });
+      return sendJson(res, 200, { ok: true, creator: created, task });
+    }
+
+    const benchCreatorDelMatch = pathname.match(/^\/api\/compound\/creators\/(\d+)$/);
+    if (method === 'DELETE' && benchCreatorDelMatch) {
+      const restore = urlObj.searchParams.get('restore') === '1' || urlObj.searchParams.get('restore') === 'true';
+      const ok = store.removeFollowedCreator(Number(benchCreatorDelMatch[1]), { restoreVideosToVault: restore });
+      if (ok) broadcast('vault_updated', { reason: 'compound_creator_removed' });
+      return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '对标博主不存在' });
+    }
+
+    if (method === 'POST' && pathname === '/api/compound/videos/move') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const ids = Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : [];
+      const scope = body.scope === 'vault' ? 'vault' : 'benchmark';
+      const mode = body.mode === 'now' ? 'now' : 'next';
+      if (!ids.length) return sendJson(res, 400, { ok: false, error: '请至少选择 1 条视频' });
+
+      const moved = store.setVideoWorkspaceScope(ids, scope, {
+        deconstruct_status: scope === 'benchmark' ? (mode === 'now' ? 'queued_now' : 'queued_next') : 'none',
+        benchmark_niche: body.benchmark_niche || '',
+        benchmark_note: body.benchmark_note,
+        force_requeue: Boolean(body.force_requeue),
+      });
+
+      const tasks = [];
+      if (scope === 'benchmark') {
+        for (const it of moved) {
+          if (it.deconstruct_status === 'done' && !body.force_requeue) continue;
+          const t = store.enqueueCompoundTask({
+            target_type: 'video',
+            target_id: it.id,
+            video_key: it.video_key,
+            platform: it.platform,
+            title: it.title,
+            url: it.url,
+            author: it.author,
+            mode,
+          });
+          tasks.push(t);
+          if (mode === 'now') {
+            // If item already has rich transcript/key_points, run synchronously so UI gets instant breakdown!
+            if ((it.transcript && it.transcript.length >= 25) || (Array.isArray(it.key_points) && it.key_points.length >= 2)) {
+              const dec = buildBaselineDeconstruct(it);
+              store.saveVideoDeconstruct(it.id, dec, { status: 'done' });
+            } else {
+              void runLocalDeconstructJob(it.id, t.id);
+            }
+          }
+        }
+      }
+
+      broadcast('vault_updated', { reason: 'compound_videos_moved', scope, count: moved.length });
+      return sendJson(res, 200, {
+        ok: true,
+        scope,
+        mode,
+        moved_count: moved.length,
+        items: moved.map((m) => store.getItemById(m.id)),
+        tasks,
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/compound/videos/add-url') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const rawUrl = String(body.url || '').trim();
+      const platform = String(body.platform || detectPlatform('', rawUrl) || 'douyin').trim().toLowerCase();
+      const mode = body.mode === 'now' ? 'now' : 'next';
+      const title = String(body.title || '').trim() || `待拆解对标视频（${platform}）`;
+      const author = String(body.author || '').trim();
+      if (!rawUrl && !body.title) return sendJson(res, 400, { ok: false, error: '请粘贴视频链接或填写标题' });
+
+      const vKey = computeVideoKey(platform, rawUrl, author, title);
+      const importRes = store.importItems(
+        [
+          {
+            video_key: vKey,
+            platform,
+            title,
+            url: rawUrl,
+            author,
+            source_list: '对标',
+            penetration_level: 'L0',
+            workspace_scope: 'benchmark',
+            deconstruct_status: mode === 'now' ? 'queued_now' : 'queued_next',
+            benchmark_niche: String(body.benchmark_niche || '').trim(),
+            benchmark_note: String(body.benchmark_note || '').trim(),
+            collected_at: getBeijingDateString(),
+          },
+        ],
+        'compound',
+        '添加对标拆解链接'
+      );
+      const itemId = importRes.touched_ids?.[0];
+      const item = itemId ? store.getItemById(itemId) : store.listItems({ workspace_scope: 'benchmark', status: 'all' }).find((x) => x.video_key === vKey);
+      const task = store.enqueueCompoundTask({
+        target_type: 'video',
+        target_id: item?.id || 0,
+        video_key: vKey,
+        platform,
+        title: item?.title || title,
+        url: rawUrl,
+        author: item?.author || author,
+        mode,
+      });
+
+      if (mode === 'now' && item?.id) {
+        void runLocalDeconstructJob(item.id, task.id);
+      }
+
+      broadcast('vault_updated', { reason: 'compound_url_added', id: item?.id });
+      return sendJson(res, 200, { ok: true, item, task });
+    }
+
+    const deconstructMatch = pathname.match(/^\/api\/compound\/videos\/(\d+)\/deconstruct$/);
+    if (method === 'POST' && deconstructMatch) {
+      const id = Number(deconstructMatch[1]);
+      const item = store.getItemById(id);
+      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+      const body = JSON.parse((await readBody(req)) || '{}');
+
+      // Direct commit of AI/manual structured deconstruction JSON
+      if (body.deconstruct && typeof body.deconstruct === 'object') {
+        const saved = store.saveVideoDeconstruct(id, body.deconstruct, {
+          status: 'done',
+          benchmark_niche: body.benchmark_niche,
+          benchmark_note: body.benchmark_note,
+        });
+        broadcast('vault_updated', { reason: 'compound_deconstructed', id, touched_ids: [id] });
+        return sendJson(res, 200, { ok: true, item: saved });
+      }
+
+      const mode = body.mode === 'next' ? 'next' : 'now';
+      store.setVideoWorkspaceScope([id], 'benchmark', {
+        deconstruct_status: mode === 'now' ? 'queued_now' : 'queued_next',
+        force_requeue: true,
+      });
+      const task = store.enqueueCompoundTask({
+        target_type: 'video',
+        target_id: id,
+        video_key: item.video_key,
+        platform: item.platform,
+        title: item.title,
+        url: item.url,
+        author: item.author,
+        mode,
+      });
+
+      if (mode === 'next') {
+        broadcast('vault_updated', { reason: 'compound_queued_next', id });
+        return sendJson(res, 200, { ok: true, mode: 'next', item: store.getItemById(id), task });
+      }
+
+      // mode === 'now': if already has transcript/key_points, run fast synchronously; else run full background media pipeline!
+      if ((item.transcript && item.transcript.length >= 25) || (Array.isArray(item.key_points) && item.key_points.length >= 2)) {
+        const dec = buildBaselineDeconstruct(item);
+        const saved = store.saveVideoDeconstruct(id, dec, { status: 'done' });
+        broadcast('vault_updated', { reason: 'compound_deconstructed', id, touched_ids: [id] });
+        return sendJson(res, 200, { ok: true, mode: 'now', instant: true, item: saved, task });
+      }
+
+      void runLocalDeconstructJob(id, task.id);
+      broadcast('vault_updated', { reason: 'compound_running', id });
+      return sendJson(res, 200, { ok: true, mode: 'now', instant: false, item: store.getItemById(id), task });
+    }
+
+    const remixPackMatch = pathname.match(/^\/api\/compound\/videos\/(\d+)\/remix-pack$/);
+    if (method === 'GET' && remixPackMatch) {
+      const item = store.getItemById(Number(remixPackMatch[1]));
+      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+      const pack = buildRemixAssetPack(item, store.getCreatorPersona(), MEDIA_DIR);
+      return sendJson(res, 200, { ok: true, ...pack });
+    }
+
+    const editCompoundMatch = pathname.match(/^\/api\/compound\/videos\/(\d+)\/(?:editing-handoff|adudir-handoff)$/);
+    if (method === 'GET' && editCompoundMatch) {
+      const item = store.getItemById(Number(editCompoundMatch[1]));
+      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+      const defaultTool = pathname.endsWith('/adudir-handoff') ? 'adudir' : 'doubao_codex';
+      const toolId = String(urlObj.searchParams.get('tool') || defaultTool).trim();
+      const handoff = buildAiEditingHandoff({
+        kind: 'compound',
+        toolId,
+        item,
+        persona: store.getCreatorPersona(),
+        mediaDirAbs: MEDIA_DIR,
+        distilleryDirAbs: DISTILLERY_DIR,
+        mcpServerPath: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
+        pipelineCliPath: path.join(__dirname, 'pipeline.mjs'),
+      });
+      return sendJson(res, 200, handoff);
+    }
+
+    if (method === 'GET' && pathname === '/api/ecosystem/ai-editing') {
+      const toolId = String(urlObj.searchParams.get('tool') || AI_EDITING_ECOSYSTEM.default_tool_id).trim();
+      const handoff = buildAiEditingHandoff({
+        kind: 'setup',
+        toolId,
+        persona: store.getCreatorPersona(),
+        mediaDirAbs: MEDIA_DIR,
+        distilleryDirAbs: DISTILLERY_DIR,
+        mcpServerPath: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
+        pipelineCliPath: path.join(__dirname, 'pipeline.mjs'),
+      });
+      return sendJson(res, 200, handoff);
+    }
+
+    if (method === 'GET' && pathname === '/api/ecosystem/adudir') {
+      return sendJson(res, 200, { ok: true, ecosystem: ADU_DIRECTOR_ECOSYSTEM, ai_editing: AI_EDITING_ECOSYSTEM });
+    }
+
+    // ==================== PERSONAL KNOWLEDGE DISTILLERY (独立永久沉淀池) ====================
+    if (method === 'GET' && pathname === '/api/distillery/notes') {
+      const filters = Object.fromEntries(urlObj.searchParams.entries());
+      const notes = store.listDistilledNotes(filters);
+      const stats = store.getDistilleryStats();
+      return sendJson(res, 200, { ok: true, notes, total: notes.length, stats });
+    }
+    if (method === 'POST' && pathname === '/api/distillery/notes') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const created = store.createDistilledNote(body);
+      broadcast('vault_updated', { reason: 'distillery_updated', note_id: created?.id });
+      return sendJson(res, 200, { ok: true, note: created, stats: store.getDistilleryStats() });
+    }
+    if (method === 'POST' && pathname === '/api/distillery/copy-frame') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const rawSrc = String(body.src || '').trim();
+      let sourceAbs = '';
+      if (rawSrc.startsWith('/api/distillery-assets/')) {
+        const rel = rawSrc.replace(/^\/api\/distillery-assets\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(DISTILLERY_ASSETS_DIR, rel);
+        if (isInsideDir(abs, DISTILLERY_ASSETS_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          return sendJson(res, 200, {
+            ok: true,
+            frame: {
+              id: `fr_${Date.now().toString(36)}`,
+              src: rawSrc,
+              abs_path: abs,
+              timestamp: String(body.timestamp || '').trim().slice(0, 16),
+              caption: String(body.caption || '').trim().slice(0, 160),
+              video_key: String(body.video_key || '').trim(),
+              video_title: String(body.video_title || '').trim().slice(0, 140),
+            },
+          });
+        }
+      } else if (rawSrc.startsWith('/api/media/')) {
+        const rel = rawSrc.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) sourceAbs = abs;
+      } else if (rawSrc.startsWith('/api/demo-assets/')) {
+        const rel = rawSrc.replace(/^\/api\/demo-assets\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(DEMO_ASSETS_DIR, rel);
+        if (isInsideDir(abs, DEMO_ASSETS_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) sourceAbs = abs;
+      }
+      if (!sourceAbs) {
+        return sendJson(res, 404, { ok: false, error: '未找到可拷贝的本地关键帧文件' });
+      }
+      const ext = ['.jpg', '.jpeg', '.png', '.webp'].includes(path.extname(sourceAbs).toLowerCase())
+        ? path.extname(sourceAbs).toLowerCase()
+        : '.jpg';
+      const buf = fs.readFileSync(sourceAbs);
+      const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+      const fileName = `frame_${hash}${ext}`;
+      const destAbs = path.join(DISTILLERY_ASSETS_DIR, fileName);
+      fs.mkdirSync(DISTILLERY_ASSETS_DIR, { recursive: true });
+      if (!fs.existsSync(destAbs)) fs.writeFileSync(destAbs, buf);
+      return sendJson(res, 200, {
+        ok: true,
+        frame: {
+          id: `fr_${hash.slice(0, 8)}`,
+          src: `/api/distillery-assets/${fileName}`,
+          abs_path: destAbs,
+          timestamp: String(body.timestamp || '').trim().slice(0, 16),
+          caption: String(body.caption || '').trim().slice(0, 160),
+          video_key: String(body.video_key || '').trim(),
+          video_title: String(body.video_title || '').trim().slice(0, 140),
+        },
+      });
+    }
+
+    const distNoteExportMatch = pathname.match(/^\/api\/distillery\/notes\/(\d+)\/export-md$/);
+    if (method === 'GET' && distNoteExportMatch) {
+      const note = store.getDistilledNoteById(Number(distNoteExportMatch[1]));
+      if (!note) return sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
+      const md = note.markdown_path && fs.existsSync(note.markdown_path)
+        ? fs.readFileSync(note.markdown_path, 'utf8')
+        : `# ${note.title}\n\n${note.content_md || ''}`;
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Disposition': `attachment; filename="distilled-note-${note.id}.md"`,
+      });
+      res.end(md);
+      return;
+    }
+
+    const distNoteEditMatch = pathname.match(/^\/api\/distillery\/notes\/(\d+)\/(?:editing-handoff|adudir-handoff)$/);
+    if (method === 'GET' && distNoteEditMatch) {
+      const note = store.getDistilledNoteById(Number(distNoteEditMatch[1]));
+      if (!note) return sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
+      const defaultTool = pathname.endsWith('/adudir-handoff') ? 'adudir' : 'doubao_codex';
+      const toolId = String(urlObj.searchParams.get('tool') || defaultTool).trim();
+      const handoff = buildAiEditingHandoff({
+        kind: 'distillery',
+        toolId,
+        note,
+        persona: store.getCreatorPersona(),
+        mediaDirAbs: MEDIA_DIR,
+        distilleryDirAbs: DISTILLERY_DIR,
+        mcpServerPath: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
+        pipelineCliPath: path.join(__dirname, 'pipeline.mjs'),
+      });
+      return sendJson(res, 200, handoff);
+    }
+
+    const distNoteMatch = pathname.match(/^\/api\/distillery\/notes\/(\d+)$/);
+    if (distNoteMatch) {
+      const noteId = Number(distNoteMatch[1]);
+      if (method === 'GET') {
+        const note = store.getDistilledNoteById(noteId);
+        return note ? sendJson(res, 200, { ok: true, note }) : sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
+      }
+      if (method === 'PATCH') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const updated = store.updateDistilledNote(noteId, body);
+        if (updated) broadcast('vault_updated', { reason: 'distillery_updated', note_id: noteId });
+        return updated
+          ? sendJson(res, 200, { ok: true, note: updated, stats: store.getDistilleryStats() })
+          : sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
+      }
+      if (method === 'DELETE') {
+        const ok = store.deleteDistilledNote(noteId);
+        if (ok) broadcast('vault_updated', { reason: 'distillery_deleted', note_id: noteId });
+        return ok
+          ? sendJson(res, 200, { ok: true, stats: store.getDistilleryStats() })
+          : sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
+      }
+    }
+
+    if (method === 'GET' && pathname === '/api/compound/persona') {
+      return sendJson(res, 200, store.getCreatorPersona());
+    }
+    if (method === 'PUT' && pathname === '/api/compound/persona') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const saved = store.saveCreatorPersona(body);
+      return sendJson(res, 200, { ok: true, persona: saved });
+    }
+
+    const taskDelMatch = pathname.match(/^\/api\/compound\/tasks\/(\d+)$/);
+    if (method === 'DELETE' && taskDelMatch) {
+      const ok = store.deleteCompoundTask(Number(taskDelMatch[1]));
+      if (ok) broadcast('vault_updated', { reason: 'compound_task_removed' });
+      return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '任务不存在' });
+    }
+
+    // Native WeChat Channels & Local MP4 Streaming Upload (0-risk direct ingest into Vault or Compound Studio!)
+    if (method === 'POST' && pathname === '/api/channels/upload') {
+      const rawTitle = String(urlObj.searchParams.get('title') || '').trim();
+      const rawAuthor = String(urlObj.searchParams.get('author') || '').trim();
+      const platform = String(urlObj.searchParams.get('platform') || 'channels').trim().toLowerCase();
+      const workspaceScope =
+        (urlObj.searchParams.get('workspace_scope') || urlObj.searchParams.get('scope')) === 'benchmark'
+          ? 'benchmark'
+          : 'vault';
+      const mode = urlObj.searchParams.get('mode') === 'now' ? 'now' : 'next';
+      const niche = String(urlObj.searchParams.get('niche') || '').trim();
+      const origName = String(urlObj.searchParams.get('filename') || 'video.mp4').trim();
+      const ext = ['.mp4', '.mov', '.mkv', '.webm'].includes(path.extname(origName).toLowerCase())
+        ? path.extname(origName).toLowerCase()
+        : '.mp4';
+
+      const maxUploadBytes = 260 * 1024 * 1024;
+      const hash = crypto.createHash('sha1');
+      const tmpUpload = path.join(CHANNELS_INBOX_DIR, `upload_${Date.now()}_${Math.random().toString(16).slice(2, 8)}${ext}`);
+      fs.mkdirSync(CHANNELS_INBOX_DIR, { recursive: true });
+
+      let receivedBytes = 0;
+      try {
+        await new Promise((resolve, reject) => {
+          const ws = fs.createWriteStream(tmpUpload);
+          req.on('data', (chunk) => {
+            receivedBytes += chunk.length;
+            if (receivedBytes > maxUploadBytes) {
+              ws.destroy();
+              reject(new Error('单个视频文件超过 260MB 上限'));
+              return;
+            }
+            hash.update(chunk);
+            ws.write(chunk);
+          });
+          req.on('end', () => ws.end(() => resolve()));
+          req.on('error', (e) => {
+            ws.destroy();
+            reject(e);
+          });
+          ws.on('error', reject);
+        });
+      } catch (upErr) {
+        try { if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload); } catch {}
+        return sendJson(res, 400, { ok: false, error: String(upErr?.message || '上传失败') });
+      }
+
+      if (receivedBytes < 4096) {
+        try { if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload); } catch {}
+        return sendJson(res, 400, { ok: false, error: '上传的视频文件为空或损坏' });
+      }
+
+      const fileId = hash.digest('hex').slice(0, 16);
+      const videoKey = `${platform}:${fileId}`;
+      const safeFolder = videoKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const destAbs = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
+      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+
+      const cfg = store.getConfig();
+      const preset = cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off' ? cfg.storage.video_codec_preset : 'h264_balanced';
+      const comp = await compressVideoForCache(tmpUpload, destAbs, preset);
+      if (!comp.ok) {
+        // Fallback: copy original MP4 directly if ffmpeg unavailable
+        fs.copyFileSync(tmpUpload, destAbs);
+      }
+      try { if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload); } catch {}
+
+      const fallbackTitle = path.basename(origName, path.extname(origName)).replace(/[_-]+/g, ' ').trim() || '视频号本地导入视频';
+      const finalTitle = (rawTitle || fallbackTitle).slice(0, 120);
+      const importRes = store.importItems(
+        [
+          {
+            video_key: videoKey,
+            platform,
+            title: finalTitle,
+            author: rawAuthor || (platform === 'channels' ? '视频号创作者' : ''),
+            local_video_path: `/api/media/${safeFolder}/video.mp4`,
+            source_list: workspaceScope === 'benchmark' ? '对标' : '收藏',
+            penetration_level: 'L1',
+            penetration_note: '微信视频号本地 MP4 零风控直通导入',
+            workspace_scope: workspaceScope,
+            deconstruct_status: workspaceScope === 'benchmark' ? (mode === 'now' ? 'queued_now' : 'queued_next') : 'none',
+            benchmark_niche: niche,
+            collected_at: getBeijingDateString(),
+          },
+        ],
+        'channels-upload',
+        `本地直通导入 ${finalTitle}`
+      );
+      const itemId = importRes.touched_ids?.[0];
+      const item = itemId ? store.getItemById(itemId) : store.listItems({ workspace_scope: 'all', status: 'all' }).find((x) => x.video_key === videoKey);
+
+      let task = null;
+      if (workspaceScope === 'benchmark' && item) {
+        task = store.enqueueCompoundTask({
+          target_type: 'video',
+          target_id: item.id,
+          video_key: videoKey,
+          platform,
+          title: item.title,
+          author: item.author,
+          mode,
+        });
+        if (mode === 'now') {
+          void runLocalDeconstructJob(item.id, task.id);
+        }
+      }
+
+      broadcast('vault_updated', { reason: 'channels_uploaded', id: item?.id, workspace_scope: workspaceScope });
+      return sendJson(res, 200, { ok: true, item, task, compression: comp.ok ? comp : null });
+    }
+
     if (method === 'GET' && pathname === '/api/stats') {
       return sendJson(res, 200, store.getStats());
     }
@@ -749,7 +1549,7 @@ const server = http.createServer(async (req, res) => {
           filters.hide_ads === '1' ||
           filters.hide_ads === 'true';
         if (hasExtraFilter) {
-          globalMatchCount = store.listItems({ status: 'all', q: filters.q }).length;
+          globalMatchCount = store.listItems({ status: 'all', workspace_scope: filters.workspace_scope || 'vault', q: filters.q }).length;
         }
       }
       return sendJson(res, 200, { items, total: items.length, global_match_count: globalMatchCount });
@@ -826,6 +1626,16 @@ const server = http.createServer(async (req, res) => {
       const ver = String(body.version || '').replace(/^v/i, '').trim();
       if (ver) store.setSetting('update_dismissed_version', ver);
       return sendJson(res, 200, { ok: true, dismissed_version: ver });
+    }
+    if (method === 'POST' && pathname === '/api/update-check/preference') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const enabled = body.auto_push !== false;
+      store.setSetting('update_auto_push', enabled ? '1' : '0');
+      if (enabled) {
+        // Re-enabling auto push clears skipped-version block only if explicitly asked
+        if (body.clear_dismissed) store.setSetting('update_dismissed_version', '');
+      }
+      return sendJson(res, 200, { ok: true, auto_push_enabled: enabled });
     }
 
     // Usage Milestone & Gentle Star / Rating / Feedback Prompt
@@ -1013,6 +1823,32 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    const releaseMediaMatch = pathname.match(/^\/api\/items\/(\d+)\/release-media$/);
+    if (method === 'POST' && releaseMediaMatch) {
+      const id = Number(releaseMediaMatch[1]);
+      const existing = store.getItemById(id);
+      if (!existing) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+      let freedBytes = 0;
+      if (existing.local_video_path) {
+        const rel = String(existing.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          try {
+            freedBytes = fs.statSync(abs).size || 0;
+            fs.unlinkSync(abs);
+          } catch {}
+        }
+      }
+      const updated = store.setLocalVideoPath(id, '');
+      broadcast('vault_updated', { reason: 'storage_pruned', id });
+      return sendJson(res, 200, {
+        ok: true,
+        freed_bytes: freedBytes,
+        item: updated,
+        storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
+      });
+    }
+
     const itemMatch = pathname.match(/^\/api\/items\/(\d+)$/);
     if (itemMatch) {
       const id = Number(itemMatch[1]);
@@ -1027,16 +1863,27 @@ const server = http.createServer(async (req, res) => {
       }
       if (method === 'DELETE') {
         const existing = store.getItemById(id);
-        const deleted = store.deleteItem(id);
-        if (deleted && existing?.local_video_path) {
+        const linkedNotesCount = existing
+          ? store.listDistilledNotes({ video_id: id, video_key: existing.video_key }).length
+          : 0;
+        let freedBytes = 0;
+        if (existing?.local_video_path) {
           const rel = String(existing.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
           const abs = path.resolve(MEDIA_DIR, rel);
           if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-            try { fs.unlinkSync(abs); } catch {}
+            try {
+              freedBytes = fs.statSync(abs).size || 0;
+              fs.unlinkSync(abs);
+            } catch {}
           }
+        }
+        const deleted = store.deleteItem(id);
+        if (deleted) {
           broadcast('vault_updated', { reason: 'storage_pruned', id });
         }
-        return deleted ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '条目不存在' });
+        return deleted
+          ? sendJson(res, 200, { ok: true, freed_bytes: freedBytes, preserved_notes_count: linkedNotesCount })
+          : sendJson(res, 404, { error: '条目不存在' });
       }
     }
 

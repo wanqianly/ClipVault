@@ -968,6 +968,19 @@ async function cmdPlan(args) {
     ? `【首次范围确认提醒】当前默认仅抓取「${scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join('+')}」。开始首次穿透前请用 1 句大白话向主人确认：① 收哪个平台（默认抖音）；② 只收收藏 / 只收喜爱 / 还是都要；③ 每晚几点定时，确认后写入 config 再穿透。`
     : '';
   const repairSummary = scanRepairQueue(store);
+  const compoundOverview = store.getCompoundStudioOverview();
+  const compoundPendingSummary = {
+    creators_count: compoundOverview.stats.creators_count,
+    videos_count: compoundOverview.stats.videos_count,
+    deconstructed_count: compoundOverview.stats.deconstructed_count,
+    queued_now_count: compoundOverview.stats.queued_now_count,
+    queued_next_count: compoundOverview.stats.queued_next_count,
+    pending_tasks: compoundOverview.tasks
+      .filter((t) => t.status === 'pending' || t.status === 'running')
+      .slice(0, 20)
+      .map((t) => ({ id: t.id, target_type: t.target_type, target_id: t.target_id, platform: t.platform, title: t.title, author: t.author, mode: t.mode, status: t.status })),
+    isolation_rule: '【严禁混库】复利视频工作站的对标博主与对标视频必须保持 workspace_scope="benchmark"，只能通过 clipvault_compound_commit 或 node pipeline.mjs compound-commit 写入，绝不写入普通知识库与重点博主专区！',
+  };
   const plan = {
     ok: true,
     generated_at: new Date().toISOString(),
@@ -991,6 +1004,7 @@ async function cmdPlan(args) {
     requeued_failed_count: requeuedFailedCount,
     upgraded_from_cold_count: upgradedFromColdCount,
     repair_queue_summary: repairSummary.counts,
+    compound_benchmark_summary: compoundPendingSummary,
     new_candidates_count: newCandidates.length,
     cold_archive_total: store.getColdArchiveCount(),
     recommended_top_n: recommendedIds,
@@ -1028,6 +1042,7 @@ async function cmdPlan(args) {
         requeued_failed_count: requeuedFailedCount,
         upgraded_from_cold_count: upgradedFromColdCount,
         repair_queue_summary: repairSummary.counts,
+        compound_benchmark_summary: compoundPendingSummary,
         new_candidates_count: plan.new_candidates_count,
         recommended_count: recommendedIds.length,
         recommended_top_n: recommendedIds,
@@ -1242,14 +1257,36 @@ async function cmdPrepare(args) {
         try {
           const parsedMeta = JSON.parse(fs.readFileSync(tmpMetaPath, 'utf8'));
           dlMeta = {
-            comments: Array.isArray(parsedMeta.comments) ? parsedMeta.comments : [],
-            article_text: parsedMeta.article_text || item.article_text || '',
-            image_paths: Array.isArray(parsedMeta.image_paths) ? parsedMeta.image_paths : [],
+            comments: Array.isArray(parsedMeta.comments)
+              ? parsedMeta.comments
+              : Array.isArray(parsedMeta.top_comments)
+                ? parsedMeta.top_comments
+                : [],
+            article_text: parsedMeta.article_text || parsedMeta.desc || item.article_text || '',
+            image_paths: Array.isArray(parsedMeta.image_paths)
+              ? parsedMeta.image_paths
+              : Array.isArray(parsedMeta.image_slides)
+                ? parsedMeta.image_slides
+                : [],
+            subtitle_transcript: String(parsedMeta.subtitle_transcript || ''),
+            chapters: Array.isArray(parsedMeta.chapters) ? parsedMeta.chapters : [],
             author_sec_uid: parsedMeta.author_sec_uid || item.author_sec_uid || '',
             author_avatar: parsedMeta.author_avatar || item.author_avatar || '',
           };
           if (parsedMeta.media_kind) mediaKind = parsedMeta.media_kind;
         } catch {}
+      }
+      if (!dlMeta.subtitle_transcript && dlRes.subtitle_transcript) {
+        dlMeta.subtitle_transcript = String(dlRes.subtitle_transcript);
+      }
+      if ((!dlMeta.comments || !dlMeta.comments.length) && Array.isArray(dlRes.top_comments) && dlRes.top_comments.length) {
+        dlMeta.comments = dlRes.top_comments;
+      }
+      if ((!dlMeta.chapters || !dlMeta.chapters.length) && Array.isArray(dlRes.chapters) && dlRes.chapters.length) {
+        dlMeta.chapters = dlRes.chapters;
+      }
+      if (!dlMeta.subtitle_transcript && Array.isArray(dlMeta.chapters) && dlMeta.chapters.length >= 2) {
+        dlMeta.article_text = `${dlMeta.article_text ? `${dlMeta.article_text}\n\n` : ''}原片官方章节：\n${dlMeta.chapters.join('\n')}`;
       }
       if (dlRes.ok) {
         if (dlRes.media_kind) mediaKind = dlRes.media_kind;
@@ -1330,10 +1367,18 @@ async function cmdPrepare(args) {
     }
     if (!buildSheet) pyArgs.push('--no-contact-sheet');
     if (!cacheVideoEnabled && deleteSource) pyArgs.push('--delete-source');
-    if (skipWhisper) pyArgs.push('--skip-whisper');
+    const hasOfficialSubtitle = Boolean(dlMeta.subtitle_transcript && dlMeta.subtitle_transcript.length >= 25);
+    if (skipWhisper || hasOfficialSubtitle) pyArgs.push('--skip-whisper');
 
     const perVideoTimeoutMs = Math.max(60, Number(args.timeout) || 900) * 1000;
     const pen = await runPythonPenetrate(pyArgs, perVideoTimeoutMs);
+    if (hasOfficialSubtitle && pen && pen.ok && (!pen.transcript || pen.transcript.length < 25)) {
+      pen.transcript = dlMeta.subtitle_transcript;
+      if (pen.penetration_level === 'L2' || pen.penetration_level === 'L1') {
+        pen.penetration_level = Array.isArray(pen.keyframes) && pen.keyframes.length >= 2 ? 'L4' : 'L3';
+      }
+      pen.penetration_note = `${pen.penetration_note ? `${pen.penetration_note} · ` : ''}已直拉官方精确字幕（免 Whisper）`;
+    }
     let cachedVideoRel = pen.local_video_path || '';
     let videoCompression = null;
     const finalKind = pen.media_kind || mediaKind;
@@ -2417,6 +2462,46 @@ async function cmdRepair(args) {
   console.log(JSON.stringify({ ok: true, attempted: targetIds.length, fixed_count: fixedCount, results, remaining_counts: remaining.counts }, null, 2));
 }
 
+async function cmdCompoundList() {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const overview = store.getCompoundStudioOverview();
+  store.close();
+  console.log(JSON.stringify({ ok: true, ...overview }, null, 2));
+}
+
+async function cmdCompoundCommit(args) {
+  const filePath = args._[1] || args.file;
+  if (!filePath || !fs.existsSync(path.resolve(String(filePath)))) {
+    console.log(JSON.stringify({ ok: false, error: '请提供包含爆款拆解 JSON 的文件路径（支持单条对象或数组，每条需含 id 或 video_key 与 deconstruct）' }));
+    process.exit(1);
+  }
+  const parsed = JSON.parse(fs.readFileSync(path.resolve(String(filePath)), 'utf8'));
+  const entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed.items) ? parsed.items : [parsed];
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const savedIds = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    let targetId = Number(entry.id || 0);
+    if (!targetId && entry.video_key) {
+      const hit = store.listItems({ workspace_scope: 'all', status: 'all' }).find((x) => x.video_key === entry.video_key);
+      if (hit) targetId = hit.id;
+    }
+    if (!targetId) continue;
+    const dec = entry.deconstruct && typeof entry.deconstruct === 'object' ? entry.deconstruct : entry;
+    const upd = store.saveVideoDeconstruct(targetId, dec, {
+      status: 'done',
+      benchmark_niche: entry.benchmark_niche,
+      benchmark_note: entry.benchmark_note,
+    });
+    if (upd) savedIds.push(upd.id);
+  }
+  store.close();
+  if (savedIds.length > 0) {
+    await notifyLiveServer({ reason: 'compound_deconstructed', updated: savedIds.length, touched_ids: savedIds });
+  }
+  console.log(JSON.stringify({ ok: true, committed_count: savedIds.length, ids: savedIds }, null, 2));
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
@@ -2433,22 +2518,26 @@ async function main() {
   if (cmd === 'config') return cmdConfig(args);
   if (cmd === 'storage') return cmdStorage(args);
   if (cmd === 'cache-video') return cmdCacheVideo(args);
+  if (cmd === 'compound-list') return cmdCompoundList();
+  if (cmd === 'compound-commit') return cmdCompoundCommit(args);
 
-  console.log(`ClipVault 2.1 Unified Pipeline & Agent Operations CLI
+  console.log(`ClipVault 3.0 Unified Pipeline & Compound Studio CLI
 用法：
-  node pipeline.mjs login          [--platform douyin]
-  node pipeline.mjs plan           [--platform douyin] [--scopes favorite,like] [--top-n 15] [--include-failed] [--catalog-file <json>]
-  node pipeline.mjs prepare        [--plan <plan.json>] [--ids key1,key2] [--batch-size 3] [--mode standard|deep] [--local-map <json>]
-  node pipeline.mjs next-batch     [--batch <N>]
-  node pipeline.mjs commit         <summaries.json> [--batch <N>] [--packs <packs_ready.json>] [--source agent]
-  node pipeline.mjs extract-frames --id <ID> [--timestamps "00:15,00:48,01:25"] [--captions-json '[...]'] [--cover-index 2]
-  node pipeline.mjs repair         [--dry-run] [--limit 5] [--id <id1,id2>] [--re-extract-frames]
-  node pipeline.mjs cache-video    --id <id1,id2> | --missing [--limit 5]
-  node pipeline.mjs storage        [--prune | --clear-all]
+  node pipeline.mjs login           [--platform douyin|channels|bilibili|xiaohongshu|kuaishou]
+  node pipeline.mjs plan            [--platform douyin,bilibili,...] [--scopes favorite,like] [--top-n 15]
+  node pipeline.mjs prepare         [--plan <plan.json>] [--ids key1,key2] [--batch-size 3]
+  node pipeline.mjs next-batch      [--batch <N>]
+  node pipeline.mjs commit          <summaries.json> [--batch <N>]
+  node pipeline.mjs compound-list
+  node pipeline.mjs compound-commit <deconstruct.json>
+  node pipeline.mjs extract-frames  --id <ID> [--timestamps "00:15,00:48,01:25"]
+  node pipeline.mjs repair          [--dry-run] [--limit 5]
+  node pipeline.mjs cache-video     --id <id1,id2> | --missing [--limit 5]
+  node pipeline.mjs storage         [--prune | --clear-all]
   node pipeline.mjs creators
-  node pipeline.mjs follow         --nickname "<昵称>" [--url "<抖音主页链接>"] [--top-n 15] [--history-days 365] [--recent-hours 48]
-  node pipeline.mjs unfollow       --nickname "<昵称>" | --id <id>
-  node pipeline.mjs config         [--set-json '<配置JSON>']`);
+  node pipeline.mjs follow          --nickname "<昵称>" [--platform douyin] [--url "<主页链接>"]
+  node pipeline.mjs unfollow        --nickname "<昵称>" | --id <id>
+  node pipeline.mjs config          [--set-json '<配置JSON>']`);
   process.exit(1);
 }
 

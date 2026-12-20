@@ -24,34 +24,42 @@ const BRIEF_STEPS: TourStep[] = [
   {
     id: 'agent-setup',
     target: 'agent-setup',
-    title: '一条指令，让任意 AI Agent 接管',
-    body: '点这里打开「设置 → 操作指南」，一键复制引导指令发给你常用的 AI（豆包、DeepSeek、Codex、Claude 等）。它会自动帮你配环境、提醒扫码登录一次，并设好每晚 23:00 定时整理。',
-    hint: '你完全不需要手动复制粘贴视频链接。',
+    title: '一条指令接管 6 大平台 + 每晚自动整理',
+    body: '点这里打开「设置 → 平台与抓取 / 操作指南」：可自由启用抖音、微信视频号、B站、小红书、快手、YouTube 并选择收藏或喜爱，再一键复制 3.1 指令发给豆包 / Codex / Claude / Antigravity 即可全权接管。',
+    hint: '旧版用户升级后把 3.1 指令发给你的 Agent 一遍即可解锁全部新能力！',
     shape: 'heart',
     requiresMainView: true,
   },
   {
-    id: 'creator-zone',
-    target: 'creator-zone',
-    title: '重点博主专区 · 堆叠滑览',
-    body: '特别喜欢的宝藏博主可以加入这里：Agent 会自动挑出 TA 近 1 年最值得看的 15 个历史精品 + 最近 48 小时全部新作，用滚轮丝滑翻阅。',
+    id: 'compound-studio',
+    target: 'compound-studio',
+    title: '复利视频工作站 · 独立隔离对标拆解',
+    body: '把对标博主和爆款视频放入这里，与主库/重点博主严格隔离不串味：自动拆解黄金 3 秒钩子、5 段节奏与分镜二创骨架，支持一键生成 3 版改写开头。',
     shape: 'rounded-heart',
     requiresMainView: true,
   },
   {
-    id: 'viewing-focus',
-    target: 'viewing-focus',
-    title: '选片口味 · 想看置顶，不想看先收起',
-    body: '今天不想看某个分类，或某个重点博主的视频已经看过？点一下「先收起」画面立刻清爽——默认下次重启自动回归原样，绝不删视频、也不影响后台收录。',
-    shape: 'heart',
+    id: 'distillery-pool',
+    target: 'distillery-pool',
+    title: '个人知识沉淀池 · 删视频永不丢笔记',
+    body: '视频越存越大迟早要删，这里专门沉淀你亲手总结的精华 Markdown 笔记与永久关键帧备份——释放大体积 MP4 腾空间后，你的沉淀笔记依然 100% 完好，且外部 Agent 仅只读不可擅改。',
+    shape: 'rounded-heart',
+    requiresMainView: true,
+  },
+  {
+    id: 'ai-editing-entry',
+    target: 'ai-editing-entry',
+    title: '接入 AI 剪辑工具 · 一键发给 Agent 出片',
+    body: '推荐豆包 / Codex AI 自动剪辑、阿杜导演（.motion/MEP）、Remotion / FFmpeg 等开放生态：点这里一键复制接入指令发给你的 Agent，把拆解分镜和沉淀笔记直接变成成片。',
+    shape: 'rounded-heart',
     requiresMainView: true,
   },
   {
     id: 'cinema-stage',
     target: 'cinema-stage',
-    title: '双栏影音放映室（已为你载入实机演示视频）',
-    body: '左边是内置的 1 分钟真实有声演示片！底部的光学刻度进度条用三根浓黄色标出每个 AI 重点，最高绯红指针实时跟随。你可以现在直接点播放试试看。',
-    hint: '点击任意黄色重点或右侧蓝色 [MM:SS] 时间码都能精准秒跳！',
+    title: '双栏影音放映室（已为你载入 3.1 实机演示片）',
+    body: '左边是内置 3.1 实机中文口播演示片！点顶部「✦ 沉淀笔记」可将左栏秒切为精密双层堆叠（不中断播片边写笔记），点黄色重点或蓝色 [MM:SS] 时间码精准秒跳。',
+    hint: '现在就可以直接点播放体验，还能试试顶栏的「✦ 沉淀笔记」和「4 分区编辑」！',
     shape: 'rounded-heart',
     requiresDemoCinema: true,
     allowTargetClick: true,
@@ -64,27 +72,36 @@ const DETAILED_STEPS: TourStep[] = [
     id: 'card-grid',
     target: 'card-grid',
     title: '卡片策展流 · 2 秒唤起记忆',
-    body: '每条收藏都会被浓缩成一张干净卡片：上方是清晰主题，中间只有不超过 2 行的核心记忆钩子，不制造阅读负担；带绿色「▶ 可播」徽标表示本地已视觉无损缓存，点开秒播。',
+    body: '每条收藏浓缩成干净卡片：上方清晰主题，中间 ≤2 行记忆钩子；带绿色「▶ 可播」代表本地无损缓存，带翡翠绿「💎 已沉淀」代表已提炼入你的个人沉淀池。',
+    shape: 'rounded-heart',
+    requiresMainView: true,
+  },
+  {
+    id: 'creator-zone',
+    target: 'creator-zone',
+    title: '重点博主专区 · 堆叠滑览',
+    body: '特别喜欢的宝藏博主点关注后在这里以 iOS 堆叠视图呈现：Agent 自动挑出近 1 年 15 个历史精品 + 48 小时新作，滚轮丝滑翻阅。',
     shape: 'rounded-heart',
     requiresMainView: true,
   },
   BRIEF_STEPS[1],
   BRIEF_STEPS[2],
+  BRIEF_STEPS[3],
   {
-    id: 'theme-switch',
-    target: 'theme-switch',
-    title: '三套精装主题一键换肤',
-    body: '支持「液态玻璃」「暖白纸感」「黑色星空」三套主题随时切换，白天护眼、夜晚沉浸。',
+    id: 'viewing-focus',
+    target: 'viewing-focus',
+    title: '选片口味 · 想看置顶，不想看先收起',
+    body: '暂时不想看某个分类或已看过的重点博主？点「先收起」画面立刻清爽——默认下次重启自动回归原样，绝不删视频也不影响收录。',
     shape: 'heart',
     requiresMainView: true,
   },
-  BRIEF_STEPS[3],
+  BRIEF_STEPS[4],
   {
     id: 'cinema-notes',
     target: 'cinema-notes',
-    title: '右栏伴读 · 重点 / 通俗解读 / 评论热评 / 逐字稿',
-    body: '视频播到哪一段，右侧对应的重点就会自动高亮；看不懂专业术语就切到「通俗解读」，高赞神评与避坑汇总都在「评论热评」里，也支持点顶部「编辑」按你的习惯改写。',
-    hint: '点「完成体验」后，你可以选择一键关闭并移除这条演示视频。',
+    title: '右栏伴读 · 4 分区编辑 & 沉淀笔记堆叠',
+    body: '视频播到哪段右侧就高亮哪段；点顶栏「编辑」进入 4-Tab 结构化编辑再也不迷路，点「✦ 沉淀笔记」边播视频边写个人精华（所有重要修改与删除均需二次确认）。',
+    hint: '点「完成体验」后，你可以选择一键关闭并移除这条 3.1 演示视频。',
     shape: 'rounded-heart',
     requiresDemoCinema: true,
     allowTargetClick: true,
@@ -394,12 +411,12 @@ export function OnboardingGuide({
                 </span>
               </div>
               <div>
-                <h2 className="font-editorial text-[20px] font-bold m-0 text-[var(--cv-ink)]">
-                  欢迎来到 ClipVault
-                </h2>
-                <p className="m-0 mt-0.5 text-[12.5px] text-[var(--cv-ink-2)]">
-                  花 30 秒带你看一眼怎么用，还会自动演示双栏有声放映室。
-                </p>
+                  <h2 className="font-editorial text-[20px] font-bold m-0 text-[var(--cv-ink)]">
+                    欢迎来到 ClipVault 3.1
+                  </h2>
+                  <p className="m-0 mt-0.5 text-[12.5px] text-[var(--cv-ink-2)]">
+                    花 30 秒带你快速上手 6 平台收纳、复利工作站、个人沉淀池与 AI 剪辑联动。
+                  </p>
               </div>
             </div>
 
@@ -412,13 +429,13 @@ export function OnboardingGuide({
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-2 text-[14px] font-bold text-[var(--cv-ink)]">
                     <Sparkles className="w-4 h-4 text-pink-500" />
-                    <span>简短引导</span>
+                    <span>3.1 简短引导</span>
                     <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-pink-500 text-white font-semibold">
-                      推荐 · 约 30 秒
+                      推荐 · 约 35 秒
                     </span>
                   </div>
                   <p className="m-0 text-[12px] text-[var(--cv-ink-2)]">
-                    4 步直抓核心：给 AI 发指令 → 重点博主 → 选片收起 → 打开内置 2.0 实机视频体验放映室。
+                    5 步直抓核心：6 平台指令 → 复利工作站 → 个人沉淀池 → 接入 AI 剪辑 → 体验 3.1 实机有声放映室。
                   </p>
                 </div>
                 <ArrowRight className="w-4 h-4 text-pink-500 shrink-0 group-hover:translate-x-0.5 transition-transform" />
@@ -432,10 +449,10 @@ export function OnboardingGuide({
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-2 text-[13.5px] font-bold text-[var(--cv-ink)]">
                     <Play className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
-                    <span>详细引导（7 步全览）</span>
+                    <span>详细全览（9 步完整教程）</span>
                   </div>
                   <p className="m-0 text-[12px] text-[var(--cv-ink-2)]">
-                    再补充卡片策展、三套主题换肤以及双栏放映室的逐字稿/评论热评联动玩法。
+                    额外覆盖卡片策展、重点博主堆叠、选片收起，以及双栏放映室的精密堆叠沉淀与 4 分区编辑。
                   </p>
                 </div>
                 <ArrowRight className="w-4 h-4 text-[var(--cv-ink-muted)] shrink-0 group-hover:translate-x-0.5 transition-transform" />
@@ -614,7 +631,7 @@ export function OnboardingGuide({
             </div>
 
             <p className="m-0 text-[12.5px] leading-relaxed text-[var(--cv-ink-2)]">
-              {busyDemo ? '正在为你载入内置 2.0 实机有声演示视频...' : activeStep.body}
+              {busyDemo ? '正在为你载入内置 3.1 实机有声演示视频...' : activeStep.body}
             </p>
 
             {activeStep.hint && (

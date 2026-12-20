@@ -5,6 +5,7 @@ import {
   Clock,
   ExternalLink,
   EyeOff,
+  Gem,
   Heart,
   Image as ImageIcon,
   MessageSquare,
@@ -33,6 +34,7 @@ interface VideoCardProps {
   selected: boolean;
   isFreshArrival: boolean;
   isPinned?: boolean;
+  isDistilled?: boolean;
   onOpen: (id: number) => void;
   onToggleStar: (item: VideoItem) => void;
   onQuickStatus: (id: number, status: VideoItem['status']) => void;
@@ -46,6 +48,7 @@ export const VideoCard = React.memo(function VideoCard({
   selected,
   isFreshArrival,
   isPinned = false,
+  isDistilled = false,
   onOpen,
   onToggleStar,
   onQuickStatus,
@@ -199,6 +202,15 @@ export const VideoCard = React.memo(function VideoCard({
                 >
                   <Play className="w-2.5 h-2.5 fill-current" />
                   <span>可播</span>
+                </span>
+              )}
+              {isDistilled && (
+                <span
+                  title="已写入你的个人知识沉淀池（即使以后删除本视频，沉淀笔记也会永久保留）"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-teal-600/92 border border-white/25 text-[10px] font-semibold text-white shadow-xs"
+                >
+                  <Gem className="w-2.5 h-2.5" />
+                  <span>已沉淀</span>
                 </span>
               )}
               {frameCount > 0 && (

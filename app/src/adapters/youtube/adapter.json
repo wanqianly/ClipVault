@@ -1,0 +1,21 @@
+{
+  "id": "youtube",
+  "name": "YouTube 油管",
+  "short": "YouTube",
+  "runner": "python",
+  "entry": "fetch_youtube.py",
+  "scopes": ["favorite", "like"],
+  "login_url": "https://www.youtube.com/",
+  "auth_mode": "cookie_window",
+  "specialty_tags": ["官方/自动字幕秒转", "原生章节自动切分", "1080P+高赞热评"],
+  "capabilities": {
+    "catalog": true,
+    "creator_catalog": true,
+    "resolve_creator": true,
+    "download": true,
+    "official_subtitles": true,
+    "chapters": true,
+    "comments": true
+  },
+  "description": "YouTube 专精适配器：支持稍后观看（收藏）与点赞列表、频道主追踪，优先直取中英官方/自动字幕秒转时间码逐字稿（自动跳过 Whisper 提速 10 倍），同步保留原片官方章节与高赞热评。"
+}

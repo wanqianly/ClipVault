@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-export const STANDARD_PLATFORMS = ['douyin', 'bilibili', 'xiaohongshu', 'youtube', 'other'];
+export const STANDARD_PLATFORMS = ['douyin', 'channels', 'bilibili', 'xiaohongshu', 'kuaishou', 'youtube', 'other'];
 
 // 轻量默认参考分类（活人日常用语，绝不强制限制；Agent 与用户均可自由新建任意 2~10 字自然分类）
 export const STANDARD_CATEGORIES = [
@@ -74,12 +74,16 @@ export function sanitizeMediaRef(raw) {
 
 export function detectPlatform(rawPlatform, url = '') {
   const p = String(rawPlatform || '').trim().toLowerCase();
-  if (/douyin|抖音|dy/.test(p)) return 'douyin';
+  if (/channels|wechat|weixin|视频号|微信视频号|finder/.test(p)) return 'channels';
+  if (/kuaishou|快手|^ks$/.test(p)) return 'kuaishou';
+  if (/douyin|抖音|^dy$/.test(p)) return 'douyin';
   if (/bili|b站|哔哩/.test(p)) return 'bilibili';
   if (/xhs|xiaohongshu|小红书/.test(p)) return 'xiaohongshu';
   if (/youtube|yt|油管/.test(p)) return 'youtube';
 
   const u = String(url || '').toLowerCase();
+  if (/channels\.weixin\.qq\.com|finder\.video\.qq\.com|weixin\.qq\.com\/sph/.test(u)) return 'channels';
+  if (/kuaishou\.com|chenzhongtech\.com|v\.kuaishou\.com/.test(u)) return 'kuaishou';
   if (/douyin\.com|iesdouyin\.com/.test(u)) return 'douyin';
   if (/bilibili\.com|b23\.tv/.test(u)) return 'bilibili';
   if (/xiaohongshu\.com|xhslink\.com/.test(u)) return 'xiaohongshu';
@@ -104,6 +108,21 @@ export function extractPlatformVideoId(platform, raw) {
   if (platform === 'xiaohongshu') {
     const xhs = s.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i);
     if (xhs) return xhs[1];
+    if (/^[0-9a-f]{24}$/i.test(s)) return s;
+  }
+  if (platform === 'kuaishou') {
+    const ks1 = s.match(/\/short-video\/([A-Za-z0-9_-]{6,32})/);
+    if (ks1) return ks1[1];
+    const ks2 = s.match(/[?&]photoId=([A-Za-z0-9_-]{6,32})/);
+    if (ks2) return ks2[1];
+    if (/^[A-Za-z0-9_-]{8,32}$/.test(s) && !/^https?$/i.test(s)) return s;
+  }
+  if (platform === 'channels') {
+    const ch1 = s.match(/[?&](?:exportId|objectId|feedId)=([A-Za-z0-9_-]{8,96})/);
+    if (ch1) return ch1[1];
+    const ch2 = s.match(/\/sph\/([A-Za-z0-9_-]{6,32})/);
+    if (ch2) return ch2[1];
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(s) && !/^https?$/i.test(s)) return s;
   }
   if (platform === 'youtube') {
     const yt = s.match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/);
@@ -193,10 +212,69 @@ export function normalizeCount(raw) {
 
 export function normalizeSourceList(raw) {
   const s = String(raw || '').trim().toLowerCase();
+  if (/对标|benchmark|复利|拆解/.test(s)) return '对标';
   if (/both|双|赞\+藏|藏\+赞|赞藏|收藏\+喜爱|喜爱\+收藏/.test(s)) return '赞+藏';
   if (/博主|creator|follow|关注/.test(s)) return '关注博主';
   if (/like|赞|点赞|喜爱|红心|喜欢/.test(s)) return '喜爱';
   return '收藏';
+}
+
+export function normalizeDeconstruct(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const hookType = String(raw.hook_type || '').trim().slice(0, 32);
+  const hookLine = String(raw.hook_line || '').trim().slice(0, 220);
+  const hookWhy = String(raw.hook_why || '').trim().slice(0, 320);
+  const pacingSegments = Array.isArray(raw.pacing_segments)
+    ? raw.pacing_segments
+        .filter((s) => s && typeof s === 'object')
+        .map((s) => ({
+          phase: String(s.phase || '段落').trim().slice(0, 24),
+          start: String(s.start || '00:00').trim().slice(0, 12),
+          end: String(s.end || '').trim().slice(0, 12),
+          summary: String(s.summary || '').trim().slice(0, 180),
+          color: ['rose', 'amber', 'blue', 'violet', 'emerald', 'cyan'].includes(String(s.color || ''))
+            ? String(s.color)
+            : 'blue',
+        }))
+        .slice(0, 10)
+    : [];
+  const viralDrivers = Array.isArray(raw.viral_drivers)
+    ? raw.viral_drivers.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
+    : [];
+  const commentTopics = Array.isArray(raw.comment_topics)
+    ? raw.comment_topics.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
+    : [];
+  const remixSkeleton = String(raw.remix_skeleton || '').trim().slice(0, 2000);
+  const storyboard = Array.isArray(raw.storyboard)
+    ? raw.storyboard
+        .filter((s) => s && typeof s === 'object')
+        .map((s) => ({
+          time: String(s.time || '').trim().slice(0, 20),
+          shot: String(s.shot || '').trim().slice(0, 40),
+          visual: String(s.visual || '').trim().slice(0, 240),
+          script: String(s.script || '').trim().slice(0, 320),
+          sfx: String(s.sfx || '').trim().slice(0, 120),
+        }))
+        .slice(0, 16)
+    : [];
+  const hasAny =
+    Boolean(hookType || hookLine || hookWhy || remixSkeleton) ||
+    pacingSegments.length > 0 ||
+    viralDrivers.length > 0 ||
+    commentTopics.length > 0 ||
+    storyboard.length > 0;
+  if (!hasAny) return null;
+  return {
+    hook_type: hookType,
+    hook_line: hookLine,
+    hook_why: hookWhy,
+    pacing_segments: pacingSegments,
+    viral_drivers: viralDrivers,
+    comment_topics: commentTopics,
+    remix_skeleton: remixSkeleton,
+    storyboard,
+    deconstructed_at: String(raw.deconstructed_at || new Date().toISOString()),
+  };
 }
 
 export function mergeSourceList(oldVal, newVal) {
@@ -357,6 +435,7 @@ function normalizeRecord(rawObj, rawText = '') {
     if (platform === 'douyin') url = `https://www.douyin.com/video/${explicitVid}`;
     else if (platform === 'bilibili') url = `https://www.bilibili.com/video/${explicitVid}`;
     else if (platform === 'xiaohongshu') url = `https://www.xiaohongshu.com/explore/${explicitVid}`;
+    else if (platform === 'kuaishou') url = `https://www.kuaishou.com/short-video/${explicitVid}`;
     else if (platform === 'youtube') url = `https://www.youtube.com/watch?v=${explicitVid}`;
   }
 
@@ -375,6 +454,16 @@ function normalizeRecord(rawObj, rawText = '') {
   const commentHighlights = cleanPlaceholder(rawObj.comment_highlights || rawObj['评论区精华'] || rawObj['热评总结'] || '');
   const comments = normalizeComments(rawObj.comments || rawObj.top_comments);
   const creatorZone = Boolean(rawObj.creator_zone);
+  const workspaceScope = rawObj.workspace_scope === 'benchmark' ? 'benchmark' : 'vault';
+  const deconstructObj = normalizeDeconstruct(rawObj.deconstruct || rawObj.deconstruct_json);
+  const rawDeconstructStatus = String(rawObj.deconstruct_status || '').trim();
+  const deconstructStatus = ['none', 'queued_next', 'queued_now', 'running', 'done'].includes(rawDeconstructStatus)
+    ? rawDeconstructStatus
+    : deconstructObj
+      ? 'done'
+      : 'none';
+  const benchmarkNote = cleanPlaceholder(rawObj.benchmark_note || '');
+  const benchmarkNiche = cleanPlaceholder(rawObj.benchmark_niche || '');
   const extraNotes = cleanPlaceholder(rawObj.extra_notes || rawObj.notes || rawObj['补充说明'] || rawObj['避坑']);
   const transcript = cleanPlaceholder(rawObj.transcript || rawObj.verbatim || rawObj['逐字稿'] || rawObj['全文转写']);
   const keyframes = normalizeKeyframes(rawObj.keyframes || rawObj.frames);
@@ -446,7 +535,12 @@ function normalizeRecord(rawObj, rawText = '') {
     plain_explainer: plainExplainer,
     comment_highlights: commentHighlights,
     comments,
-    creator_zone: creatorZone,
+    creator_zone: workspaceScope === 'benchmark' ? false : creatorZone,
+    workspace_scope: workspaceScope,
+    deconstruct_status: deconstructStatus,
+    deconstruct: deconstructObj,
+    benchmark_note: benchmarkNote,
+    benchmark_niche: benchmarkNiche,
     extra_notes: extraNotes,
     transcript,
     raw_text: (rawText || JSON.stringify(rawObj, null, 2)).trim(),

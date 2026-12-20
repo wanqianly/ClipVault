@@ -125,12 +125,23 @@ export function getCategoryMonogram(category?: string): string {
   return name.slice(0, 2).toUpperCase();
 }
 
-export const PLATFORM_META: Record<string, { label: string; short: string }> = {
-  douyin: { label: '抖音', short: '抖音' },
-  bilibili: { label: '哔哩哔哩', short: 'B站' },
-  xiaohongshu: { label: '小红书', short: '小红书' },
-  youtube: { label: 'YouTube', short: 'YT' },
-  other: { label: '其他', short: '其他' },
+export const PLATFORM_META: Record<string, { label: string; short: string; tone?: string }> = {
+  douyin: { label: '抖音', short: '抖音', tone: '#111827' },
+  channels: { label: '微信视频号', short: '视频号', tone: '#07C160' },
+  bilibili: { label: '哔哩哔哩', short: 'B站', tone: '#FB7299' },
+  xiaohongshu: { label: '小红书', short: '小红书', tone: '#FF2442' },
+  kuaishou: { label: '快手', short: '快手', tone: '#FF4906' },
+  youtube: { label: 'YouTube', short: 'YT', tone: '#EF4444' },
+  other: { label: '其他', short: '其他', tone: '#64748B' },
+};
+
+export const HOOK_TYPE_META: Record<string, { label: string; color: string; bg: string }> = {
+  痛点直击: { label: '痛点直击', color: '#E11D48', bg: 'rgba(225,29,72,0.12)' },
+  反常识: { label: '反常识', color: '#7C3AED', bg: 'rgba(124,58,237,0.12)' },
+  数据冲击: { label: '数据冲击', color: '#0284C7', bg: 'rgba(2,132,199,0.12)' },
+  悬念冲突: { label: '悬念冲突', color: '#D97706', bg: 'rgba(217,119,6,0.12)' },
+  成果前置: { label: '成果前置', color: '#059669', bg: 'rgba(5,150,105,0.12)' },
+  场景共鸣: { label: '场景共鸣', color: '#4F46E5', bg: 'rgba(79,70,229,0.12)' },
 };
 
 export const STATUS_LABELS: Record<string, string> = {
@@ -166,6 +177,7 @@ export function safeMediaSrc(raw?: string): string {
   if (
     raw.startsWith('/api/media/') ||
     raw.startsWith('/api/demo-assets/') ||
+    raw.startsWith('/api/distillery-assets/') ||
     raw.startsWith('data:image/svg+xml;base64,')
   ) {
     return raw;

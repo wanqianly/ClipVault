@@ -5,10 +5,13 @@ import {
   Clock,
   Eye,
   EyeOff,
+  Flame,
+  Gem,
   Inbox,
   Layers,
   Link2,
   Pin,
+  Scissors,
   Settings,
   Sparkles,
   Star,
@@ -29,9 +32,12 @@ interface SidebarProps {
   onThemeChange: (t: ThemeId) => void;
   onUpdateFilters: (patch: Partial<FilterState>) => void;
   onOpenCreatorZone: (creatorId?: number | null) => void;
+  onOpenCompoundStudio: () => void;
+  onOpenDistillery: (noteId?: number | null) => void;
+  onOpenAiEditing?: () => void;
   onFollowAuthor: (authorName: string) => void;
   onOpenPlatformHub: () => void;
-  onOpenSettings: (tab?: 'appearance' | 'storage' | 'guide' | 'memory' | 'about') => void;
+  onOpenSettings: (tab?: 'appearance' | 'platforms' | 'storage' | 'guide' | 'memory' | 'about') => void;
   onClearDemo: () => void;
   viewingFocus?: ViewingFocusState;
   onToggleSnoozeCategory?: (cat: string) => void;
@@ -49,6 +55,9 @@ export function Sidebar({
   onThemeChange,
   onUpdateFilters,
   onOpenCreatorZone,
+  onOpenCompoundStudio,
+  onOpenDistillery,
+  onOpenAiEditing,
   onFollowAuthor,
   onOpenPlatformHub,
   onOpenSettings,
@@ -96,8 +105,11 @@ export function Sidebar({
   const allPlatforms = [
     { id: 'all', label: '全部平台', count: c.all },
     { id: 'douyin', label: PLATFORM_META.douyin.label, count: stats?.platforms?.douyin ?? 0 },
+    { id: 'channels', label: PLATFORM_META.channels.short, count: stats?.platforms?.channels ?? 0 },
     { id: 'bilibili', label: PLATFORM_META.bilibili.short, count: stats?.platforms?.bilibili ?? 0 },
     { id: 'xiaohongshu', label: PLATFORM_META.xiaohongshu.label, count: stats?.platforms?.xiaohongshu ?? 0 },
+    { id: 'kuaishou', label: PLATFORM_META.kuaishou.label, count: stats?.platforms?.kuaishou ?? 0 },
+    { id: 'youtube', label: PLATFORM_META.youtube.short, count: stats?.platforms?.youtube ?? 0 },
   ];
   const nonZeroPlatformsCount = allPlatforms.slice(1).filter((p) => p.count > 0).length;
   const showPlatformsSection = sidebarMode === 'all' || nonZeroPlatformsCount > 1 || filters.platform !== 'all';
@@ -197,6 +209,93 @@ export function Sidebar({
             )}
           </div>
         </motion.button>
+
+        {/* v3.0 Compound Video Studio Entry (Strictly Isolated Benchmark & Deconstruct Domain) */}
+        <motion.button
+          type="button"
+          data-tour="compound-studio"
+          whileHover={{ y: -2, scale: 1.015 }}
+          whileTap={{ scale: 0.965 }}
+          transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+          onClick={onOpenCompoundStudio}
+          className="group w-full p-2.5 rounded-[12px] border border-amber-500/35 bg-gradient-to-br from-amber-500/12 via-fuchsia-500/8 to-[var(--cv-surface)] hover:border-amber-500 text-left transition-colors cursor-pointer shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--cv-ink)]">
+              <Flame className="w-3.5 h-3.5 text-amber-500" />
+              <span>复利视频工作站</span>
+            </span>
+            <span className="inline-flex items-center gap-1 font-mono-num text-[10.5px] px-1.5 py-0.5 rounded-full bg-amber-500 text-white font-semibold">
+              {(stats?.compound_stats?.queued_now_count ?? 0) > 0 && (
+                <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+              )}
+              <span>{stats?.compound_stats?.videos_count ?? 0}</span>
+            </span>
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--cv-ink-2)] truncate">
+              {(stats?.compound_stats?.creators_count ?? 0) > 0 || (stats?.compound_stats?.videos_count ?? 0) > 0
+                ? `对标 ${stats?.compound_stats?.creators_count ?? 0} 位 · 已拆 ${stats?.compound_stats?.deconstructed_count ?? 0} 条`
+                : '对标博主 · 一键拆解复刻'}
+            </span>
+            <span className="text-[10px] font-medium text-amber-700 dark:text-amber-300 shrink-0">独立域</span>
+          </div>
+        </motion.button>
+
+        {/* Personal Knowledge Distillery Entry (Permanent User-Owned Notes Pool — Survives Video Deletion!) */}
+        <motion.button
+          type="button"
+          data-tour="distillery-pool"
+          whileHover={{ y: -2, scale: 1.015 }}
+          whileTap={{ scale: 0.965 }}
+          transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+          onClick={() => onOpenDistillery(null)}
+          className="group w-full p-2.5 rounded-[12px] border border-emerald-500/35 bg-gradient-to-br from-emerald-500/12 via-cyan-500/8 to-[var(--cv-surface)] hover:border-emerald-500 text-left transition-colors cursor-pointer shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--cv-ink)]">
+              <Gem className="w-3.5 h-3.5 text-emerald-500" />
+              <span>个人沉淀池</span>
+            </span>
+            <span className="font-mono-num text-[10.5px] px-1.5 py-0.5 rounded-full bg-emerald-600 text-white font-semibold">
+              {stats?.distillery_stats?.total_notes ?? 0}
+            </span>
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--cv-ink-2)] truncate">
+              {(stats?.distillery_stats?.total_notes ?? 0) > 0
+                ? `已沉淀 ${stats?.distillery_stats?.distilled_count ?? 0} 篇 · 删视频不丢`
+                : '个人笔记精华 · 删视频不丢'}
+            </span>
+            <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300 shrink-0">永久资产</span>
+          </div>
+        </motion.button>
+
+        {/* Open AI Editing Tools Hub Entry (Doubao/Codex, AduDirector, Remotion/FFmpeg, etc.) */}
+        {onOpenAiEditing && (
+          <motion.button
+            type="button"
+            data-tour="ai-editing-entry"
+            whileHover={{ y: -1.5, scale: 1.01 }}
+            whileTap={{ scale: 0.97 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+            onClick={onOpenAiEditing}
+            className="group w-full px-2.5 py-2 rounded-[11px] border border-violet-500/35 bg-gradient-to-r from-violet-500/10 via-fuchsia-500/6 to-[var(--cv-surface)] hover:border-violet-500 text-left transition-colors cursor-pointer shadow-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--cv-ink)]">
+                <Scissors className="w-3.5 h-3.5 text-violet-500" />
+                <span>接入 AI 剪辑工具</span>
+              </span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 font-semibold shrink-0">
+                一键发 Agent
+              </span>
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-[var(--cv-ink-muted)] truncate">
+              推荐豆包/Codex 剪辑 · 阿杜导演等
+            </div>
+          </motion.button>
+        )}
 
         {/* Same-Spot Density Toggle: 平常（精简聚焦） / 全部（完整展开） */}
         <div
@@ -562,7 +661,7 @@ export function Sidebar({
           data-tour="agent-setup"
           onClick={() =>
             onOpenSettings(
-              storage?.over_limit || (storage?.crossed_threshold_gb || 0) > 0
+              storage?.over_limit
                 ? 'storage'
                 : hasUpdate
                   ? 'about'
@@ -589,7 +688,7 @@ export function Sidebar({
                 ? 'GitHub 发现新版本，点击查看更新'
                 : storage
                   ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G`
-                  : 'ClipVault v2.6.1'
+                  : 'ClipVault v3.1.0'
             }
             className={cn(
               'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
@@ -602,7 +701,7 @@ export function Sidebar({
                     : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
             )}
           >
-            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.6'}
+            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v3.1'}
           </span>
         </button>
       </footer>

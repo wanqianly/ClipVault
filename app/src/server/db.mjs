@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP } from './parser.mjs';
+import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP, normalizeDeconstruct } from './parser.mjs';
 import { buildShowcaseDemoItems } from './demo-showcase.mjs';
 
 export const DEFAULT_CONFIG = {
@@ -180,12 +180,49 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS compound_tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      target_type TEXT NOT NULL,
+      target_id INTEGER DEFAULT 0,
+      video_key TEXT DEFAULT '',
+      platform TEXT DEFAULT 'douyin',
+      title TEXT DEFAULT '',
+      url TEXT DEFAULT '',
+      author TEXT DEFAULT '',
+      mode TEXT NOT NULL DEFAULT 'next',
+      status TEXT NOT NULL DEFAULT 'pending',
+      progress_text TEXT DEFAULT '',
+      result_summary TEXT DEFAULT '',
+      error_detail TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS distilled_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT DEFAULT '',
+      content_md TEXT DEFAULT '',
+      category TEXT DEFAULT '知识沉淀',
+      tags_json TEXT DEFAULT '[]',
+      maturity TEXT DEFAULT 'distilled',
+      pinned INTEGER DEFAULT 0,
+      source_videos_json TEXT DEFAULT '[]',
+      saved_frames_json TEXT DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_videos_platform ON videos(platform);
     CREATE INDEX IF NOT EXISTS idx_videos_collected ON videos(collected_at DESC);
     CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category);
     CREATE INDEX IF NOT EXISTS idx_user_state_status ON user_state(status);
     CREATE INDEX IF NOT EXISTS idx_cold_archive_platform ON cold_archive(platform);
     CREATE INDEX IF NOT EXISTS idx_creators_platform_nick ON followed_creators(platform, nickname);
+    CREATE INDEX IF NOT EXISTS idx_compound_tasks_status ON compound_tasks(status, mode);
+    CREATE INDEX IF NOT EXISTS idx_distilled_notes_updated ON distilled_notes(pinned DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_distilled_notes_category ON distilled_notes(category);
   `);
 
   // Safe migrations for existing ClipVault DBs
@@ -205,13 +242,27 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     ['comments_json', "TEXT DEFAULT '[]'"],
     ['comment_highlights', "TEXT DEFAULT ''"],
     ['creator_zone', 'INTEGER DEFAULT 0'],
+    ['workspace_scope', "TEXT DEFAULT 'vault'"],
+    ['deconstruct_status', "TEXT DEFAULT 'none'"],
+    ['deconstruct_json', "TEXT DEFAULT '{}'"],
+    ['benchmark_note', "TEXT DEFAULT ''"],
+    ['benchmark_niche', "TEXT DEFAULT ''"],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_videos_workspace_scope ON videos(workspace_scope);');
+
   const creatorCols = new Set(db.prepare('PRAGMA table_info(followed_creators)').all().map((c) => c.name));
-  if (!creatorCols.has('history_days')) {
-    db.exec('ALTER TABLE followed_creators ADD COLUMN history_days INTEGER DEFAULT 365;');
+  const creatorMigrations = [
+    ['history_days', 'INTEGER DEFAULT 365'],
+    ['role', "TEXT DEFAULT 'follow'"],
+    ['niche', "TEXT DEFAULT ''"],
+    ['benchmark_schedule', "TEXT DEFAULT 'next'"],
+    ['benchmark_note', "TEXT DEFAULT ''"],
+  ];
+  for (const [col, def] of creatorMigrations) {
+    if (!creatorCols.has(col)) db.exec(`ALTER TABLE followed_creators ADD COLUMN ${col} ${def};`);
   }
 
   const nowInit = new Date().toISOString();
@@ -220,8 +271,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     VALUES (?, ?, 0, '', '0 23 * * *', 1, ?)
   `);
   seedPlat.run('douyin', '抖音', nowInit);
+  seedPlat.run('channels', '微信视频号', nowInit);
   seedPlat.run('bilibili', '哔哩哔哩 B站', nowInit);
   seedPlat.run('xiaohongshu', '小红书', nowInit);
+  seedPlat.run('kuaishou', '快手', nowInit);
+  seedPlat.run('youtube', 'YouTube 油管', nowInit);
 
   function safeJsonParse(str, fallback) {
     try {
@@ -243,6 +297,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   const dataDir = path.dirname(dbPath);
   const styleMemoryMirrorPath = path.join(dataDir, 'style_memory.json');
   const catalogIndexPath = path.join(dataDir, 'catalog_index.md');
+  const distilleryDir = path.join(dataDir, 'distillery');
+  const distilleryAssetsDir = path.join(distilleryDir, 'assets');
+  fs.mkdirSync(distilleryAssetsDir, { recursive: true });
 
   function writeStyleMemoryMirror(mem) {
     try {
@@ -301,20 +358,22 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     try {
       const all = db.prepare(selectJoinedBase).all().map(hydrateRow)
         .filter((it) => !it.is_demo && it.status !== 'trash');
+      const vaultItems = all.filter((it) => it.workspace_scope !== 'benchmark');
+      const benchItems = all.filter((it) => it.workspace_scope === 'benchmark');
       const byCat = new Map();
-      for (const it of all) {
+      for (const it of vaultItems) {
         if (!byCat.has(it.category)) byCat.set(it.category, []);
         byCat.get(it.category).push(it);
       }
       const lines = [
         '# ClipVault 本地视频知识目录索引（自动维护）',
         '',
-        `> 更新时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })} ｜ 有效收藏：${all.length} 条`,
-        '> **给 AI Agent 的检索说明**：先扫下方目录定位目标视频 `ID`，再通过 `ClipVault MCP` 的 `clipvault_get_video(id)` 或命令行 `node src/server/search-cli.mjs get <ID>` 读取完整步骤、避坑、关键帧与逐字稿。',
+        `> 更新时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })} ｜ 普通知识库：${vaultItems.length} 条 ｜ 复利视频工作站（严格隔离）：${benchItems.length} 条`,
+        '> **给 AI Agent 的检索说明**：先扫下方目录定位目标视频 `ID`，再通过 `ClipVault MCP` 的 `clipvault_get_video(id)` 或命令行 `node src/server/search-cli.mjs get <ID>` 读取完整步骤、避坑、关键帧与逐字稿。对标视频仅属于「复利视频工作站」，严禁混入普通知识库。',
         '',
       ];
-      if (!all.length) {
-        lines.push('_当前知识库为空，等待首批视频穿透入库。_', '');
+      if (!vaultItems.length) {
+        lines.push('_当前普通知识库为空，等待首批视频穿透入库。_', '');
       } else {
         for (const [cat, list] of byCat.entries()) {
           list.sort((a, b) => (b.collected_at || '').localeCompare(a.collected_at || '') || b.id - a.id);
@@ -322,11 +381,19 @@ export function createDatabase(dbPath, configMirrorPath = '') {
           for (const it of list) {
             const tools = it.resources.length ? ` ｜ 工具：${it.resources.slice(0, 3).join('、')}` : '';
             const tags = it.tags.length ? ` ｜ #${it.tags.slice(0, 3).join(' #')}` : '';
-            lines.push(`- **[ID:${it.id}] ${it.title}**（${it.penetration_level} · ${it.content_type} · @${it.author || '未知'} · ${it.collected_at}）`);
+            lines.push(`- **[ID:${it.id}] ${it.title}**（${it.platform} · ${it.penetration_level} · ${it.content_type} · @${it.author || '未知'} · ${it.collected_at}）`);
             if (it.tldr) lines.push(`  - 钩子：${it.tldr}${tools}${tags}`);
           }
           lines.push('');
         }
+      }
+      if (benchItems.length > 0) {
+        lines.push('---', '', `## 复利视频工作站 · 对标拆解库（${benchItems.length} 条 · 独立隔离）`, '');
+        for (const it of benchItems) {
+          const hookInfo = it.deconstruct?.hook_type ? ` ｜ 钩子[${it.deconstruct.hook_type}]：${it.deconstruct.hook_line || ''}` : '';
+          lines.push(`- **[ID:${it.id}] ${it.title}**（${it.platform} · @${it.author || '未知'} · 状态:${it.deconstruct_status}${hookInfo}）`);
+        }
+        lines.push('');
       }
       fs.mkdirSync(dataDir, { recursive: true });
       fs.writeFileSync(catalogIndexPath, lines.join('\n'), 'utf8');
@@ -462,7 +529,15 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       plain_explainer: row.plain_explainer || '',
       comment_highlights: row.comment_highlights || '',
       comments: safeJsonParse(row.comments_json, []),
-      creator_zone: Boolean(row.creator_zone),
+      creator_zone: row.workspace_scope === 'benchmark' ? false : Boolean(row.creator_zone),
+      workspace_scope: row.workspace_scope === 'benchmark' ? 'benchmark' : 'vault',
+      deconstruct_status: row.deconstruct_status || 'none',
+      deconstruct: (() => {
+        const parsed = safeJsonParse(row.deconstruct_json, null);
+        return parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0 ? parsed : null;
+      })(),
+      benchmark_note: row.benchmark_note || '',
+      benchmark_niche: row.benchmark_niche || '',
       extra_notes: row.extra_notes || '',
       transcript: row.transcript || '',
       raw_text: row.raw_text || '',
@@ -538,22 +613,33 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     let skipped = 0;
     const touchedIds = [];
 
+    const benchCreatorRows = db.prepare("SELECT platform, sec_uid, nickname FROM followed_creators WHERE role = 'benchmark'").all();
+    const benchSecSet = new Set(benchCreatorRows.map((c) => `${c.platform}:${String(c.sec_uid || '').trim()}`).filter((k) => !k.endsWith(':')));
+    const benchNickSet = new Set(benchCreatorRows.map((c) => `${c.platform}:${String(c.nickname || '').trim().toLowerCase()}`).filter((k) => !k.endsWith(':')));
+    const isBenchAuthor = (plat, secUid, nick) =>
+      (secUid && benchSecSet.has(`${plat}:${String(secUid).trim()}`)) ||
+      (nick && benchNickSet.has(`${plat}:${String(nick).trim().toLowerCase()}`));
+
     const findStmt = db.prepare('SELECT * FROM videos WHERE video_key = ?');
     const insStmt = db.prepare(`
       INSERT INTO videos (
         video_key, platform, title, url, author, author_sec_uid, author_avatar, published_at, collected_at, duration, cover_url, local_video_path,
         source_list, digg_count, comment_count, category, content_type, tags_json, rating, ad_flag,
         penetration_level, penetration_note, value_score, keyframes_json, contact_sheet_path,
-        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, comment_highlights, comments_json, creator_zone, extra_notes, transcript, raw_text,
+        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, comment_highlights, comments_json, creator_zone,
+        workspace_scope, deconstruct_status, deconstruct_json, benchmark_note, benchmark_niche,
+        extra_notes, transcript, raw_text,
         is_demo, source, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const updStmt = db.prepare(`
       UPDATE videos SET
         platform = ?, title = ?, url = ?, author = ?, author_sec_uid = ?, author_avatar = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?,
         source_list = ?, digg_count = ?, comment_count = ?, category = ?, content_type = ?, tags_json = ?, rating = ?, ad_flag = ?,
         penetration_level = ?, penetration_note = ?, value_score = ?, keyframes_json = ?, contact_sheet_path = ?,
-        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?, extra_notes = ?, transcript = ?, raw_text = ?,
+        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?,
+        workspace_scope = ?, deconstruct_status = ?, deconstruct_json = ?, benchmark_note = ?, benchmark_niche = ?,
+        extra_notes = ?, transcript = ?, raw_text = ?,
         is_demo = ?, source = ?, updated_at = ?
       WHERE video_key = ?
     `);
@@ -587,14 +673,28 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         const kfJson = JSON.stringify(item.keyframes || []);
         const cmtJson = JSON.stringify(item.comments || []);
 
+        const plat = item.platform || 'douyin';
+        const incomingDeconstruct = item.deconstruct ? normalizeDeconstruct(item.deconstruct) : null;
+        const incomingDeconstructJson = incomingDeconstruct ? JSON.stringify(incomingDeconstruct) : '{}';
+        const autoBench = !isDemo && (item.workspace_scope === 'benchmark' || isBenchAuthor(plat, item.author_sec_uid, item.author));
+
         if (!ex) {
+          const scopeVal = autoBench ? 'benchmark' : 'vault';
+          const decStatus = incomingDeconstruct
+            ? 'done'
+            : (['none', 'queued_next', 'queued_now', 'running', 'done'].includes(item.deconstruct_status)
+                ? item.deconstruct_status
+                : (scopeVal === 'benchmark' ? 'queued_next' : 'none'));
           const info = insStmt.run(
-            item.video_key, item.platform || 'douyin', item.title, item.url || '', item.author || '', item.author_sec_uid || '', item.author_avatar || '',
+            item.video_key, plat, item.title, item.url || '', item.author || '', item.author_sec_uid || '', item.author_avatar || '',
             item.published_at || '', item.collected_at || getBeijingDateString(), item.duration || '', item.cover_url || '', item.local_video_path || '',
-            item.source_list || '收藏', Number(item.digg_count || 0), Number(item.comment_count || 0),
+            item.source_list || (scopeVal === 'benchmark' ? '对标' : '收藏'), Number(item.digg_count || 0), Number(item.comment_count || 0),
             item.category || '未分类', item.content_type || '想法观点', tagsJson, Number(item.rating || 0), item.ad_flag || '无',
             item.penetration_level || 'L1', item.penetration_note || '', Number(item.value_score || 0), kfJson, item.contact_sheet_path || '',
-            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', item.comment_highlights || '', cmtJson, item.creator_zone ? 1 : 0, item.extra_notes || '', item.transcript || '', item.raw_text || '',
+            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', item.comment_highlights || '', cmtJson,
+            scopeVal === 'benchmark' ? 0 : (item.creator_zone ? 1 : 0),
+            scopeVal, decStatus, incomingDeconstructJson, item.benchmark_note || '', item.benchmark_niche || '',
+            item.extra_notes || '', item.transcript || '', item.raw_text || '',
             isDemo ? 1 : 0, source, now, now
           );
           ensureStateStmt.run(item.video_key, now);
@@ -606,8 +706,20 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             ? (item.penetration_level || ex.penetration_level || 'L1')
             : ex.penetration_level;
           const keepEdits = Boolean(ex.user_edited);
+          // HARD DOMAIN ISOLATION INVARIANT:
+          // Never allow incremental sync to pull an existing benchmark video back into the normal vault!
+          const nextScope =
+            item._explicit_scope === 'vault'
+              ? 'vault'
+              : (ex.workspace_scope === 'benchmark' || autoBench ? 'benchmark' : 'vault');
+          const nextDeconstructJson = incomingDeconstruct ? incomingDeconstructJson : (ex.deconstruct_json || '{}');
+          const nextDeconstructStatus = incomingDeconstruct
+            ? 'done'
+            : (item.deconstruct_status && item.deconstruct_status !== 'none'
+                ? item.deconstruct_status
+                : (ex.deconstruct_status || 'none'));
           const next = {
-            platform: item.platform || ex.platform || 'douyin',
+            platform: plat || ex.platform || 'douyin',
             title: keepEdits ? ex.title : (item.title || ex.title),
             url: item.url || ex.url,
             author: item.author || ex.author,
@@ -639,7 +751,12 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             plain_explainer: keepEdits ? (ex.plain_explainer || '') : (item.plain_explainer || ex.plain_explainer || ''),
             comment_highlights: keepEdits ? (ex.comment_highlights || '') : (item.comment_highlights || ex.comment_highlights || ''),
             comments_json: item.comments?.length ? cmtJson : (ex.comments_json || '[]'),
-            creator_zone: (item.creator_zone || ex.creator_zone) ? 1 : 0,
+            creator_zone: nextScope === 'benchmark' ? 0 : ((item.creator_zone || ex.creator_zone) ? 1 : 0),
+            workspace_scope: nextScope,
+            deconstruct_status: nextDeconstructStatus,
+            deconstruct_json: nextDeconstructJson,
+            benchmark_note: item.benchmark_note || ex.benchmark_note || '',
+            benchmark_niche: item.benchmark_niche || ex.benchmark_niche || '',
             extra_notes: keepEdits ? ex.extra_notes : (item.extra_notes || ex.extra_notes),
             transcript: item.transcript || ex.transcript || '',
             raw_text: item.raw_text || ex.raw_text,
@@ -658,6 +775,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             next.comment_highlights === (ex.comment_highlights || '') &&
             next.comments_json === (ex.comments_json || '[]') &&
             next.creator_zone === Number(ex.creator_zone || 0) &&
+            next.workspace_scope === (ex.workspace_scope || 'vault') &&
+            next.deconstruct_status === (ex.deconstruct_status || 'none') &&
+            next.deconstruct_json === (ex.deconstruct_json || '{}') &&
             next.penetration_level === ex.penetration_level &&
             next.keyframes_json === (ex.keyframes_json || '[]') &&
             next.key_points_json === ex.key_points_json &&
@@ -672,7 +792,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
               next.platform, next.title, next.url, next.author, next.author_sec_uid, next.author_avatar, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path,
               next.source_list, next.digg_count, next.comment_count, next.category, next.content_type, next.tags_json, next.rating, next.ad_flag,
               next.penetration_level, next.penetration_note, next.value_score, next.keyframes_json, next.contact_sheet_path,
-              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.comment_highlights, next.comments_json, next.creator_zone, next.extra_notes, next.transcript, next.raw_text,
+              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.comment_highlights, next.comments_json, next.creator_zone,
+              next.workspace_scope, next.deconstruct_status, next.deconstruct_json, next.benchmark_note, next.benchmark_niche,
+              next.extra_notes, next.transcript, next.raw_text,
               next.is_demo, source, now, item.video_key
             );
             updated += 1;
@@ -739,7 +861,14 @@ export function createDatabase(dbPath, configMirrorPath = '') {
 
   function listItems(filters = {}) {
     const rows = db.prepare(selectJoinedBase).all();
-    let items = rows.map(hydrateRow);
+    const allHydrated = rows.map(hydrateRow);
+    const scope = String(filters.workspace_scope || 'vault').trim().toLowerCase();
+    let items =
+      scope === 'all'
+        ? allHydrated
+        : scope === 'benchmark'
+          ? allHydrated.filter((it) => it.workspace_scope === 'benchmark')
+          : allHydrated.filter((it) => it.workspace_scope !== 'benchmark');
 
     const today = getBeijingDateString();
     const d7 = getBeijingDateString(new Date(Date.now() - 6 * 86400_000));
@@ -749,6 +878,16 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     if (status === 'all') items = items.filter((it) => it.status !== 'trash');
     else if (status === 'starred') items = items.filter((it) => it.starred && it.status !== 'trash');
     else if (status !== 'all_inc_trash') items = items.filter((it) => it.status === status);
+
+    if (filters.deconstruct_status && filters.deconstruct_status !== 'all') {
+      items = items.filter((it) => it.deconstruct_status === filters.deconstruct_status);
+    }
+    if (filters.hook_type && filters.hook_type !== 'all') {
+      items = items.filter((it) => (it.deconstruct?.hook_type || '') === filters.hook_type);
+    }
+    if (filters.benchmark_niche && filters.benchmark_niche !== 'all') {
+      items = items.filter((it) => (it.benchmark_niche || '') === filters.benchmark_niche);
+    }
 
     if (filters.platform && filters.platform !== 'all') items = items.filter((it) => it.platform === filters.platform);
     if (filters.source_list && filters.source_list !== 'all') {
@@ -867,7 +1006,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       return (b.collected_at || '').localeCompare(a.collected_at || '') || b.id - a.id;
     });
 
-    const activeAll = rows.map(hydrateRow).filter((r) => r.status !== 'trash');
+    const activeAll = allHydrated.filter(
+      (r) =>
+        r.status !== 'trash' &&
+        (scope === 'all' ? true : scope === 'benchmark' ? r.workspace_scope === 'benchmark' : r.workspace_scope !== 'benchmark')
+    );
     for (const item of items) {
       const related = [];
       for (const other of activeAll) {
@@ -1019,6 +1162,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     if (!existing) return false;
     const ok = db.prepare('DELETE FROM videos WHERE id = ?').run(Number(id)).changes > 0;
     if (ok) {
+      // NEVER cascade-delete user's personal distilled notes! Mark their source video entry as released.
+      try {
+        markSourceVideoReleasedInNotes(Number(id), existing.video_key || '');
+      } catch {}
       // Archive non-demo deleted video key so dismissed spam/ads never resurrect on next incremental sync
       if (!existing.is_demo && existing.video_key) {
         const vidFromKey = String(existing.video_key).includes(':')
@@ -1255,20 +1402,36 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     }));
   }
 
-  function listFollowedCreators() {
-    const creators = db.prepare('SELECT * FROM followed_creators ORDER BY id DESC').all();
-    const allVideos = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash');
+  function listFollowedCreators(role = 'follow') {
+    const targetRole = String(role || 'follow').trim().toLowerCase();
+    const creators =
+      targetRole === 'all'
+        ? db.prepare('SELECT * FROM followed_creators ORDER BY id DESC').all()
+        : targetRole === 'benchmark'
+          ? db.prepare("SELECT * FROM followed_creators WHERE role = 'benchmark' ORDER BY id DESC").all()
+          : db.prepare("SELECT * FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow' ORDER BY id DESC").all();
+    const allVideos = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash' && !v.is_demo);
     return creators.map((c) => {
-      const matched = allVideos.filter((v) =>
+      const cRole = c.role === 'benchmark' ? 'benchmark' : 'follow';
+      const scopedVideos = allVideos.filter((v) =>
+        cRole === 'benchmark' ? v.workspace_scope === 'benchmark' : v.workspace_scope !== 'benchmark'
+      );
+      const matched = scopedVideos.filter((v) =>
         (c.sec_uid && v.author_sec_uid && v.author_sec_uid === c.sec_uid) ||
-        (c.nickname && v.author && v.author.toLowerCase() === c.nickname.toLowerCase())
+        (c.nickname && v.author && v.author.toLowerCase() === c.nickname.toLowerCase() && (!c.platform || v.platform === c.platform))
       );
       matched.sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
       return {
         ...c,
+        role: cRole,
+        niche: c.niche || '',
+        benchmark_schedule: c.benchmark_schedule === 'now' ? 'now' : 'next',
+        benchmark_note: c.benchmark_note || '',
         history_days: Number(c.history_days || 365),
         initial_completed: Boolean(c.initial_completed),
         video_count: matched.length,
+        deconstructed_count: matched.filter((m) => m.deconstruct_status === 'done').length,
+        queued_count: matched.filter((m) => m.deconstruct_status === 'queued_now' || m.deconstruct_status === 'queued_next').length,
         latest_published_at: matched[0]?.published_at || matched[0]?.collected_at || '',
         sample_cover: matched[0]?.cover_url || '',
         avatar_url: c.avatar_url || matched.find((m) => m.author_avatar)?.author_avatar || '',
@@ -1280,7 +1443,23 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const platform = String(input.platform || 'douyin').trim().toLowerCase();
     const secUid = String(input.sec_uid || input.author_sec_uid || '').trim();
     const nickname = String(input.nickname || input.author || '').trim();
-    const profileUrl = String(input.profile_url || (secUid && platform === 'douyin' ? `https://www.douyin.com/user/${secUid}` : '')).trim();
+    const role = input.role === 'benchmark' ? 'benchmark' : 'follow';
+    const niche = String(input.niche || '').trim().slice(0, 48);
+    const benchmarkSchedule = input.benchmark_schedule === 'now' ? 'now' : 'next';
+    const benchmarkNote = String(input.benchmark_note || '').trim().slice(0, 300);
+    const defaultProfile =
+      secUid && platform === 'douyin'
+        ? `https://www.douyin.com/user/${secUid}`
+        : secUid && platform === 'bilibili'
+          ? `https://space.bilibili.com/${secUid}`
+          : secUid && platform === 'xiaohongshu'
+            ? `https://www.xiaohongshu.com/user/profile/${secUid}`
+            : secUid && platform === 'kuaishou'
+              ? `https://www.kuaishou.com/profile/${secUid}`
+              : secUid && platform === 'youtube'
+                ? (secUid.startsWith('@') ? `https://www.youtube.com/${secUid}` : `https://www.youtube.com/channel/${secUid}`)
+                : '';
+    const profileUrl = String(input.profile_url || defaultProfile).trim();
     if (!nickname && !secUid && !profileUrl) return null;
 
     const now = new Date().toISOString();
@@ -1298,21 +1477,25 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     // Backfill sec_uid / avatar from existing videos if missing
     let resolvedSec = secUid || existing?.sec_uid || '';
     let resolvedAvatar = String(input.avatar_url || existing?.avatar_url || '').trim();
-    let resolvedNick = nickname || existing?.nickname || (resolvedSec ? `博主_${resolvedSec.slice(-6)}` : '重点关注博主');
+    let resolvedNick = nickname || existing?.nickname || (resolvedSec ? `博主_${resolvedSec.slice(-6)}` : (role === 'benchmark' ? '对标博主' : '重点关注博主'));
     if ((!resolvedSec || !resolvedAvatar) && resolvedNick) {
-      const sample = db.prepare("SELECT author_sec_uid, author_avatar FROM videos WHERE lower(author) = lower(?) AND (author_sec_uid != '' OR author_avatar != '') LIMIT 1").get(resolvedNick);
+      const sample = db.prepare("SELECT author_sec_uid, author_avatar FROM videos WHERE platform = ? AND lower(author) = lower(?) AND (author_sec_uid != '' OR author_avatar != '') LIMIT 1").get(platform, resolvedNick);
       if (sample) {
         if (!resolvedSec && sample.author_sec_uid) resolvedSec = sample.author_sec_uid;
         if (!resolvedAvatar && sample.author_avatar) resolvedAvatar = sample.author_avatar;
       }
     }
-    const finalProfile = profileUrl || existing?.profile_url || (resolvedSec && platform === 'douyin' ? `https://www.douyin.com/user/${resolvedSec}` : '');
+    const finalProfile = profileUrl || existing?.profile_url || defaultProfile;
+    const finalRole = input.role ? role : (existing?.role === 'benchmark' ? 'benchmark' : 'follow');
+    const migrateExisting = input.migrate_existing_videos !== undefined ? Boolean(input.migrate_existing_videos) : (finalRole === 'benchmark');
+    const defaultQueuedStatus = benchmarkSchedule === 'now' ? 'queued_now' : 'queued_next';
 
+    let targetId = 0;
     if (existing) {
       db.prepare(`
         UPDATE followed_creators
         SET sec_uid = ?, nickname = ?, avatar_url = ?, profile_url = ?, signature = ?, follower_count = ?,
-            initial_top_n = ?, history_days = ?, recent_hours = ?, updated_at = ?
+            initial_top_n = ?, history_days = ?, recent_hours = ?, role = ?, niche = ?, benchmark_schedule = ?, benchmark_note = ?, updated_at = ?
         WHERE id = ?
       `).run(
         resolvedSec,
@@ -1324,47 +1507,88 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         Math.max(1, Math.min(50, Number(input.initial_top_n ?? existing.initial_top_n) || 15)),
         Math.max(30, Math.min(1825, Number(input.history_days ?? existing.history_days) || 365)),
         Math.max(12, Math.min(336, Number(input.recent_hours ?? existing.recent_hours) || 48)),
+        finalRole,
+        niche || existing.niche || '',
+        input.benchmark_schedule ? benchmarkSchedule : (existing.benchmark_schedule || 'next'),
+        input.benchmark_note !== undefined ? benchmarkNote : (existing.benchmark_note || ''),
         now,
         existing.id
       );
-      return listFollowedCreators().find((c) => c.id === existing.id) || null;
+      targetId = existing.id;
+    } else {
+      const info = db.prepare(`
+        INSERT INTO followed_creators (
+          platform, sec_uid, nickname, avatar_url, profile_url, signature, follower_count,
+          initial_top_n, history_days, recent_hours, role, niche, benchmark_schedule, benchmark_note,
+          initial_completed, last_sync_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
+      `).run(
+        platform,
+        resolvedSec,
+        resolvedNick,
+        resolvedAvatar,
+        finalProfile,
+        String(input.signature || '').slice(0, 200),
+        Number(input.follower_count || 0),
+        Math.max(1, Math.min(50, Number(input.initial_top_n) || 15)),
+        Math.max(30, Math.min(1825, Number(input.history_days) || 365)),
+        Math.max(12, Math.min(336, Number(input.recent_hours) || 48)),
+        finalRole,
+        niche,
+        benchmarkSchedule,
+        benchmarkNote,
+        now,
+        now
+      );
+      targetId = Number(info.lastInsertRowid);
     }
 
-    const info = db.prepare(`
-      INSERT INTO followed_creators (
-        platform, sec_uid, nickname, avatar_url, profile_url, signature, follower_count,
-        initial_top_n, history_days, recent_hours, initial_completed, last_sync_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
-    `).run(
-      platform,
-      resolvedSec,
-      resolvedNick,
-      resolvedAvatar,
-      finalProfile,
-      String(input.signature || '').slice(0, 200),
-      Number(input.follower_count || 0),
-      Math.max(1, Math.min(50, Number(input.initial_top_n) || 15)),
-      Math.max(30, Math.min(1825, Number(input.history_days) || 365)),
-      Math.max(12, Math.min(336, Number(input.recent_hours) || 48)),
-      now,
-      now
-    );
-    const newId = Number(info.lastInsertRowid);
-    // Sync creator_zone flag for matching videos of this followed creator
-    if (resolvedSec) {
-      db.prepare('UPDATE videos SET creator_zone = 1 WHERE author_sec_uid = ?').run(resolvedSec);
+    // Enforce strict domain isolation when setting creator role!
+    if (finalRole === 'benchmark') {
+      if (migrateExisting) {
+        if (resolvedSec) {
+          db.prepare(`
+            UPDATE videos
+            SET workspace_scope = 'benchmark', creator_zone = 0,
+                benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
+                deconstruct_status = CASE WHEN deconstruct_status = 'none' THEN ? ELSE deconstruct_status END,
+                updated_at = ?
+            WHERE is_demo = 0 AND platform = ? AND author_sec_uid = ?
+          `).run(niche, niche, defaultQueuedStatus, now, platform, resolvedSec);
+        }
+        if (resolvedNick) {
+          db.prepare(`
+            UPDATE videos
+            SET workspace_scope = 'benchmark', creator_zone = 0,
+                benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
+                deconstruct_status = CASE WHEN deconstruct_status = 'none' THEN ? ELSE deconstruct_status END,
+                updated_at = ?
+            WHERE is_demo = 0 AND platform = ? AND lower(author) = lower(?)
+          `).run(niche, niche, defaultQueuedStatus, now, platform, resolvedNick);
+        }
+      }
+      reconcileCreatorZoneFlags();
+      syncCatalogIndex();
+    } else {
+      // Only mark vault videos for VIP Creator Zone
+      if (resolvedSec) {
+        db.prepare("UPDATE videos SET creator_zone = 1 WHERE workspace_scope != 'benchmark' AND platform = ? AND author_sec_uid = ?").run(platform, resolvedSec);
+      }
+      if (resolvedNick) {
+        db.prepare("UPDATE videos SET creator_zone = 1 WHERE workspace_scope != 'benchmark' AND platform = ? AND lower(author) = lower(?)").run(platform, resolvedNick);
+      }
     }
-    if (resolvedNick) {
-      db.prepare('UPDATE videos SET creator_zone = 1 WHERE lower(author) = lower(?)').run(resolvedNick);
-    }
-    return listFollowedCreators().find((c) => c.id === newId) || null;
+
+    return listFollowedCreators('all').find((c) => c.id === targetId) || null;
   }
 
   function reconcileCreatorZoneFlags() {
-    const activeCreators = db.prepare('SELECT sec_uid, nickname FROM followed_creators').all();
+    const activeCreators = db.prepare("SELECT sec_uid, nickname FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow'").all();
     const secSet = new Set(activeCreators.map((c) => String(c.sec_uid || '').trim()).filter(Boolean));
     const nickSet = new Set(activeCreators.map((c) => String(c.nickname || '').trim().toLowerCase()).filter(Boolean));
-    const flagged = db.prepare('SELECT id, author, author_sec_uid FROM videos WHERE creator_zone = 1').all();
+    // Benchmark videos NEVER belong in Creator Zone
+    db.prepare("UPDATE videos SET creator_zone = 0 WHERE workspace_scope = 'benchmark' AND creator_zone = 1").run();
+    const flagged = db.prepare("SELECT id, author, author_sec_uid FROM videos WHERE creator_zone = 1 AND workspace_scope != 'benchmark'").all();
     const clearStmt = db.prepare('UPDATE videos SET creator_zone = 0 WHERE id = ?');
     for (const row of flagged) {
       const keep =
@@ -1374,12 +1598,294 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     }
   }
 
-  function removeFollowedCreator(id) {
+  function removeFollowedCreator(id, opts = {}) {
+    const existing = db.prepare('SELECT * FROM followed_creators WHERE id = ?').get(Number(id));
+    if (!existing) return false;
     const deleted = db.prepare('DELETE FROM followed_creators WHERE id = ?').run(Number(id)).changes > 0;
     if (deleted) {
+      if (existing.role === 'benchmark' && opts.restoreVideosToVault) {
+        const now = new Date().toISOString();
+        if (existing.sec_uid) {
+          db.prepare("UPDATE videos SET workspace_scope = 'vault', updated_at = ? WHERE platform = ? AND author_sec_uid = ?")
+            .run(now, existing.platform, existing.sec_uid);
+        }
+        if (existing.nickname) {
+          db.prepare("UPDATE videos SET workspace_scope = 'vault', updated_at = ? WHERE platform = ? AND lower(author) = lower(?)")
+            .run(now, existing.platform, existing.nickname);
+        }
+      }
       reconcileCreatorZoneFlags();
+      syncCatalogIndex();
     }
     return deleted;
+  }
+
+  function setVideoWorkspaceScope(ids, scope = 'benchmark', opts = {}) {
+    const idList = (Array.isArray(ids) ? ids : [ids]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!idList.length) return [];
+    const targetScope = scope === 'benchmark' ? 'benchmark' : 'vault';
+    const now = new Date().toISOString();
+    const niche = String(opts.benchmark_niche || '').trim().slice(0, 48);
+    const note = opts.benchmark_note !== undefined ? String(opts.benchmark_note).trim().slice(0, 400) : undefined;
+    const decStatus = ['none', 'queued_next', 'queued_now', 'running', 'done'].includes(String(opts.deconstruct_status || ''))
+      ? String(opts.deconstruct_status)
+      : targetScope === 'benchmark'
+        ? 'queued_next'
+        : 'none';
+
+    const updated = [];
+    for (const id of idList) {
+      const cur = getItemById(id);
+      if (!cur || cur.is_demo) continue;
+      const finalStatus =
+        targetScope === 'benchmark'
+          ? (cur.deconstruct_status === 'done' && !opts.force_requeue ? 'done' : decStatus)
+          : cur.deconstruct_status;
+      db.prepare(`
+        UPDATE videos
+        SET workspace_scope = ?,
+            creator_zone = CASE WHEN ? = 'benchmark' THEN 0 ELSE creator_zone END,
+            deconstruct_status = ?,
+            benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
+            benchmark_note = CASE WHEN ? IS NOT NULL THEN ? ELSE benchmark_note END,
+            updated_at = ?
+        WHERE id = ?
+      `).run(
+        targetScope,
+        targetScope,
+        finalStatus,
+        niche,
+        niche,
+        note !== undefined ? note : null,
+        note !== undefined ? note : '',
+        now,
+        id
+      );
+      const next = getItemById(id);
+      if (next) updated.push(next);
+    }
+    reconcileCreatorZoneFlags();
+    syncCatalogIndex();
+    return updated;
+  }
+
+  function saveVideoDeconstruct(id, deconstructInput, opts = {}) {
+    const cur = getItemById(id);
+    if (!cur) return null;
+    const clean = normalizeDeconstruct(deconstructInput);
+    const now = new Date().toISOString();
+    const status = ['none', 'queued_next', 'queued_now', 'running', 'done'].includes(String(opts.status || ''))
+      ? String(opts.status)
+      : clean
+        ? 'done'
+        : cur.deconstruct_status || 'queued_now';
+    const nextNiche = opts.benchmark_niche !== undefined ? String(opts.benchmark_niche).trim().slice(0, 48) : cur.benchmark_niche;
+    const nextNote = opts.benchmark_note !== undefined ? String(opts.benchmark_note).trim().slice(0, 500) : cur.benchmark_note;
+    db.prepare(`
+      UPDATE videos
+      SET workspace_scope = 'benchmark',
+          creator_zone = 0,
+          deconstruct_status = ?,
+          deconstruct_json = ?,
+          benchmark_niche = ?,
+          benchmark_note = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      status,
+      clean ? JSON.stringify(clean) : (cur.deconstruct ? JSON.stringify(cur.deconstruct) : '{}'),
+      nextNiche,
+      nextNote,
+      now,
+      Number(id)
+    );
+    if (status === 'done') {
+      db.prepare(`
+        UPDATE compound_tasks
+        SET status = 'done', progress_text = '深度爆款拆解完成', result_summary = ?, updated_at = ?
+        WHERE (target_id = ? AND target_type = 'video') OR (video_key != '' AND video_key = ?)
+      `).run(clean?.hook_type ? `${clean.hook_type} · ${clean.hook_line || ''}`.slice(0, 120) : '已完成爆款拆解', now, Number(id), cur.video_key);
+    }
+    syncCatalogIndex();
+    return getItemById(id);
+  }
+
+  function listCompoundTasks(filters = {}) {
+    let rows = db.prepare('SELECT * FROM compound_tasks ORDER BY id DESC LIMIT 120').all();
+    if (filters.status && filters.status !== 'all') {
+      rows = rows.filter((r) => r.status === filters.status);
+    }
+    if (filters.mode && filters.mode !== 'all') {
+      rows = rows.filter((r) => r.mode === filters.mode);
+    }
+    return rows;
+  }
+
+  function enqueueCompoundTask(input = {}) {
+    const now = new Date().toISOString();
+    const targetType = ['creator', 'video', 'url'].includes(String(input.target_type || '')) ? String(input.target_type) : 'video';
+    const mode = input.mode === 'now' ? 'now' : 'next';
+    const targetId = Number(input.target_id || 0);
+    const videoKey = String(input.video_key || '').trim();
+    const platform = String(input.platform || 'douyin').trim().toLowerCase();
+    const title = String(input.title || '').trim().slice(0, 140);
+    const url = String(input.url || '').trim().slice(0, 500);
+    const author = String(input.author || '').trim().slice(0, 64);
+
+    // Avoid duplicate pending/running task for the exact same target
+    let existing = null;
+    if (targetId > 0) {
+      existing = db
+        .prepare("SELECT * FROM compound_tasks WHERE target_type = ? AND target_id = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1")
+        .get(targetType, targetId);
+    } else if (url) {
+      existing = db
+        .prepare("SELECT * FROM compound_tasks WHERE target_type = ? AND url = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1")
+        .get(targetType, url);
+    }
+
+    if (existing) {
+      db.prepare('UPDATE compound_tasks SET mode = ?, progress_text = ?, updated_at = ? WHERE id = ?').run(
+        mode,
+        mode === 'now' ? '已提升为立即拆解优先任务' : '已排入下次穿透一起拆解',
+        now,
+        existing.id
+      );
+      return db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(existing.id);
+    }
+
+    const info = db
+      .prepare(`
+        INSERT INTO compound_tasks (
+          target_type, target_id, video_key, platform, title, url, author,
+          mode, status, progress_text, result_summary, error_detail, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?)
+      `)
+      .run(
+        targetType,
+        targetId,
+        videoKey,
+        platform,
+        title,
+        url,
+        author,
+        mode,
+        mode === 'now' ? '准备立即一键拆解...' : '已排入下次穿透顺便拆解',
+        now,
+        now
+      );
+    return db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(Number(info.lastInsertRowid));
+  }
+
+  function updateCompoundTask(id, patch = {}) {
+    const cur = db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(Number(id));
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    const status = ['pending', 'running', 'done', 'failed'].includes(String(patch.status || '')) ? String(patch.status) : cur.status;
+    const mode = ['now', 'next'].includes(String(patch.mode || '')) ? String(patch.mode) : cur.mode;
+    db.prepare(`
+      UPDATE compound_tasks
+      SET mode = ?, status = ?, progress_text = ?, result_summary = ?, error_detail = ?, target_id = ?, video_key = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      mode,
+      status,
+      patch.progress_text !== undefined ? String(patch.progress_text).slice(0, 200) : cur.progress_text,
+      patch.result_summary !== undefined ? String(patch.result_summary).slice(0, 280) : cur.result_summary,
+      patch.error_detail !== undefined ? String(patch.error_detail).slice(0, 320) : cur.error_detail,
+      patch.target_id !== undefined ? Number(patch.target_id) : cur.target_id,
+      patch.video_key !== undefined ? String(patch.video_key) : cur.video_key,
+      now,
+      Number(id)
+    );
+    return db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(Number(id));
+  }
+
+  function deleteCompoundTask(id) {
+    return db.prepare('DELETE FROM compound_tasks WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  function getCreatorPersona() {
+    const saved = getSetting('creator_persona', {}) || {};
+    return {
+      account_name: String(saved.account_name || ''),
+      niche: String(saved.niche || ''),
+      audience: String(saved.audience || ''),
+      tone: String(saved.tone || ''),
+      signature_cta: String(saved.signature_cta || ''),
+      custom_rules: String(saved.custom_rules || ''),
+    };
+  }
+
+  function saveCreatorPersona(input = {}) {
+    const clean = {
+      account_name: String(input.account_name || '').trim().slice(0, 60),
+      niche: String(input.niche || '').trim().slice(0, 80),
+      audience: String(input.audience || '').trim().slice(0, 120),
+      tone: String(input.tone || '').trim().slice(0, 120),
+      signature_cta: String(input.signature_cta || '').trim().slice(0, 160),
+      custom_rules: String(input.custom_rules || '').trim().slice(0, 500),
+    };
+    return setSetting('creator_persona', clean);
+  }
+
+  function getCompoundStudioOverview(filters = {}) {
+    const creators = listFollowedCreators('benchmark');
+    const items = listItems({ ...filters, workspace_scope: 'benchmark', status: 'all' });
+    const allBenchItems = listItems({ workspace_scope: 'benchmark', status: 'all' });
+    const tasks = listCompoundTasks();
+
+    const hooksLibrary = [];
+    const commentTopicsPool = [];
+    for (const it of allBenchItems) {
+      if (it.deconstruct?.hook_line || it.deconstruct?.hook_type) {
+        hooksLibrary.push({
+          video_id: it.id,
+          title: it.title,
+          author: it.author,
+          platform: it.platform,
+          hook_type: it.deconstruct.hook_type || '强钩子',
+          hook_line: it.deconstruct.hook_line || it.tldr || it.title,
+          hook_why: it.deconstruct.hook_why || '',
+          digg_count: it.digg_count,
+          cover_url: it.cover_url,
+        });
+      }
+      if (Array.isArray(it.deconstruct?.comment_topics)) {
+        for (const topic of it.deconstruct.comment_topics) {
+          commentTopicsPool.push({
+            video_id: it.id,
+            video_title: it.title,
+            author: it.author,
+            platform: it.platform,
+            topic,
+          });
+        }
+      }
+    }
+
+    const hookTypeCounts = {};
+    for (const h of hooksLibrary) {
+      hookTypeCounts[h.hook_type] = (hookTypeCounts[h.hook_type] || 0) + 1;
+    }
+
+    return {
+      creators,
+      items,
+      tasks,
+      hooks_library: hooksLibrary,
+      hook_type_counts: hookTypeCounts,
+      comment_topics_pool: commentTopicsPool,
+      persona: getCreatorPersona(),
+      stats: {
+        creators_count: creators.length,
+        videos_count: allBenchItems.length,
+        deconstructed_count: allBenchItems.filter((x) => x.deconstruct_status === 'done').length,
+        queued_now_count: allBenchItems.filter((x) => x.deconstruct_status === 'queued_now' || x.deconstruct_status === 'running').length,
+        queued_next_count: allBenchItems.filter((x) => x.deconstruct_status === 'queued_next').length,
+        pending_tasks_count: tasks.filter((t) => t.status === 'pending' || t.status === 'running').length,
+      },
+    };
   }
 
   function markCreatorSynced(id, initialCompleted = true) {
@@ -1389,7 +1895,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   }
 
   function listCreatorZoneItems(filters = {}) {
-    const creators = listFollowedCreators();
+    const creators = listFollowedCreators('follow');
     const creatorId = Number(filters.creator_id || 0);
     const targetCreators = creatorId > 0 ? creators.filter((c) => c.id === creatorId) : creators;
     if (targetCreators.length === 0) {
@@ -1398,7 +1904,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const secSet = new Set(targetCreators.map((c) => c.sec_uid).filter(Boolean));
     const nickSet = new Set(targetCreators.map((c) => c.nickname.toLowerCase()).filter(Boolean));
 
-    const all = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash' && !v.is_demo);
+    const all = db
+      .prepare(selectJoinedBase)
+      .all()
+      .map(hydrateRow)
+      .filter((v) => v.status !== 'trash' && !v.is_demo && v.workspace_scope !== 'benchmark');
     const items = all.filter((v) =>
       (v.author_sec_uid && secSet.has(v.author_sec_uid)) ||
       (v.author && nickSet.has(v.author.toLowerCase()))
@@ -1413,8 +1923,410 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     return { creators, items, total: items.length };
   }
 
+  // ==================== PERSONAL KNOWLEDGE DISTILLERY (永久个人沉淀池) ====================
+  function sanitizeDistilleryFileName(id, title) {
+    const clean = String(title || 'untitled')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return `${String(id).padStart(4, '0')}-${clean || 'note'}.md`;
+  }
+
+  function normalizeSourceVideos(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== 'object') continue;
+      const videoId = Number(entry.video_id || 0);
+      const videoKey = String(entry.video_key || '').trim();
+      const dedupeKey = videoKey || (videoId > 0 ? `id:${videoId}` : String(entry.title || '').trim());
+      if (!dedupeKey || seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push({
+        video_id: videoId,
+        video_key: videoKey,
+        title: String(entry.title || '').trim().slice(0, 140),
+        author: String(entry.author || '').trim().slice(0, 80),
+        platform: String(entry.platform || 'douyin').trim().toLowerCase(),
+        url: String(entry.url || '').trim(),
+        collected_at: String(entry.collected_at || '').trim(),
+        released: Boolean(entry.released),
+        released_at: String(entry.released_at || '').trim(),
+      });
+    }
+    return out;
+  }
+
+  function normalizeSavedFrames(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const f of rawList) {
+      if (!f || typeof f !== 'object') continue;
+      const src = String(f.src || '').trim();
+      if (!src || seen.has(src)) continue;
+      seen.add(src);
+      out.push({
+        id: String(f.id || `fr_${out.length + 1}`).trim(),
+        src,
+        timestamp: String(f.timestamp || '').trim().slice(0, 16),
+        caption: String(f.caption || '').trim().slice(0, 160),
+        video_key: String(f.video_key || '').trim(),
+        video_title: String(f.video_title || '').trim().slice(0, 140),
+      });
+    }
+    return out.slice(0, 40);
+  }
+
+  function buildDistilleryMarkdownFile(note) {
+    const maturityLabel =
+      note.maturity === 'seed' ? '🌱 萌芽想法' : note.maturity === 'refining' ? '🧪 提炼中' : '💎 已入沉淀池';
+    const lines = [
+      '---',
+      `id: ${note.id}`,
+      `slug: "${String(note.slug || '').replace(/"/g, '\\"')}"`,
+      `title: "${String(note.title || '').replace(/"/g, '\\"')}"`,
+      `category: "${String(note.category || '知识沉淀').replace(/"/g, '\\"')}"`,
+      `maturity: "${note.maturity || 'distilled'}"`,
+      `tags: [${(note.tags || []).map((t) => `"${String(t).replace(/"/g, '\\"')}"`).join(', ')}]`,
+      `pinned: ${note.pinned ? 'true' : 'false'}`,
+      `created_at: "${note.created_at || ''}"`,
+      `updated_at: "${note.updated_at || ''}"`,
+      '---',
+      '',
+      `# ${note.title}`,
+      '',
+      `> 状态：${maturityLabel} ｜ 分类：${note.category || '知识沉淀'}${note.tags?.length ? ` ｜ 标签：${note.tags.map((t) => `#${t}`).join(' ')}` : ''}`,
+      '',
+    ];
+    if (note.summary) {
+      lines.push(`**核心结论**：${note.summary}`, '');
+    }
+    lines.push(String(note.content_md || '').trim() || '（暂无正文）', '');
+    if (Array.isArray(note.saved_frames) && note.saved_frames.length > 0) {
+      lines.push('## 已永久保存的关键帧配图', '');
+      for (const fr of note.saved_frames) {
+        const relAsset = fr.src.startsWith('/api/distillery-assets/')
+          ? `./assets/${fr.src.replace(/^\/api\/distillery-assets\//, '')}`
+          : fr.src;
+        lines.push(`- [${fr.timestamp || '截图'}] ${fr.caption || fr.video_title || '引用画面'} → \`${relAsset}\``);
+      }
+      lines.push('');
+    }
+    if (Array.isArray(note.source_videos) && note.source_videos.length > 0) {
+      lines.push('## 关联灵感视频', '');
+      for (const sv of note.source_videos) {
+        lines.push(
+          `- ${sv.title || '未命名视频'}${sv.author ? `（@${sv.author}）` : ''} [${sv.platform || 'douyin'}]${sv.released ? ' · 原视频已释放' : ''}${sv.url ? ` ${sv.url}` : ''}`
+        );
+      }
+      lines.push('');
+    }
+    return lines.join('\n');
+  }
+
+  function removeStaleDistilleryMirrorFiles(noteId, keepFileName = '') {
+    try {
+      fs.mkdirSync(distilleryDir, { recursive: true });
+      const prefix = `${String(noteId).padStart(4, '0')}-`;
+      for (const name of fs.readdirSync(distilleryDir)) {
+        if (name.startsWith(prefix) && name.endsWith('.md') && name !== keepFileName) {
+          try { fs.unlinkSync(path.join(distilleryDir, name)); } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  function syncDistilleryMirror(note) {
+    if (!note || !note.id) return '';
+    try {
+      fs.mkdirSync(distilleryDir, { recursive: true });
+      const fileName = sanitizeDistilleryFileName(note.id, note.title);
+      removeStaleDistilleryMirrorFiles(note.id, fileName);
+      const absPath = path.join(distilleryDir, fileName);
+      fs.writeFileSync(absPath, buildDistilleryMarkdownFile(note), 'utf8');
+      return absPath;
+    } catch {
+      return '';
+    }
+  }
+
+  function hydrateDistilledNote(row) {
+    if (!row) return null;
+    const rawSources = normalizeSourceVideos(safeJsonParse(row.source_videos_json, []));
+    const savedFrames = normalizeSavedFrames(safeJsonParse(row.saved_frames_json, []));
+    const tags = safeJsonParse(row.tags_json, []);
+    // Enrich source videos with live existence & local video cache availability (without mutating persisted JSON)
+    const enrichedSources = rawSources.map((sv) => {
+      let live = null;
+      if (sv.video_key) {
+        live = db.prepare('SELECT id, title, local_video_path, workspace_scope FROM videos WHERE video_key = ?').get(sv.video_key);
+      }
+      if (!live && sv.video_id > 0) {
+        live = db.prepare('SELECT id, title, local_video_path, workspace_scope FROM videos WHERE id = ?').get(sv.video_id);
+      }
+      return {
+        ...sv,
+        video_id: live ? Number(live.id) : sv.video_id,
+        still_exists: Boolean(live),
+        has_local_video: Boolean(live?.local_video_path),
+        released: live ? false : true,
+      };
+    });
+
+    const mdFile = path.join(distilleryDir, sanitizeDistilleryFileName(row.id, row.title));
+    return {
+      id: Number(row.id),
+      slug: row.slug || '',
+      title: row.title || '未命名沉淀笔记',
+      summary: row.summary || '',
+      content_md: row.content_md || '',
+      category: row.category || '知识沉淀',
+      tags: Array.isArray(tags) ? tags : [],
+      maturity: ['seed', 'refining', 'distilled'].includes(row.maturity) ? row.maturity : 'distilled',
+      pinned: Boolean(row.pinned),
+      source_videos: enrichedSources,
+      saved_frames: savedFrames,
+      markdown_path: mdFile,
+      word_count: String(row.content_md || '').replace(/\s+/g, '').length,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  function markSourceVideoReleasedInNotes(videoId, videoKey) {
+    const rows = db.prepare('SELECT * FROM distilled_notes').all();
+    const now = new Date().toISOString();
+    let affected = 0;
+    for (const row of rows) {
+      const sources = normalizeSourceVideos(safeJsonParse(row.source_videos_json, []));
+      let changed = false;
+      const next = sources.map((sv) => {
+        if ((videoKey && sv.video_key === videoKey) || (videoId > 0 && sv.video_id === videoId)) {
+          changed = true;
+          return { ...sv, released: true, released_at: now };
+        }
+        return sv;
+      });
+      if (changed) {
+        db.prepare('UPDATE distilled_notes SET source_videos_json = ? WHERE id = ?')
+          .run(JSON.stringify(next), Number(row.id));
+        const hydrated = getDistilledNoteById(row.id);
+        if (hydrated) syncDistilleryMirror(hydrated);
+        affected += 1;
+      }
+    }
+    return affected;
+  }
+
+  function getDistilledNoteById(id) {
+    const row = db.prepare('SELECT * FROM distilled_notes WHERE id = ?').get(Number(id));
+    return hydrateDistilledNote(row);
+  }
+
+  function listDistilledNotes(filters = {}) {
+    let notes = db
+      .prepare('SELECT * FROM distilled_notes ORDER BY pinned DESC, updated_at DESC, id DESC')
+      .all()
+      .map(hydrateDistilledNote);
+
+    if (filters.category && filters.category !== 'all') {
+      notes = notes.filter((n) => n.category === filters.category);
+    }
+    if (filters.maturity && filters.maturity !== 'all') {
+      notes = notes.filter((n) => n.maturity === filters.maturity);
+    }
+    if (filters.pinned_only === '1' || filters.pinned_only === true) {
+      notes = notes.filter((n) => n.pinned);
+    }
+    if (filters.video_id || filters.video_key) {
+      const vid = Number(filters.video_id || 0);
+      const vkey = String(filters.video_key || '').trim();
+      notes = notes.filter((n) =>
+        n.source_videos.some((sv) => (vkey && sv.video_key === vkey) || (vid > 0 && sv.video_id === vid))
+      );
+    }
+    if (filters.q && String(filters.q).trim()) {
+      const q = String(filters.q).trim().toLowerCase();
+      notes = notes.filter((n) => {
+        const hay = [
+          n.title,
+          n.summary,
+          n.content_md,
+          n.category,
+          ...(n.tags || []),
+          ...(n.source_videos || []).map((sv) => `${sv.title} ${sv.author}`),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    return notes;
+  }
+
+  function createDistilledNote(payload = {}) {
+    const now = new Date().toISOString();
+    const title = String(payload.title || '').trim().slice(0, 140) || '未命名沉淀笔记';
+    const summary = String(payload.summary || '').trim().slice(0, 320);
+    const contentMd = String(payload.content_md || '').trim();
+    const category = String(payload.category || '').trim().slice(0, 32) || '知识沉淀';
+    const tags = Array.isArray(payload.tags)
+      ? payload.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+      : String(payload.tags || '')
+          .split(/[,，\s#]+/)
+          .map((t) => t.trim())
+          .filter(Boolean)
+          .slice(0, 12);
+    const maturity = ['seed', 'refining', 'distilled'].includes(payload.maturity) ? payload.maturity : 'distilled';
+    const pinned = payload.pinned ? 1 : 0;
+    const sources = normalizeSourceVideos(
+      payload.source_videos || (payload.source_video ? [payload.source_video] : [])
+    );
+    const frames = normalizeSavedFrames(payload.saved_frames || []);
+    const slug = `dn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const info = db
+      .prepare(
+        `INSERT INTO distilled_notes (slug, title, summary, content_md, category, tags_json, maturity, pinned, source_videos_json, saved_frames_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        slug,
+        title,
+        summary,
+        contentMd,
+        category,
+        JSON.stringify(tags),
+        maturity,
+        pinned,
+        JSON.stringify(sources),
+        JSON.stringify(frames),
+        now,
+        now
+      );
+    const created = getDistilledNoteById(Number(info.lastInsertRowid));
+    if (created) syncDistilleryMirror(created);
+    return created;
+  }
+
+  function updateDistilledNote(id, patch = {}) {
+    const existingRow = db.prepare('SELECT * FROM distilled_notes WHERE id = ?').get(Number(id));
+    if (!existingRow) return null;
+    const existing = hydrateDistilledNote(existingRow);
+    const now = new Date().toISOString();
+
+    const title = patch.title !== undefined ? String(patch.title || '').trim().slice(0, 140) || existing.title : existing.title;
+    const summary = patch.summary !== undefined ? String(patch.summary || '').trim().slice(0, 320) : existing.summary;
+    let contentMd = patch.content_md !== undefined ? String(patch.content_md || '') : existing.content_md;
+    if (patch.append_md && String(patch.append_md).trim()) {
+      contentMd = contentMd.trim()
+        ? `${contentMd.trim()}\n\n${String(patch.append_md).trim()}`
+        : String(patch.append_md).trim();
+    }
+    const category = patch.category !== undefined ? String(patch.category || '').trim().slice(0, 32) || '知识沉淀' : existing.category;
+    const tags =
+      patch.tags !== undefined
+        ? Array.isArray(patch.tags)
+          ? patch.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+          : String(patch.tags || '')
+              .split(/[,，\s#]+/)
+              .map((t) => t.trim())
+              .filter(Boolean)
+              .slice(0, 12)
+        : existing.tags;
+    const maturity =
+      patch.maturity !== undefined && ['seed', 'refining', 'distilled'].includes(patch.maturity)
+        ? patch.maturity
+        : existing.maturity;
+    const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0;
+
+    let sources = normalizeSourceVideos(safeJsonParse(existingRow.source_videos_json, []));
+    if (Array.isArray(patch.source_videos)) {
+      sources = normalizeSourceVideos(patch.source_videos);
+    } else if (patch.add_source_video) {
+      sources = normalizeSourceVideos([...sources, patch.add_source_video]);
+    }
+
+    let frames = normalizeSavedFrames(safeJsonParse(existingRow.saved_frames_json, []));
+    if (Array.isArray(patch.saved_frames)) {
+      frames = normalizeSavedFrames(patch.saved_frames);
+    } else if (patch.add_saved_frame) {
+      frames = normalizeSavedFrames([...frames, patch.add_saved_frame]);
+    }
+
+    db.prepare(
+      `UPDATE distilled_notes
+       SET title = ?, summary = ?, content_md = ?, category = ?, tags_json = ?, maturity = ?, pinned = ?, source_videos_json = ?, saved_frames_json = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      title,
+      summary,
+      contentMd,
+      category,
+      JSON.stringify(tags),
+      maturity,
+      pinned,
+      JSON.stringify(sources),
+      JSON.stringify(frames),
+      now,
+      Number(id)
+    );
+
+    const updated = getDistilledNoteById(Number(id));
+    if (updated) syncDistilleryMirror(updated);
+    return updated;
+  }
+
+  function deleteDistilledNote(id) {
+    const existing = getDistilledNoteById(Number(id));
+    if (!existing) return false;
+    const ok = db.prepare('DELETE FROM distilled_notes WHERE id = ?').run(Number(id)).changes > 0;
+    if (ok) {
+      removeStaleDistilleryMirrorFiles(Number(id), '');
+    }
+    return ok;
+  }
+
+  function getDistilleryStats() {
+    const allNotes = listDistilledNotes();
+    const catMap = new Map();
+    const videoKeys = new Set();
+    const videoIds = new Set();
+    let releasedSources = 0;
+    for (const n of allNotes) {
+      catMap.set(n.category, (catMap.get(n.category) || 0) + 1);
+      for (const sv of n.source_videos) {
+        if (sv.video_key) videoKeys.add(sv.video_key);
+        if (sv.video_id > 0) videoIds.add(Number(sv.video_id));
+        if (sv.released) releasedSources += 1;
+      }
+    }
+    return {
+      total_notes: allNotes.length,
+      seed_count: allNotes.filter((n) => n.maturity === 'seed').length,
+      refining_count: allNotes.filter((n) => n.maturity === 'refining').length,
+      distilled_count: allNotes.filter((n) => n.maturity === 'distilled').length,
+      pinned_count: allNotes.filter((n) => n.pinned).length,
+      linked_videos_count: Math.max(videoKeys.size, videoIds.size),
+      released_sources_count: releasedSources,
+      distilled_video_keys: [...videoKeys],
+      distilled_video_ids: [...videoIds],
+      categories: [...catMap.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count),
+      dir_path: distilleryDir,
+    };
+  }
+
   function getStats() {
-    const all = db.prepare(selectJoinedBase).all().map(hydrateRow);
+    const allRows = db.prepare(selectJoinedBase).all().map(hydrateRow);
+    // Strict isolation: main vault stats NEVER include benchmark videos!
+    const all = allRows.filter((it) => it.workspace_scope !== 'benchmark');
+    const benchActive = allRows.filter((it) => it.workspace_scope === 'benchmark' && it.status !== 'trash' && !it.is_demo);
+    const benchCreators = listFollowedCreators('benchmark');
+    const pendingBenchTasks = db.prepare("SELECT COUNT(*) AS cnt FROM compound_tasks WHERE status IN ('pending', 'running')").get();
+
     const counts = { all: 0, inbox: 0, todo: 0, done: 0, trash: 0, starred: 0, high_rating: 0, demo: 0 };
     const levels = { L4: 0, L3: 0, L2: 0, L1: 0, L0: 0 };
     const platformMap = new Map();
@@ -1469,8 +2381,17 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       })).sort((a, b) => b.count - a.count || b.avg_rating - a.avg_rating).slice(0, 12),
       tags: [...tagMap.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 20),
       heatmap,
-      followed_creators: listFollowedCreators(),
+      followed_creators: listFollowedCreators('follow'),
       creator_zone_count: listCreatorZoneItems().total,
+      compound_stats: {
+        creators_count: benchCreators.length,
+        videos_count: benchActive.length,
+        deconstructed_count: benchActive.filter((x) => x.deconstruct_status === 'done').length,
+        queued_now_count: benchActive.filter((x) => x.deconstruct_status === 'queued_now' || x.deconstruct_status === 'running').length,
+        queued_next_count: benchActive.filter((x) => x.deconstruct_status === 'queued_next').length,
+        pending_tasks_count: Number(pendingBenchTasks?.cnt || 0),
+      },
+      distillery_stats: getDistilleryStats(),
       recent_logs: db.prepare('SELECT * FROM import_logs ORDER BY id DESC LIMIT 12').all(),
       recent_runs: listPenetrationRuns(10),
     };
@@ -1534,6 +2455,23 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     removeFollowedCreator,
     markCreatorSynced,
     listCreatorZoneItems,
+    setVideoWorkspaceScope,
+    saveVideoDeconstruct,
+    listCompoundTasks,
+    enqueueCompoundTask,
+    updateCompoundTask,
+    deleteCompoundTask,
+    getCreatorPersona,
+    saveCreatorPersona,
+    getCompoundStudioOverview,
+    distilleryDir,
+    distilleryAssetsDir,
+    listDistilledNotes,
+    getDistilledNoteById,
+    createDistilledNote,
+    updateDistilledNote,
+    deleteDistilledNote,
+    getDistilleryStats,
     getStats,
     loadDemoData,
     clearDemoData,

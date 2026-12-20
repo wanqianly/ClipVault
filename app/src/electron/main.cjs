@@ -13,6 +13,7 @@ const {
 const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const { spawn } = require('node:child_process');
 
 const HOST = '127.0.0.1';
@@ -25,22 +26,28 @@ const MODERN_UA =
 // Platform cookie signatures used to detect completed user login (never bypasses any auth/captcha)
 const LOGIN_COOKIE_HINTS = {
   douyin: ['sessionid', 'sessionid_ss', 'sid_tt', 'uid_tt', 'passport_csrf_token'],
+  channels: ['sessionid', 'wxuin', 'finder_username', 'uin'],
   bilibili: ['SESSDATA', 'bili_jct', 'DedeUserID'],
   xiaohongshu: ['web_session', 'a1', 'id_token'],
-  youtube: ['SAPISID', 'SID', 'HSID'],
+  kuaishou: ['passToken', 'userId', 'kuaishou.server.web_st'],
+  youtube: ['SAPISID', 'SID', 'HSID', '__Secure-3PSID', '__Secure-1PSID'],
 };
 
 const PLATFORM_DOMAINS = {
   douyin: 'douyin.com',
+  channels: 'weixin.qq.com',
   bilibili: 'bilibili.com',
   xiaohongshu: 'xiaohongshu.com',
+  kuaishou: 'kuaishou.com',
   youtube: 'youtube.com',
 };
 
 const PLATFORM_LOGIN_URLS = {
   douyin: 'https://www.douyin.com/',
+  channels: 'https://channels.weixin.qq.com/',
   bilibili: 'https://www.bilibili.com/',
   xiaohongshu: 'https://www.xiaohongshu.com/',
+  kuaishou: 'https://www.kuaishou.com/',
   youtube: 'https://www.youtube.com/',
 };
 
@@ -94,6 +101,9 @@ function resolvePaths() {
     isPackaged,
     appRoot,
     dataDir,
+    mediaDir: path.join(dataDir, 'media'),
+    distilleryDir: path.join(dataDir, 'distillery'),
+    updatesDir: path.join(app.getPath('userData'), 'updates'),
     authDir: path.join(dataDir, 'auth'),
     serverEntry: path.join(appRoot, 'src', 'server', 'server.mjs'),
     iconIco,
@@ -506,13 +516,373 @@ function createTray() {
 ipcMain.handle('clipvault:get-app-info', () => ({
   version: app.getVersion(),
   isPackaged: app.isPackaged,
+  isPortable: Boolean(process.env.PORTABLE_EXECUTABLE_FILE),
   dataDir: PATHS.dataDir,
+  distilleryDir: PATHS.distilleryDir,
   baseUrl: BASE_URL,
 }));
 
 ipcMain.handle('clipvault:open-platform-login', (_event, opts) => openNativePlatformLogin(opts || {}));
 
 ipcMain.handle('clipvault:open-data-dir', () => shell.openPath(PATHS.dataDir));
+
+ipcMain.handle('clipvault:reveal-path', (_event, targetPath) => {
+  try {
+    const raw = String(targetPath || '').trim();
+    if (!raw) return false;
+    const abs = path.resolve(raw);
+    const allowedRoots = [
+      path.resolve(PATHS.dataDir),
+      path.resolve(PATHS.mediaDir),
+      path.resolve(PATHS.distilleryDir),
+      path.resolve(PATHS.updatesDir),
+    ];
+    const inside = allowedRoots.some((root) => {
+      const rel = path.relative(root, abs);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    if (!inside || !fs.existsSync(abs)) return false;
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      void shell.openPath(abs);
+    } else {
+      shell.showItemInFolder(abs);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+// ==================== IN-APP RELEASE DOWNLOADER & SAFE INSTALLER ====================
+let activeUpdateDownload = null;
+
+function isAllowedReleaseUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (host === 'github.com' && u.pathname.toLowerCase().startsWith('/wanqianly/clipvault/releases/')) return true;
+    if (host === 'objects.githubusercontent.com' || host === 'release-assets.githubusercontent.com') return true;
+    if (
+      (host === 'ghfast.top' || host === 'gh-proxy.com') &&
+      u.pathname.toLowerCase().includes('/https://github.com/wanqianly/clipvault/releases/')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function sendUpdateProgress(payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('clipvault:update-download-progress', payload);
+    }
+  } catch {}
+}
+
+function verifyPeExecutable(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 1024 * 1024) {
+      return { ok: false, reason: '下载的文件过小或损坏（不足 1MB），请重试或切换线路' };
+    }
+    const fd = fs.openSync(filePath, 'r');
+    const hdr = Buffer.alloc(2);
+    fs.readSync(fd, hdr, 0, 2, 0);
+    fs.closeSync(fd);
+    if (hdr[0] !== 0x4d || hdr[1] !== 0x5a) {
+      return { ok: false, reason: '下载内容不是有效的 Windows 安装包（可能被网络拦截），请切换下载线路' };
+    }
+    return { ok: true, size: stat.size };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || '安装包校验失败') };
+  }
+}
+
+ipcMain.handle('clipvault:cancel-update-download', () => {
+  if (activeUpdateDownload) {
+    activeUpdateDownload.cancelled = true;
+    try { activeUpdateDownload.req?.destroy(); } catch {}
+    try { activeUpdateDownload.ws?.destroy(); } catch {}
+    try {
+      if (activeUpdateDownload.partPath && fs.existsSync(activeUpdateDownload.partPath)) {
+        fs.unlinkSync(activeUpdateDownload.partPath);
+      }
+    } catch {}
+    const info = {
+      status: 'cancelled',
+      filename: activeUpdateDownload.filename,
+      version: activeUpdateDownload.version,
+    };
+    activeUpdateDownload = null;
+    sendUpdateProgress(info);
+    return { ok: true };
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
+  const rawUrl = String(opts.url || '').trim();
+  const version = String(opts.version || '').replace(/^v/i, '').trim();
+  const useMirror = Boolean(opts.useMirror);
+  const rawFilename = path.basename(String(opts.filename || `ClipVault-Update-${version || 'latest'}.exe`).trim());
+  const safeFilename = rawFilename.replace(/[^a-zA-Z0-9._-]/g, '_') || 'ClipVault-Update.exe';
+
+  const targetUrl =
+    useMirror && rawUrl.startsWith('https://github.com/wanqianly/ClipVault/releases/')
+      ? `https://ghfast.top/${rawUrl}`
+      : rawUrl;
+
+  if (!isAllowedReleaseUrl(targetUrl)) {
+    return { ok: false, error: '仅允许从 ClipVault 官方 GitHub Release 下载安装包' };
+  }
+
+  // Cancel any stale download first
+  if (activeUpdateDownload) {
+    activeUpdateDownload.cancelled = true;
+    try { activeUpdateDownload.req?.destroy(); } catch {}
+    try { activeUpdateDownload.ws?.destroy(); } catch {}
+    activeUpdateDownload = null;
+  }
+
+  fs.mkdirSync(PATHS.updatesDir, { recursive: true });
+  const finalPath = path.join(PATHS.updatesDir, safeFilename);
+  const partPath = `${finalPath}.part`;
+
+  // Reuse already verified local installer for the exact same filename!
+  if (fs.existsSync(finalPath) && verifyPeExecutable(finalPath).ok) {
+    const size = fs.statSync(finalPath).size;
+    const readyPayload = {
+      status: 'ready',
+      filename: safeFilename,
+      version,
+      filePath: finalPath,
+      receivedBytes: size,
+      totalBytes: size,
+      percent: 100,
+      speedBps: 0,
+      etaSec: 0,
+    };
+    sendUpdateProgress(readyPayload);
+    return { ok: true, ...readyPayload };
+  }
+
+  try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+
+  const state = {
+    cancelled: false,
+    req: null,
+    ws: null,
+    partPath,
+    filename: safeFilename,
+    version,
+    startedAt: Date.now(),
+    lastEmitAt: 0,
+    receivedBytes: 0,
+    totalBytes: 0,
+  };
+  activeUpdateDownload = state;
+
+  sendUpdateProgress({
+    status: 'downloading',
+    filename: safeFilename,
+    version,
+    receivedBytes: 0,
+    totalBytes: 0,
+    percent: 0,
+    speedBps: 0,
+    etaSec: 0,
+  });
+
+  const downloadWithRedirects = (currentUrl, redirectsLeft = 6) =>
+    new Promise((resolve, reject) => {
+      if (state.cancelled) return reject(new Error('已取消下载'));
+      if (!isAllowedReleaseUrl(currentUrl)) return reject(new Error('重定向目标不在官方发布域名白名单内'));
+      const mod = currentUrl.startsWith('https:') ? https : http;
+      const req = mod.get(
+        currentUrl,
+        {
+          timeout: 30_000,
+          headers: { 'User-Agent': `ClipVault/${app.getVersion()} (Windows; InAppUpdater)` },
+        },
+        (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume();
+            if (redirectsLeft <= 0) return reject(new Error('下载重定向次数过多'));
+            const nextUrl = new URL(res.headers.location, currentUrl).toString();
+            downloadWithRedirects(nextUrl, redirectsLeft - 1).then(resolve, reject);
+            return;
+          }
+          if (res.statusCode !== 200) {
+            res.resume();
+            return reject(new Error(`服务器返回 HTTP ${res.statusCode}，可切换线路或浏览器下载`));
+          }
+
+          state.totalBytes = Number(res.headers['content-length'] || 0);
+          const ws = fs.createWriteStream(partPath);
+          state.ws = ws;
+
+          res.on('data', (chunk) => {
+            if (state.cancelled) {
+              req.destroy();
+              ws.destroy();
+              return;
+            }
+            state.receivedBytes += chunk.length;
+            ws.write(chunk);
+            const now = Date.now();
+            if (now - state.lastEmitAt >= 180) {
+              state.lastEmitAt = now;
+              const elapsedSec = Math.max(0.2, (now - state.startedAt) / 1000);
+              const speedBps = Math.round(state.receivedBytes / elapsedSec);
+              const percent = state.totalBytes > 0
+                ? Math.min(99, Math.round((state.receivedBytes / state.totalBytes) * 1000) / 10)
+                : 0;
+              const etaSec = state.totalBytes > 0 && speedBps > 0
+                ? Math.max(1, Math.round((state.totalBytes - state.receivedBytes) / speedBps))
+                : 0;
+              sendUpdateProgress({
+                status: 'downloading',
+                filename: safeFilename,
+                version,
+                receivedBytes: state.receivedBytes,
+                totalBytes: state.totalBytes,
+                percent,
+                speedBps,
+                etaSec,
+              });
+            }
+          });
+
+          res.on('end', () => {
+            if (state.cancelled) return reject(new Error('已取消下载'));
+            ws.end(() => resolve());
+          });
+          res.on('error', (err) => {
+            ws.destroy();
+            reject(err);
+          });
+          ws.on('error', (err) => {
+            req.destroy();
+            reject(err);
+          });
+        }
+      );
+      state.req = req;
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('连接超时，建议点击「切换加速线路重试」或使用浏览器下载'));
+      });
+      req.on('error', (err) => reject(err));
+    });
+
+  try {
+    await downloadWithRedirects(targetUrl);
+    sendUpdateProgress({
+      status: 'verifying',
+      filename: safeFilename,
+      version,
+      receivedBytes: state.receivedBytes,
+      totalBytes: state.totalBytes || state.receivedBytes,
+      percent: 99.5,
+      speedBps: 0,
+      etaSec: 0,
+    });
+    const check = verifyPeExecutable(partPath);
+    if (!check.ok) {
+      try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+      throw new Error(check.reason);
+    }
+    try { if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath); } catch {}
+    fs.renameSync(partPath, finalPath);
+    activeUpdateDownload = null;
+
+    const readyPayload = {
+      status: 'ready',
+      filename: safeFilename,
+      version,
+      filePath: finalPath,
+      receivedBytes: check.size,
+      totalBytes: check.size,
+      percent: 100,
+      speedBps: 0,
+      etaSec: 0,
+    };
+    sendUpdateProgress(readyPayload);
+    return { ok: true, ...readyPayload };
+  } catch (err) {
+    const cancelled = state.cancelled;
+    activeUpdateDownload = null;
+    try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+    if (cancelled) return { ok: false, cancelled: true };
+    const message = String(err?.message || '下载失败');
+    sendUpdateProgress({ status: 'error', filename: safeFilename, version, error: message });
+    return { ok: false, error: message };
+  }
+});
+
+ipcMain.handle('clipvault:install-downloaded-update', async (_event, opts = {}) => {
+  try {
+    const target = path.resolve(String(opts.filePath || '').trim());
+    const rel = path.relative(path.resolve(PATHS.updatesDir), target);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return { ok: false, error: '非法安装包路径' };
+    }
+    const check = verifyPeExecutable(target);
+    if (!check.ok) return { ok: false, error: check.reason };
+
+    const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
+    const isPortableAsset = /portable/i.test(path.basename(target));
+
+    if (portableExe && isPortableAsset && fs.existsSync(portableExe)) {
+      // Safe backup + replace + relaunch script for Windows Portable.exe
+      const psPath = path.join(PATHS.updatesDir, 'apply_portable_update.ps1');
+      const esc = (p) => String(p).replace(/'/g, "''");
+      const psScript = [
+        `$targetPid = ${process.pid}`,
+        `$src = '${esc(target)}'`,
+        `$dst = '${esc(portableExe)}'`,
+        `$bak = "$dst.bak"`,
+        'for ($i = 0; $i -lt 40; $i++) {',
+        '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
+        '  Start-Sleep -Milliseconds 300',
+        '}',
+        'Start-Sleep -Milliseconds 500',
+        'try {',
+        '  if (Test-Path $dst) { Copy-Item -Path $dst -Destination $bak -Force }',
+        '  Copy-Item -Path $src -Destination $dst -Force',
+        '  Start-Process -FilePath $dst',
+        '} catch {',
+        '  if (Test-Path $bak) { Copy-Item -Path $bak -Destination $dst -Force -ErrorAction SilentlyContinue }',
+        '  Start-Process -FilePath $src',
+        '}',
+      ].join('\r\n');
+      fs.writeFileSync(psPath, psScript, 'utf8');
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', psPath],
+        { detached: true, stdio: 'ignore', windowsHide: true }
+      );
+      child.unref();
+    } else {
+      // Standard Windows Setup installer (or manual portable exe launch): start installer & quit cleanly
+      const child = spawn(target, [], { detached: true, stdio: 'ignore' });
+      child.unref();
+    }
+
+    setTimeout(() => {
+      isQuitting = true;
+      app.quit();
+    }, 350);
+    return { ok: true, launching: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || '启动更新安装失败') };
+  }
+});
 
 ipcMain.handle('clipvault:open-external', (_event, url) => {
   if (/^https?:\/\//i.test(String(url || ''))) {
@@ -526,9 +896,18 @@ ipcMain.handle('clipvault:notify', (_event, { title, body }) => {
   return true;
 });
 
+function getAutoLaunchOpts() {
+  const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+  return { path: exePath, args: ['--hidden'] };
+}
+
 ipcMain.handle('clipvault:get-auto-launch', () => {
   try {
-    return Boolean(app.getLoginItemSettings().openAtLogin);
+    const opts = getAutoLaunchOpts();
+    return Boolean(
+      app.getLoginItemSettings(opts).openAtLogin ||
+      app.getLoginItemSettings({ path: opts.path }).openAtLogin
+    );
   } catch {
     return false;
   }
@@ -536,12 +915,23 @@ ipcMain.handle('clipvault:get-auto-launch', () => {
 
 ipcMain.handle('clipvault:set-auto-launch', (_event, enabled) => {
   const openAtLogin = Boolean(enabled);
-  app.setLoginItemSettings({
-    openAtLogin,
-    path: process.execPath,
-    args: openAtLogin ? ['--hidden'] : [],
-  });
-  return Boolean(app.getLoginItemSettings().openAtLogin);
+  const opts = getAutoLaunchOpts();
+  try {
+    app.setLoginItemSettings({
+      ...opts,
+      openAtLogin,
+    });
+    if (!openAtLogin) {
+      app.setLoginItemSettings({ openAtLogin: false, path: opts.path, args: [] });
+      if (opts.path !== process.execPath) {
+        app.setLoginItemSettings({ openAtLogin: false, path: process.execPath, args: ['--hidden'] });
+        app.setLoginItemSettings({ openAtLogin: false, path: process.execPath, args: [] });
+      }
+    }
+    return Boolean(app.getLoginItemSettings(opts).openAtLogin);
+  } catch {
+    return false;
+  }
 });
 
 ipcMain.handle('clipvault:capture-rect', async (_event, rect) => {

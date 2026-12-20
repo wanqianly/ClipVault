@@ -24,7 +24,7 @@ async function waitForHealth(url, timeoutMs = 10000) {
   throw new Error('Server did not become healthy in time');
 }
 
-describe('HTTP Server & MCP 15-Tool End-to-End Integration', () => {
+describe('HTTP Server & MCP 19-Tool End-to-End Integration', () => {
   let tmpDir;
   let serverProc;
 
@@ -63,13 +63,13 @@ describe('HTTP Server & MCP 15-Tool End-to-End Integration', () => {
     }
   });
 
-  it('loads built-in 2.0 demo video, streams with HTTP 206 Range, blocks traversal, and clears cleanly', async () => {
+  it('loads built-in 3.1 demo video, streams with HTTP 206 Range, blocks traversal, and clears cleanly', async () => {
     const loadRes = await fetch(`${BASE_URL}/api/demo/load`, { method: 'POST' });
     assert.equal(loadRes.status, 200);
     const loaded = await loadRes.json();
     assert.equal(loaded.ok, true);
     assert.ok(loaded.demo_item_id);
-    assert.equal(loaded.demo_item.local_video_path, '/api/demo-assets/clipvault_demo_2.0.mp4');
+    assert.equal(loaded.demo_item.local_video_path, '/api/demo-assets/clipvault_demo_3.1.mp4');
 
     // HTTP Range 206 streaming verification
     const rangeRes = await fetch(`${BASE_URL}${loaded.demo_item.local_video_path}`, {
@@ -156,7 +156,7 @@ describe('HTTP Server & MCP 15-Tool End-to-End Integration', () => {
     assert.equal(zoneEmpty.total, 0);
   });
 
-  it('exposes all 15 MCP tools cleanly via stdio JSON-RPC', async () => {
+  it('exposes all 19 MCP tools cleanly via stdio JSON-RPC (with read-only distillery search)', async () => {
     const mcp = spawn(process.execPath, [path.join(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs')], {
       cwd: APP_ROOT,
       env: { ...process.env, CLIPVAULT_DATA_DIR: tmpDir, CLIPVAULT_PORT: String(PORT) },
@@ -200,11 +200,18 @@ describe('HTTP Server & MCP 15-Tool End-to-End Integration', () => {
     mcp.kill();
 
     const tools = toolsResp?.result?.tools || [];
-    assert.equal(tools.length, 15, `expected 15 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 19, `expected 19 MCP tools, got ${tools.length}`);
     const names = new Set(tools.map((t) => t.name));
     assert.ok(names.has('clipvault_next_batch'));
     assert.ok(names.has('clipvault_extract_frames'));
     assert.ok(names.has('clipvault_repair_queue'));
     assert.ok(names.has('clipvault_unfollow_creator'));
+    assert.ok(names.has('clipvault_compound_list'));
+    assert.ok(names.has('clipvault_compound_manage'));
+    assert.ok(names.has('clipvault_compound_commit'));
+    assert.ok(names.has('clipvault_distillery_search'));
+    // Guard: no MCP mutation/deletion tools exist for user's personal distillery
+    assert.ok(!names.has('clipvault_distillery_delete'));
+    assert.ok(!names.has('clipvault_distillery_write'));
   });
 });

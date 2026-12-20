@@ -60,6 +60,8 @@ export function resolveRuntimePaths(appRoot) {
     dbPath,
     configPath: path.join(dataDir, 'clipvault.config.json'),
     mediaDir: path.join(dataDir, 'media'),
+    distilleryDir: path.join(dataDir, 'distillery'),
+    distilleryAssetsDir: path.join(dataDir, 'distillery', 'assets'),
     authDir: path.join(dataDir, 'auth'),
     workDir: path.join(dataDir, 'work'),
     inboxDir: process.env.CLIPVAULT_INBOX ? path.resolve(process.env.CLIPVAULT_INBOX) : path.join(dataDir, 'inbox'),

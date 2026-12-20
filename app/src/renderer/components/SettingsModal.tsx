@@ -2,9 +2,13 @@ import * as React from 'react';
 import { Dialog, Tabs } from 'radix-ui';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Activity,
   AlertTriangle,
   ArrowUpCircle,
+  Bell,
+  BellOff,
   BookOpen,
+  CalendarClock,
   Check,
   Copy,
   Download,
@@ -15,14 +19,19 @@ import {
   HardDrive,
   Heart,
   Info,
+  KeyRound,
   MessageSquareHeart,
   Palette,
   Play,
+  Plug,
   Plus,
   RefreshCw,
+  Save,
+  Scissors,
   Sparkles,
   Star,
   Trash2,
+  Upload,
   Wind,
   X,
   Zap,
@@ -30,6 +39,7 @@ import {
 import { toast } from 'sonner';
 import {
   api,
+  type AdapterInfo,
   type AppConfig,
   type FeedbackStatus,
   type IntegrationInfo,
@@ -39,6 +49,7 @@ import {
 } from '@/lib/api';
 import { cn, copyToClipboard, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
+import { ConfirmDialog } from './ConfirmDialog';
 import type { ParticleRect } from './CinemaParticleField';
 
 interface DesktopBridge {
@@ -48,11 +59,18 @@ interface DesktopBridge {
   openExternal?: (url: string) => Promise<void>;
   getAutoLaunch?: () => Promise<boolean>;
   setAutoLaunch?: (enabled: boolean) => Promise<boolean>;
+  openPlatformLogin?: (
+    platformId: string,
+    loginUrl: string,
+    displayName: string
+  ) => Promise<{ ok: boolean; connected: boolean; account_label?: string; reason?: string }>;
 }
+
+export type SettingsTabId = 'appearance' | 'platforms' | 'storage' | 'guide' | 'memory' | 'about';
 
 interface SettingsModalProps {
   open: boolean;
-  defaultTab?: 'appearance' | 'storage' | 'guide' | 'memory' | 'about';
+  defaultTab?: SettingsTabId;
   onOpenChange: (open: boolean) => void;
   theme: ThemeId;
   onThemeChange: (t: ThemeId) => void;
@@ -66,10 +84,14 @@ interface SettingsModalProps {
   integration: IntegrationInfo | null;
   updateInfo?: UpdateCheckResult | null;
   onCheckUpdate?: (force?: boolean) => Promise<UpdateCheckResult | null>;
+  onToggleUpdateAutoPush?: (enabled: boolean) => Promise<void>;
+  onPreviewUpdatePush?: () => void;
+  onOpenPenetrationReports?: () => void;
   feedbackStatus?: FeedbackStatus | null;
   onOpenStarDialog?: () => void;
   onStartTour?: (mode: 'brief' | 'detailed') => void;
   onLaunchDemoVideo?: () => void;
+  onOpenAiEditing?: () => void;
 }
 
 const THEMES: Array<{
@@ -150,21 +172,31 @@ export function SettingsModal({
   integration,
   updateInfo,
   onCheckUpdate,
+  onToggleUpdateAutoPush,
+  onPreviewUpdatePush,
+  onOpenPenetrationReports,
   feedbackStatus,
   onOpenStarDialog,
   onStartTour,
   onLaunchDemoVideo,
+  onOpenAiEditing,
 }: SettingsModalProps) {
-  const [tab, setTab] = React.useState<'appearance' | 'storage' | 'guide' | 'memory' | 'about'>(defaultTab);
+  const [tab, setTab] = React.useState<SettingsTabId>(defaultTab);
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('2.6.1');
+  const [appVersion, setAppVersion] = React.useState('3.1.0');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
+  const [confirmClearAllCacheOpen, setConfirmClearAllCacheOpen] = React.useState(false);
   const [checkingUpdate, setCheckingUpdate] = React.useState(false);
   const [customLimitInput, setCustomLimitInput] = React.useState('10');
+  const [adapters, setAdapters] = React.useState<AdapterInfo[]>([]);
+  const [adapterSpecPath, setAdapterSpecPath] = React.useState('');
+  const [busyAdapter, setBusyAdapter] = React.useState<string | null>(null);
+  const [platformDraft, setPlatformDraft] = React.useState<AppConfig | null>(config);
+  const [savingPlatforms, setSavingPlatforms] = React.useState(false);
   const modalShellRef = React.useRef<HTMLDivElement | null>(null);
 
   const desktop = (window as unknown as { clipvaultDesktop?: DesktopBridge }).clipvaultDesktop;
@@ -188,10 +220,20 @@ export function SettingsModal({
     } catch {}
   }, []);
 
+  const loadAdapters = React.useCallback(async () => {
+    try {
+      const res = await api.getAdapters();
+      setAdapters(res.adapters || []);
+      setAdapterSpecPath(res.adapter_spec_path || '');
+    } catch {}
+  }, []);
+
   React.useEffect(() => {
     if (!open) return;
     setTab(defaultTab);
+    if (config) setPlatformDraft(config);
     void loadStyleMemory();
+    void loadAdapters();
     void onRefreshStorage();
     if (config?.storage?.max_limit_gb) {
       setCustomLimitInput(String(config.storage.max_limit_gb));
@@ -210,7 +252,71 @@ export function SettingsModal({
     if (desktop?.getAutoLaunch) {
       desktop.getAutoLaunch().then((v) => setAutoLaunch(Boolean(v))).catch(() => {});
     }
-  }, [open, defaultTab, loadStyleMemory, onRefreshStorage, config?.storage?.max_limit_gb, desktop]);
+  }, [open, defaultTab, config, loadStyleMemory, loadAdapters, onRefreshStorage, desktop]);
+
+  const toggleDraftPlatform = (id: string) => {
+    if (!platformDraft) return;
+    const has = platformDraft.platforms.includes(id);
+    const next = has
+      ? platformDraft.platforms.filter((p) => p !== id)
+      : [...platformDraft.platforms, id];
+    if (next.length === 0) {
+      toast.info('至少需要保留 1 个视频平台');
+      return;
+    }
+    setPlatformDraft({ ...platformDraft, platforms: next });
+  };
+
+  const setDraftScopeMode = (mode: 'favorite' | 'like' | 'both') => {
+    if (!platformDraft) return;
+    const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
+    setPlatformDraft({ ...platformDraft, scopes, scope_confirmed: true });
+  };
+
+  const handleSavePlatformDraft = async () => {
+    if (!platformDraft) return;
+    setSavingPlatforms(true);
+    try {
+      await onSaveConfig({ ...platformDraft, scope_confirmed: true });
+      toast.success('平台、收藏/喜爱范围与定时穿透策略已保存，Agent 下次自动生效');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSavingPlatforms(false);
+    }
+  };
+
+  const handleSettingsAdapterAuth = async (e: React.MouseEvent, ad: AdapterInfo, action: 'login' | 'check') => {
+    e.stopPropagation();
+    setBusyAdapter(`${ad.id}:${action}`);
+    try {
+      if (action === 'login') {
+        if (desktop?.isDesktop && desktop.openPlatformLogin) {
+          toast.info(`已打开内置${ad.name}登录窗，请完成登录（成功后自动保存并关闭）`);
+          const res = await desktop.openPlatformLogin(ad.id, ad.login_url, ad.name);
+          if (res.connected) {
+            toast.success(`${ad.name}登录成功！已保存持久登录态`);
+          } else {
+            toast.warning(res.reason || '登录未完成或窗口已提前关闭');
+          }
+        } else {
+          toast.info(`正在唤起${ad.name}登录窗口，请扫码登录...`);
+          const res = await api.loginAdapter(ad.id);
+          if (res.connected) toast.success(`${ad.name}登录成功！`);
+          else toast.warning(res.reason || '登录未完成，请重试');
+        }
+      } else {
+        const res = await api.checkAdapterAuth(ad.id);
+        if (res.connected) toast.success(`${ad.name}登录态正常`);
+        else toast.warning(res.reason || `${ad.name}尚未登录或登录态已过期`);
+      }
+      await loadAdapters();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '平台操作失败');
+    } finally {
+      setBusyAdapter(null);
+    }
+  };
 
   const handleManualUpdateCheck = async () => {
     if (!onCheckUpdate) return;
@@ -268,10 +374,7 @@ export function SettingsModal({
     void patchStorageCfg({ warn_thresholds_gb: nextList }, `已更新提醒阈值：${nextList.length ? nextList.map((n) => `${n}G`).join(' / ') : '已关闭提醒'}`);
   };
 
-  const handlePruneVideos = async (clearAll: boolean) => {
-    if (clearAll && !window.confirm('确认清空全部本地缓存视频吗？（所有文字总结、要点、热评和关键帧都会完整保留，后续仍可一键重新缓存）')) {
-      return;
-    }
+  const executePruneVideos = async (clearAll: boolean) => {
     setPruning(true);
     try {
       const res = await api.pruneStorage(clearAll);
@@ -287,15 +390,28 @@ export function SettingsModal({
       toast.error(err instanceof Error ? err.message : '清理缓存失败');
     } finally {
       setPruning(false);
+      setConfirmClearAllCacheOpen(false);
     }
+  };
+
+  const handlePruneVideos = async (clearAll: boolean) => {
+    if (clearAll) {
+      setConfirmClearAllCacheOpen(true);
+      return;
+    }
+    await executePruneVideos(false);
   };
 
   const handleToggleAutoLaunch = async (checked: boolean) => {
     if (!desktop?.setAutoLaunch) return;
     try {
-      const next = await desktop.setAutoLaunch(checked);
+      const next = Boolean(await desktop.setAutoLaunch(checked));
       setAutoLaunch(next);
-      toast.success(next ? '已开启开机静默托盘自启' : '已关闭开机自启');
+      if (next === checked) {
+        toast.success(next ? '已开启开机静默托盘自启' : '已关闭开机自启');
+      } else {
+        toast.warning('Windows 拒绝写入开机自启项（可能被系统安全策略拦截），当前仍为关闭状态');
+      }
     } catch {
       toast.error('设置开机自启失败');
     }
@@ -367,16 +483,17 @@ export function SettingsModal({
 
                 <Tabs.Root
                   value={tab}
-                  onValueChange={(v) => setTab(v as 'appearance' | 'storage' | 'guide' | 'memory' | 'about')}
+                  onValueChange={(v) => setTab(v as SettingsTabId)}
                   className="flex flex-col flex-1 min-h-0"
                 >
-                  <Tabs.List className="px-5 pt-3 pb-2 border-b border-[var(--cv-border)] flex items-center gap-2 shrink-0 bg-[var(--cv-inset)] flex-wrap">
+                  <Tabs.List className="px-5 pt-3 pb-2 border-b border-[var(--cv-border)] flex items-center gap-1.5 shrink-0 bg-[var(--cv-inset)] flex-wrap">
                     {[
                       { id: 'appearance', label: '界面风格', icon: <Palette className="w-3.5 h-3.5" /> },
-                      { id: 'storage', label: '视频与存储守护', icon: <HardDrive className="w-3.5 h-3.5" /> },
+                      { id: 'platforms', label: '平台与抓取', icon: <Plug className="w-3.5 h-3.5" /> },
+                      { id: 'storage', label: '视频与存储', icon: <HardDrive className="w-3.5 h-3.5" /> },
                       { id: 'guide', label: '操作指南', icon: <BookOpen className="w-3.5 h-3.5" /> },
                       { id: 'memory', label: 'AI 风格记忆', icon: <Sparkles className="w-3.5 h-3.5" /> },
-                      { id: 'about', label: '版本与关于', icon: <Info className="w-3.5 h-3.5" /> },
+                      { id: 'about', label: '版本与更新', icon: <Info className="w-3.5 h-3.5" /> },
                     ].map((t) => (
                       <Tabs.Trigger
                         key={t.id}
@@ -535,6 +652,291 @@ export function SettingsModal({
                         <span className="text-[12.5px] font-medium">{autoLaunch ? '已开启' : '已关闭'}</span>
                       </label>
                     </section>
+                  </Tabs.Content>
+
+                  {/* TAB 1.5: Native Platforms, Favorite/Like Scope & Schedule (All in Settings!) */}
+                  <Tabs.Content value="platforms" className="cv-scroller flex-1 overflow-y-auto p-5 space-y-5 outline-none">
+                    {platformDraft && (
+                      <>
+                        {/* Scope & Schedule Top Bar — Impossible to miss! */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
+                            <div className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                              1. 抓取范围（收藏 / 喜爱）
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {([
+                                ['favorite', '仅收藏'],
+                                ['like', '仅喜爱'],
+                                ['both', '都要(去重)'],
+                              ] as const).map(([val, label]) => {
+                                const curMode =
+                                  platformDraft.scopes.includes('favorite') && platformDraft.scopes.includes('like')
+                                    ? 'both'
+                                    : platformDraft.scopes.includes('like')
+                                      ? 'like'
+                                      : 'favorite';
+                                const active = curMode === val;
+                                return (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => setDraftScopeMode(val)}
+                                    className={cn(
+                                      'h-9 rounded-[9px] text-[12.5px] font-semibold border transition-colors cursor-pointer',
+                                      active
+                                        ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)]'
+                                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                                    )}
+                                  >
+                                    {label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
+                              推荐「仅收藏」防止随手赞混入；选「都要」时同条视频会自动合并去重并标记为「赞+藏」。
+                            </p>
+                          </section>
+
+                          <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
+                            <div className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] inline-flex items-center gap-1.5">
+                              <CalendarClock className="w-3.5 h-3.5" />
+                              <span>2. 首次条数与每日定时</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <label className="inline-flex items-center gap-2 text-[12.5px] font-medium cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={platformDraft.schedule.enabled}
+                                  onChange={(e) =>
+                                    setPlatformDraft({
+                                      ...platformDraft,
+                                      schedule: { ...platformDraft.schedule, enabled: e.target.checked },
+                                    })
+                                  }
+                                  className="w-4 h-4 cursor-pointer"
+                                />
+                                <span>定时提醒</span>
+                              </label>
+                              <input
+                                type="time"
+                                value={platformDraft.schedule.time}
+                                onChange={(e) =>
+                                  setPlatformDraft({
+                                    ...platformDraft,
+                                    schedule: { ...platformDraft.schedule, time: e.target.value || '23:00' },
+                                  })
+                                }
+                                className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12.5px] font-semibold"
+                              />
+                              <div className="inline-flex items-center gap-1.5 text-[12px] text-[var(--cv-ink-2)]">
+                                <span>首次 Top</span>
+                                <input
+                                  type="number"
+                                  min={3}
+                                  max={60}
+                                  value={platformDraft.initial_top_n}
+                                  onChange={(e) =>
+                                    setPlatformDraft({
+                                      ...platformDraft,
+                                      initial_top_n: Math.max(3, Math.min(60, Number(e.target.value) || 15)),
+                                    })
+                                  }
+                                  className="w-14 h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12.5px] font-bold text-center"
+                                />
+                              </div>
+                            </div>
+                            <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
+                              首次只穿透最有价值 Top {platformDraft.initial_top_n}，此后每日新增多少穿透多少（全量增量）。
+                            </p>
+                          </section>
+                        </div>
+
+                        {/* 6 Native Specialized Platforms + Add Custom Platform */}
+                        <section className="space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
+                              3. 原生专精平台（已内置 {adapters.length} 大平台 · 点击卡片启用/停用）
+                            </h3>
+                            <div className="flex items-center gap-2">
+                              {onOpenPenetrationReports && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onOpenChange(false);
+                                    onOpenPenetrationReports();
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11.5px] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] cursor-pointer"
+                                >
+                                  <Activity className="w-3.5 h-3.5" />
+                                  <span>查看历史战报</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {adapters.map((ad) => {
+                              const checked = platformDraft.platforms.includes(ad.id);
+                              const isChecking = busyAdapter === `${ad.id}:check`;
+                              const isLogging = busyAdapter === `${ad.id}:login`;
+                              return (
+                                <div
+                                  key={ad.id}
+                                  onClick={() => toggleDraftPlatform(ad.id)}
+                                  role="button"
+                                  tabIndex={0}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      toggleDraftPlatform(ad.id);
+                                    }
+                                  }}
+                                  className={cn(
+                                    'p-3.5 rounded-[12px] border text-left transition-all cursor-pointer space-y-2',
+                                    checked
+                                      ? 'border-[var(--cv-accent)] bg-[var(--cv-accent-soft)]/45'
+                                      : 'border-[var(--cv-border)] bg-[var(--cv-inset)] hover:border-[var(--cv-border-strong)]'
+                                  )}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-semibold text-[13.5px] text-[var(--cv-ink)]">{ad.name}</span>
+                                    <span
+                                      className={cn(
+                                        'px-2 py-0.5 rounded-full text-[10.5px] font-semibold',
+                                        checked
+                                          ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)]'
+                                          : 'bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
+                                      )}
+                                    >
+                                      {checked ? '已启用' : '未启用'}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0 line-clamp-2">
+                                    {ad.description}
+                                  </p>
+                                  {Array.isArray(ad.specialty_tags) && ad.specialty_tags.length > 0 && (
+                                    <div className="flex flex-wrap gap-1">
+                                      {ad.specialty_tags.map((tag) => (
+                                        <span
+                                          key={tag}
+                                          className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-2)]"
+                                        >
+                                          {tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--cv-border)]/70">
+                                    <span
+                                      className={cn(
+                                        'text-[11px] font-medium truncate',
+                                        ad.connected ? 'text-[var(--cv-done)]' : 'text-[var(--cv-ink-2)]'
+                                      )}
+                                    >
+                                      {ad.connected ? `● ${ad.account_label || '已登录'}` : '○ 尚未登录'}
+                                    </span>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {ad.id === 'channels' && (
+                                        <label
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500 hover:text-white cursor-pointer transition-colors"
+                                          title="直接上传微信视频号本地 MP4 零风控入库"
+                                        >
+                                          <Upload className="w-3 h-3" />
+                                          <span>传MP4</span>
+                                          <input
+                                            type="file"
+                                            accept=".mp4,.mov,.mkv,.webm,video/*"
+                                            className="hidden"
+                                            onChange={async (ev) => {
+                                              const f = ev.target.files?.[0];
+                                              ev.target.value = '';
+                                              if (!f) return;
+                                              setBusyAdapter('channels:upload');
+                                              try {
+                                                await api.uploadChannelsVideo(f, { platform: 'channels', workspace_scope: 'vault', mode: 'next' });
+                                                toast.success(`已导入视频号《${f.name}》到主知识库`);
+                                                await loadAdapters();
+                                              } catch (err) {
+                                                toast.error(err instanceof Error ? err.message : '导入失败');
+                                              } finally {
+                                                setBusyAdapter(null);
+                                              }
+                                            }}
+                                          />
+                                        </label>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(busyAdapter)}
+                                        onClick={(e) => handleSettingsAdapterAuth(e, ad, 'login')}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer disabled:opacity-50"
+                                      >
+                                        <KeyRound className="w-3 h-3" />
+                                        <span>{isLogging ? '登录中...' : ad.id === 'channels' ? '助手扫码' : ad.id === 'youtube' ? '账号登录' : '扫码登录'}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(busyAdapter)}
+                                        onClick={(e) => handleSettingsAdapterAuth(e, ad, 'check')}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] cursor-pointer disabled:opacity-50"
+                                      >
+                                        <RefreshCw className={cn('w-3 h-3', isChecking && 'animate-spin')} />
+                                        <span>检测</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+
+                            {/* Add Custom Platform Card */}
+                            <div className="p-3.5 rounded-[12px] border border-dashed border-[var(--cv-border-strong)] bg-[var(--cv-inset)]/60 flex flex-col justify-between gap-2.5 sm:col-span-2">
+                              <div className="flex items-start justify-between gap-3 flex-wrap">
+                                <div className="space-y-0.5">
+                                  <div className="font-semibold text-[13px] text-[var(--cv-ink)] inline-flex items-center gap-1.5">
+                                    <Plus className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
+                                    <span>需要添加其他平台（如知乎 / 西瓜 / TikTok / X）？</span>
+                                  </div>
+                                  <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0">
+                                    无需改核心代码：复制下面指令发给你的 Agent（豆包 / Codex / Claude），按标准 3 命令协议生成新适配器放入 <code className="font-mono">src/adapters/</code> 后重启即自动出现。
+                                  </p>
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="subtle"
+                                  onClick={async () => {
+                                    const prompt = `请帮我为 ClipVault 新增一个自定义视频平台适配器：先读取规范文件 ${adapterSpecPath || 'app/src/adapters/ADAPTER_SPEC.md'}，按照 3 命令标准协议在 src/adapters/<平台id>/ 下生成 adapter.json 与采集脚本，并做语法和 check-auth 自检。我想新增的平台是：【在这里写平台名】`;
+                                    await copyToClipboard(prompt);
+                                    toast.success('已复制「添加新平台」指令，粘贴发给你的 Agent 并填上平台名即可！');
+                                  }}
+                                >
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>复制「让 Agent 添加新平台」指令</span>
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        </section>
+
+                        <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--cv-border)]">
+                          <span className="text-[11.5px] text-[var(--cv-ink-muted)]">
+                            当前已选：{platformDraft.platforms.length} 个平台 · 范围：
+                            {platformDraft.scopes.includes('favorite') && platformDraft.scopes.includes('like')
+                              ? '收藏 + 喜爱'
+                              : platformDraft.scopes.includes('like')
+                                ? '仅喜爱'
+                                : '仅收藏'}
+                          </span>
+                          <Button variant="primary" size="sm" disabled={savingPlatforms} onClick={() => void handleSavePlatformDraft()}>
+                            <Save className="w-3.5 h-3.5" />
+                            <span>{savingPlatforms ? '保存中...' : '保存平台与抓取策略'}</span>
+                          </Button>
+                        </div>
+                      </>
+                    )}
                   </Tabs.Content>
 
                   {/* TAB 2: Video Cache & Disk Threshold Guard */}
@@ -809,16 +1211,16 @@ export function SettingsModal({
 
                   {/* TAB 3: User Guide */}
                   <Tabs.Content value="guide" className="cv-scroller flex-1 overflow-y-auto p-5 space-y-4 outline-none">
-                    {/* Interactive Pink-Heart Spotlight Onboarding & Built-in 2.0 Demo Launcher */}
+                    {/* Interactive Pink-Heart Spotlight Onboarding & Built-in 3.1 Demo Launcher */}
                     {(onStartTour || onLaunchDemoVideo) && (
                       <section className="p-4 rounded-[14px] border border-pink-400/35 bg-gradient-to-r from-pink-500/[0.06] via-[var(--cv-inset)] to-sky-500/[0.05] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div className="space-y-0.5">
                           <div className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--cv-ink)]">
                             <Heart className="w-4 h-4 text-pink-500 fill-pink-500/70" />
-                            <span>交互式新手引导 & 实机 2.0 演示视频</span>
+                            <span>交互式新手引导 & 实机 3.1 演示视频</span>
                           </div>
                           <p className="m-0 text-[11.5px] text-[var(--cv-ink-2)] leading-relaxed">
-                            随时重温灰雾粉边爱心聚焦引导，或直接点开内置 1 分钟中文口播演示片体验双栏放映室（体验后可一键移除）。
+                            随时重温灰雾粉边爱心聚焦引导，或直接点开内置 3.1 中文口播实机演示片体验双栏放映室与沉淀池（体验后可一键移除）。
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5 flex-wrap shrink-0">
@@ -833,7 +1235,7 @@ export function SettingsModal({
                                 }}
                               >
                                 <Sparkles className="w-3.5 h-3.5" />
-                                <span>简短引导</span>
+                                <span>3.1 简短引导</span>
                               </Button>
                               <Button
                                 size="sm"
@@ -843,7 +1245,7 @@ export function SettingsModal({
                                   window.setTimeout(() => onStartTour('detailed'), 120);
                                 }}
                               >
-                                <span>详细引导</span>
+                                <span>详细全览</span>
                               </Button>
                             </>
                           )}
@@ -857,29 +1259,80 @@ export function SettingsModal({
                               }}
                             >
                               <Play className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
-                              <span>看演示视频</span>
+                              <span>看 3.1 演示片</span>
                             </Button>
                           )}
                         </div>
                       </section>
                     )}
 
+                    {/* Open AI Editing Tools Hub Entry Banner */}
+                    {onOpenAiEditing && (
+                      <section className="p-4 rounded-[14px] border border-violet-500/35 bg-gradient-to-r from-violet-500/[0.08] via-[var(--cv-inset)] to-amber-500/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--cv-ink)]">
+                            <Scissors className="w-4 h-4 text-violet-500" />
+                            <span>接入 AI 剪辑工具（推荐豆包 / Codex 剪辑 · 阿杜导演等）</span>
+                          </div>
+                          <p className="m-0 text-[11.5px] text-[var(--cv-ink-2)] leading-relaxed">
+                            ClipVault 负责上游拆解与知识沉淀，下游剪辑零捆绑：一键复制接入指令发给你的 Agent，即可打通本机自动剪辑或阿杜导演 .motion 生态。
+                          </p>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          className="shrink-0"
+                          onClick={() => {
+                            onOpenChange(false);
+                            window.setTimeout(() => onOpenAiEditing(), 120);
+                          }}
+                        >
+                          <Scissors className="w-3.5 h-3.5" />
+                          <span>打开 AI 剪辑接入</span>
+                        </Button>
+                      </section>
+                    )}
+
+                    {/* v3.1 Upgrade & Quick Tutorial Card */}
+                    <section className="p-4 rounded-[14px] border border-emerald-500/30 bg-emerald-500/[0.05] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="text-[12.5px] font-bold text-emerald-700 dark:text-emerald-300">
+                          ✦ ClipVault 3.1 更新速览教程（旧版 2.x 无损升级指南）
+                        </div>
+                        <span className="text-[11px] text-[var(--cv-ink-muted)]">数据 100% 保留 · 升级后给 Agent 发一遍 3.1 指令即可</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11.5px] text-[var(--cv-ink-2)] leading-relaxed">
+                        <div className="p-2.5 rounded-[10px] bg-[var(--cv-surface)] border border-[var(--cv-border)]">
+                          <strong className="text-[var(--cv-ink)]">① 6 大原生平台全齐：</strong>在「设置 → 平台与抓取」启用抖音、微信视频号、B站、小红书、快手与 YouTube，可自由勾选仅收藏 / 仅喜爱 / 都要。
+                        </div>
+                        <div className="p-2.5 rounded-[10px] bg-[var(--cv-surface)] border border-[var(--cv-border)]">
+                          <strong className="text-[var(--cv-ink)]">② 双栏「✦ 沉淀笔记」精密堆叠：</strong>在放映室点顶栏「沉淀笔记」，左栏视频与伴读精密双层堆叠（点顶部露出条上浮切换、播片不中断），右栏写完即永久留存，删原视频不丢笔记。
+                        </div>
+                        <div className="p-2.5 rounded-[10px] bg-[var(--cv-surface)] border border-[var(--cv-border)]">
+                          <strong className="text-[var(--cv-ink)]">③ 复利工作站 + 接入 AI 剪辑工具：</strong>把对标视频隔离拆解出黄金 3 秒钩子与分镜，点「接入 AI 剪辑工具」一键发给豆包 / Codex 或阿杜导演成片。
+                        </div>
+                        <div className="p-2.5 rounded-[10px] bg-[var(--cv-surface)] border border-[var(--cv-border)]">
+                          <strong className="text-[var(--cv-ink)]">④ 4-Tab 结构化编辑 + 应用内直下更新：</strong>编辑卡片分 4 大分区再也不迷路；所有重要写入与删除均需二次确认；后续新版本支持应用内直下安装。
+                        </div>
+                      </div>
+                    </section>
+
                     <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       {[
                         {
-                          step: '01 一次扫码',
-                          title: '登录你选的平台',
-                          desc: '点顶栏「每晚自动穿透」→ 选抖音/范围/定时 → 点「扫码登录」一次即可长期免登。',
+                          step: '01 选平台 + 一次登录',
+                          title: '6 大原生平台任选',
+                          desc: '点「设置 → 平台与抓取」勾平台与收藏/喜爱范围，扫码登录一次（视频号支持 MP4 零风控拖入），每晚 23:00 自动穿透。',
                         },
                         {
-                          step: '02 放映室边播边看',
-                          title: '视频秒播 + 重点高亮',
-                          desc: '新视频自动视觉无损缓存本地，点开卡片即享双栏放映室：播到哪段右侧重点就亮哪段。',
+                          step: '02 放映室边播边沉淀',
+                          title: '精密堆叠 · 删片保笔记',
+                          desc: '点开卡片秒播本地原片；点「✦ 沉淀笔记」边看边总结精华入「个人沉淀池」，看完即可释放大体积 MP4 腾空间。',
                         },
                         {
-                          step: '03 全权交给 Agent',
-                          title: '一切运维一句话搞定',
-                          desc: '点重点关注后由 Agent 精选近 1 年 15 精品 + 48h 新作；补缓存、改定时、调空间上限直接说。',
+                          step: '03 复利拆解 + AI 剪辑',
+                          title: '全权交给 Agent 闭环',
+                          desc: '把爆款送进独立「复利视频工作站」拆出钩子与分镜，再点「接入 AI 剪辑工具」一键交给豆包 / Codex 或阿杜导演成片。',
                         },
                       ].map((g) => (
                         <div key={g.step} className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-1">
@@ -890,7 +1343,7 @@ export function SettingsModal({
                       ))}
                     </section>
 
-                    {/* 1-Click Copy 2.0 Agent Full Playbook Prompt */}
+                    {/* 1-Click Copy 3.1 Agent Full Playbook Prompt */}
                     {integration?.agent_prompt && (
                       <section
                         className="p-4 rounded-[12px] border space-y-2"
@@ -905,7 +1358,7 @@ export function SettingsModal({
                               一键教会你的 Agent 干活（发给豆包 / Claude / Codex / OpenClaw 等）
                             </h3>
                             <p className="text-[11.5px] text-[var(--cv-ink-2)] m-0 mt-0.5">
-                              已内置 2.2 分批强制注入（每批 3 条 + 服务端硬质检防偷懒）：默认仅扫收藏并先确认范围、新视频必可播、带 [MM:SS] 同步时间码、评论热评、重点博主免贴链接自动搜人（1 年 15 精品+48h 新作）与存储守护。
+                              已内置 3.1 全能力：6 大原生平台（抖音/视频号/B站/小红书/快手/YouTube）+ 独立「复利视频工作站」+ 永久「个人沉淀池」只读保护 + AI 剪辑工具联动（豆包/Codex、阿杜导演等）+ 19 工具 MCP。
                             </p>
                           </div>
                           <Button
@@ -914,11 +1367,11 @@ export function SettingsModal({
                             className="shrink-0"
                             onClick={async () => {
                               await copyToClipboard(integration.agent_prompt);
-                              toast.success('已复制 ClipVault 2.2 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
+                              toast.success('已复制 ClipVault 3.1 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
                             }}
                           >
                             <Copy className="w-3.5 h-3.5" />
-                            <span>一键复制 2.2 指令</span>
+                            <span>一键复制 3.1 指令</span>
                           </Button>
                         </div>
                         <pre className="m-0 p-2.5 max-h-[112px] overflow-y-auto cv-scroller rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink-2)]">
@@ -935,9 +1388,9 @@ export function SettingsModal({
                         {[
                           ['Space', '播放 / 暂停视频'],
                           ['← / →', '快退 / 快进 5 秒'],
-                          ['M / F', '静音 / 全屏观看'],
+                          ['Alt + S', '沉淀模式下翻转双层堆叠'],
                           ['J / K', '放映室切下/上一条'],
-                          ['S / D', '标星 / 标记已吸收'],
+                          ['Ctrl + S', '保存卡片编辑 / 确认沉淀'],
                           ['Ctrl + K', '全局搜索与快捷面板'],
                         ].map(([k, d]) => (
                           <div key={k} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--cv-surface)] border border-[var(--cv-border)]">
@@ -951,14 +1404,14 @@ export function SettingsModal({
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
-                          接入支持 MCP 的 Agent（15 个全权运维工具）
+                          接入支持 MCP 的 Agent（19 个全权运维工具）
                         </h3>
                         <Button
                           size="sm"
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault 2.6 MCP 配置 JSON');
+                            toast.success('已复制 ClipVault 3.1 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />
@@ -969,7 +1422,7 @@ export function SettingsModal({
                         • <strong>任意 Agent 通用（如豆包）</strong>：直接让它读本地目录索引{' '}
                         <code className="font-mono text-[11px]">{integration?.catalog_index_path || 'data/catalog_index.md'}</code>{' '}
                         或运行 <code className="font-mono text-[11px]">node search-cli.mjs search "关键词"</code>。<br />
-                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 15 个全权工具（分批领活 <code className="font-mono text-[11px]">clipvault_next_batch</code>、自主定点抽帧 <code className="font-mono text-[11px]">clipvault_extract_frames</code>、失败自动补录 <code className="font-mono text-[11px]">clipvault_repair_queue</code>、查库、重点博主、补缓存旧视频、查/清存储、改配置与风格记忆）。
+                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Codex / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 19 个工具（含 3.1 个人沉淀池只读检索 <code className="font-mono text-[11px]">clipvault_distillery_search</code>、复利工作站 <code className="font-mono text-[11px]">clipvault_compound_list / manage / commit</code>、分批领活 <code className="font-mono text-[11px]">clipvault_next_batch</code>、定点抽帧 <code className="font-mono text-[11px]">clipvault_extract_frames</code>、失败自动补录 <code className="font-mono text-[11px]">clipvault_repair_queue</code>、重点博主与存储守护）。
                       </p>
                       <pre className="m-0 p-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] overflow-x-auto">
                         {mcpSnippet}
@@ -1124,6 +1577,19 @@ export function SettingsModal({
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
+                          {onPreviewUpdatePush && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                onOpenChange(false);
+                                onPreviewUpdatePush();
+                              }}
+                              title="预览右上角自动推送更新卡片效果"
+                            >
+                              <span>预览推送卡片</span>
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="subtle"
@@ -1137,14 +1603,55 @@ export function SettingsModal({
                             <Button
                               size="sm"
                               variant="primary"
-                              onClick={() => openExternal(updateInfo.release_url)}
+                              onClick={() => {
+                                if (onPreviewUpdatePush) {
+                                  onOpenChange(false);
+                                  onPreviewUpdatePush();
+                                } else {
+                                  openExternal(updateInfo.release_url);
+                                }
+                              }}
                             >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>前往下载 v{updateInfo.latest_version}</span>
+                              <Download className="w-3.5 h-3.5" />
+                              <span>应用内直下 v{updateInfo.latest_version}</span>
                             </Button>
                           )}
                         </div>
                       </div>
+
+                      {/* Persistent Auto-Push Update Toggle (User can cancel/re-enable anytime) */}
+                      {onToggleUpdateAutoPush && (
+                        <div className="pt-2.5 border-t border-[var(--cv-border)] flex items-center justify-between gap-3 flex-wrap">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {updateInfo?.auto_push_enabled === false ? (
+                              <BellOff className="w-4 h-4 text-[var(--cv-ink-muted)] shrink-0" />
+                            ) : (
+                              <Bell className="w-4 h-4 text-[var(--cv-accent)] shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                                启动时自动推送新版本提醒
+                              </div>
+                              <div className="text-[11px] text-[var(--cv-ink-muted)]">
+                                {updateInfo?.auto_push_enabled === false
+                                  ? '已取消自动推送；不会主动弹窗，随时可点击上方「检查更新」手动检测。'
+                                  : '开启后发现 GitHub 新版本会在右上角温和推送，可随时跳过或一键取消自动推送。'}
+                              </div>
+                            </div>
+                          </div>
+                          <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={updateInfo?.auto_push_enabled !== false}
+                              onChange={(e) => void onToggleUpdateAutoPush(e.target.checked)}
+                              className="w-4 h-4 cursor-pointer"
+                            />
+                            <span className="text-[12px] font-medium">
+                              {updateInfo?.auto_push_enabled === false ? '已取消推送' : '自动推送'}
+                            </span>
+                          </label>
+                        </div>
+                      )}
 
                       {updateInfo?.has_update && updateInfo.release_notes && (
                         <div className="p-3 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink-2)] max-h-[140px] overflow-y-auto cv-scroller whitespace-pre-wrap leading-relaxed">
@@ -1255,6 +1762,22 @@ export function SettingsModal({
           </Dialog.Portal>
         )}
       </AnimatePresence>
+
+      <ConfirmDialog
+        open={confirmClearAllCacheOpen}
+        tone="warning"
+        title="确认清空全部本地视频缓存？"
+        description="将清理本地精压 MP4 缓存文件以快速释放硬盘占用空间。"
+        details={[
+          '你在「个人沉淀池」写下的所有笔记与独立备份的关键帧 100% 永久保留',
+          '主知识库的所有文字总结、时间轴要点、热评与原关键帧均完整保留，后续需要观看仍可一键重缓存',
+        ]}
+        confirmLabel="确认清空视频缓存"
+        cancelLabel="先保留"
+        busy={pruning}
+        onConfirm={() => executePruneVideos(true)}
+        onCancel={() => setConfirmClearAllCacheOpen(false)}
+      />
     </Dialog.Root>
   );
 }

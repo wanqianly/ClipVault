@@ -1,7 +1,22 @@
-# ClipVault 2.2 Agent 执行手册（AGENT_BOOTSTRAP.md）
+# ClipVault 3.1 Agent 执行手册（AGENT_BOOTSTRAP.md）
 
-> 专供外部 AI Agent（豆包、Antigravity、Claude、Codex、OpenMausBot、OpenClaw、Cursor 等）直接执行。
-> **核心分工**：主人只管刷精华、放视频、提需求；部署自检、登录提醒、全量穿透、视频本地可播、重点博主追更与日常维护全部由你完成。
+> 专供外部 AI Agent（豆包、Codex、Antigravity、Claude、OpenClaw、Cursor 等）直接执行。
+> **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、6 大平台登录提醒、全量穿透、视频本地可播、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
+
+## 3.1 原生 6 大平台专精、三域强隔离与 AI 剪辑生态铁律
+
+1. **6 大原生平台专精**：
+   - `douyin`（抖音）：收藏/喜爱/重点博主、高赞热评、防错片时长校验、3 级自动寻人；
+   - `channels`（微信视频号）：诚实零风控——不假装存在网页收藏 API，通过 `data/channels_inbox/` 监听 + 桌面端拖拽直传 MP4 零风控 L4 穿透 + 可选微信视频号助手扫码窗；
+   - `bilibili`（哔哩哔哩）：WBI 签名 API、多收藏夹、**官方/AI 字幕秒转 `[MM:SS]` 逐字稿免 Whisper 提速 10× 升 L4**、H.264 1080P DASH 无损合流；
+   - `xiaohongshu`（小红书）：保留 `xsec_token` 拦截、图文高清幻灯片 + 无水印视频双模、遇验证滑块诚实熔断；
+   - `kuaishou`（快手）：GraphQL 收藏/热评/无水印原片直出；
+   - `youtube`（YouTube 油管）：稍后观看（收藏）/ 点赞列表 / 频道主追踪、**官方/自动中英字幕秒转免 Whisper**、原片官方章节切分与高赞热评。
+2. **三域强隔离与个人沉淀池写保护铁律**：
+   - **主知识库 + 重点博主专区**：`workspace_scope = 'vault'`、`role = 'follow'`；
+   - **复利视频工作站（Compound Studio）**：`workspace_scope = 'benchmark'`、`role = 'benchmark'`；凡标记为对标博主或对标视频的条目，**严禁**混入主知识库或重点关注博主专区；夜间增量穿透时对标博主新作自动归入 `workspace_scope = 'benchmark'`，绝不污染主库；
+   - **个人知识沉淀池（`distilled_notes` / `data/distillery/`）**：属于主人独有长期知识资产。Agent 仅可通过 MCP `clipvault_distillery_search` **只读查阅**以辅助回答或二次创作，**严禁未经主人明确指令擅自修改、覆盖或删除沉淀笔记**。
+3. **开放生态联动（接入 AI 剪辑工具 · 零捆绑）**：当主人希望把复利工作站改写好的脚本或沉淀池原创笔记直接剪成成片时，支持一键对接多款下游 AI 剪辑工具——**① 豆包 / Codex AI 自动剪辑（首推：直接用本机 FFmpeg / Python / Remotion / 字幕合成自动出片）**、**② 第三方开源项目「阿杜导演」（`github.com/adunext/adudir-open` / `.motion` / MEP）**、**③ Remotion / FFmpeg 代码剪辑管线**、**④ 剪映 / 自定义工具**。桌面端已在侧栏、工作站、沉淀池与设置页提供「接入 AI 剪辑工具」一键复制交接包。
 
 ## 术语与按需参考指针
 
@@ -52,7 +67,7 @@ node "<pipeline_cli>" plan
 1. 若 `plan` 返回 `ok: false`（如 `partial_catalog_failure` / `catalog_timeout`），说明某列表在显式窗重试后仍未抓到，**严禁当作 0 新增跳过**，先排查登录/网络后重试 `plan`。
 2. `creators_needing_agent_action` 非空 → 仅在自动寻人遇到多个重名候选时，把候选（昵称 + 粉丝数 + 简介）发给主人确认哪一位，再运行 `node "<pipeline_cli>" follow --nickname "<昵称>" --url "<候选链接>"` 并重跑 `plan`。
 3. `creator_selection_pools` 非空 → 最近 48 小时新作全收 + 结合主人记忆从近 1 年（365 天内）候选中挑出最值钱的 15 条精品；已初始化博主增量仅抓上次同步后新作，不再误穿老片。
-4. 常规范围（按主人配置的仅收藏 / 仅喜爱 / 都要）→ 首次运行选 Top 15（其余自动归冷库）；日常增量全量收录全部新增条目（若冷库旧喜爱/博主片被主人新加进「收藏」，也会自动升格穿透）；顺手检查 `repair_queue_summary` 必要时跑 `node "<pipeline_cli>" repair` 自愈。
+4. **常规范围与复利工作站拆解**：常规范围按主人配置收录（首次 Top 15，之后全量增量）；同时检查 `plan_latest.json` 中的 `compound_benchmark_summary`，对「复利视频工作站」排期（`next`）或立即（`now`）的对标博主/视频完成深度爆款拆解（黄金 3 秒钩子、5 段式节奏切片、爆款成因、评论区痛点选题、一键复刻脚本骨架与分镜表），通过 `node "<pipeline_cli>" compound-commit <file.json>` 或 MCP `clipvault_compound_commit` 提交（保持 `workspace_scope='benchmark'` 隔离）。顺手检查 `repair_queue_summary` 必要时跑 `node "<pipeline_cli>" repair` 自愈。
 
 **完成标准**：得到完整且无 `incomplete_scopes` 阻断的待穿透 `video_key` 列表。
 
@@ -90,6 +105,6 @@ node "<pipeline_cli>" prepare --batch-size 3
 
 ---
 
-## 能力速查（15 工具 MCP 优先，CLI 全等价）
+## 能力速查（19 工具 MCP 3.1 优先，CLI 全等价）
 
-`next-batch` · `extract-frames` · `repair` · `cache-video` · `storage` · `creators` / `follow` / `unfollow` · `config` · `search-cli.mjs`。详细映射与故障自愈见 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)。
+`next-batch` · `extract-frames` · `repair` · `compound-list` / `compound-commit` · `clipvault_distillery_search`（只读）· `cache-video` · `storage` · `creators` / `follow` / `unfollow` · `config` · `search-cli.mjs`。详细映射与故障自愈见 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)。
