@@ -11,11 +11,13 @@ import {
   MessageSquare,
   Pin,
   Play,
+  Sparkles,
   Star,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { VideoItem } from '@/lib/api';
 import {
+  buildAgentCoreIdeaPrompt,
   cn,
   copyToClipboard,
   formatCompactNum,
@@ -421,6 +423,21 @@ export const VideoCard = React.memo(function VideoCard({
         </div>
 
         <div className="flex items-center gap-1 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">
+          <button
+            type="button"
+            data-card-copy-core-idea="true"
+            onClick={async (e) => {
+              e.stopPropagation();
+              const text = buildAgentCoreIdeaPrompt(item);
+              await copyToClipboard(text);
+              toast.success(`已复制《${item.title.slice(0, 18)}》的 AI 核心思想，直接发给 Agent 即可复用`);
+            }}
+            title="一键复制 AI 核心思想与重点（直接粘贴给 Agent 复用）"
+            aria-label="一键复制 AI 核心思想"
+            className="h-6 w-6 rounded-[6px] border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:border-sky-500 hover:bg-sky-500/20 inline-flex items-center justify-center cursor-pointer"
+          >
+            <Sparkles className="w-3 h-3" />
+          </button>
           {onSnoozeVideo && !item.is_demo && (
             <button
               type="button"

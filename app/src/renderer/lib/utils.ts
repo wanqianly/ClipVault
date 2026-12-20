@@ -239,3 +239,109 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     }
   }
 }
+
+export interface CoreIdeaVideoLike {
+  title: string;
+  platform?: string;
+  author?: string;
+  category?: string;
+  content_type?: string;
+  tldr?: string;
+  plain_explainer?: string;
+  key_points?: string[];
+  steps?: string[];
+  pitfalls?: string;
+  comment_highlights?: string;
+  resources?: string[];
+  user_notes?: string;
+}
+
+/**
+ * Builds a high-density, directly reusable "AI Core Idea & Key Points" prompt block
+ * designed to paste straight into any AI Agent (Doubao, Codex, Claude, Antigravity, etc.)
+ * so the Agent immediately absorbs and reuses the video's methodology without transcript bloat.
+ */
+export function buildAgentCoreIdeaPrompt(item: CoreIdeaVideoLike): string {
+  const plat = PLATFORM_META[item.platform || '']?.label || item.platform || '短视频';
+  const ctype = item.content_type ? formatContentType(item.content_type) : '';
+  const metaBits = [plat, item.author ? `@${item.author}` : '', item.category || '', ctype].filter(Boolean);
+
+  const lines: string[] = [
+    `# AI 核心思想与重点复用包 · 《${item.title || '未命名视频'}》`,
+    `> 来源：${metaBits.join(' · ')}`,
+    '',
+  ];
+
+  if (item.tldr?.trim()) {
+    lines.push('## 一、核心思想（一句话结论）', item.tldr.trim(), '');
+  }
+
+  if (item.plain_explainer?.trim()) {
+    lines.push('## 二、底层逻辑与通俗拆解', item.plain_explainer.trim(), '');
+  }
+
+  const keyPoints = (Array.isArray(item.key_points) ? item.key_points : [])
+    .map((kp) => String(kp || '').replace(/^(?:\[|【)\d{1,2}:\d{2}(?::\d{2})?(?:\]|】)\s*/, '').trim())
+    .filter(Boolean);
+  if (keyPoints.length > 0) {
+    lines.push('## 三、核心重点与方法框架', ...keyPoints.map((kp, i) => `${i + 1}. ${kp}`), '');
+  }
+
+  const steps = (Array.isArray(item.steps) ? item.steps : []).map((s) => String(s || '').trim()).filter(Boolean);
+  if (steps.length > 0) {
+    lines.push('## 四、可执行实操步骤', ...steps.map((s, i) => `${i + 1}. ${s}`), '');
+  }
+
+  if (item.pitfalls?.trim()) {
+    lines.push('## 五、前提限制与避坑边界', item.pitfalls.trim(), '');
+  }
+
+  if (item.comment_highlights?.trim()) {
+    lines.push('## 六、高价值补充洞见（评论区精华）', item.comment_highlights.trim(), '');
+  }
+
+  const resources = (Array.isArray(item.resources) ? item.resources : []).map((r) => String(r || '').trim()).filter(Boolean);
+  if (resources.length > 0) {
+    lines.push('## 七、涉及工具与参考资源', ...resources.map((r) => `- ${r}`), '');
+  }
+
+  if (item.user_notes?.trim()) {
+    lines.push('## 我的个人批注', item.user_notes.trim(), '');
+  }
+
+  lines.push(
+    '---',
+    '【给 AI Agent 的直接复用指令】',
+    '请直接内化并复用以上核心思想、判断框架、实操步骤与避坑边界（无需复述原文），直接应用到我接下来给你的具体任务/项目里，输出可落地的方案或执行结果。'
+  );
+
+  return lines.join('\n');
+}
+
+export interface CoreIdeaNoteLike {
+  title: string;
+  category?: string;
+  summary?: string;
+  content_md?: string;
+  tags?: string[];
+}
+
+export function buildDistilledNoteCoreIdeaPrompt(note: CoreIdeaNoteLike): string {
+  const lines: string[] = [
+    `# 我的个人沉淀核心思想复用包 · 《${note.title || '未命名沉淀'}》`,
+    `> 来源：ClipVault 个人知识沉淀池 · ${note.category || '知识沉淀'}${note.tags?.length ? ` · ${note.tags.map((t) => `#${t}`).join(' ')}` : ''}`,
+    '',
+  ];
+  if (note.summary?.trim()) {
+    lines.push('## 核心结论', note.summary.trim(), '');
+  }
+  if (note.content_md?.trim()) {
+    lines.push('## 核心思想与精华正文', note.content_md.trim(), '');
+  }
+  lines.push(
+    '---',
+    '【给 AI Agent 的直接复用指令】',
+    '以上是我亲自消化并沉淀的核心思想与原则，请严格遵循这套思路与判断框架，直接结合我接下来的需求帮我推进落地执行。'
+  );
+  return lines.join('\n');
+}

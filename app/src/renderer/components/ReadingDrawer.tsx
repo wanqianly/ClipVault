@@ -57,6 +57,7 @@ import {
   type VideoItem,
 } from '@/lib/api';
 import {
+  buildAgentCoreIdeaPrompt,
   cn,
   copyToClipboard,
   formatCompactNum,
@@ -355,6 +356,15 @@ export function ReadingDrawer({
   const [distillMode, setDistillMode] = React.useState(false);
   const [stackFront, setStackFront] = React.useState<'video' | 'companion'>('video');
   const [distillDirty, setDistillDirty] = React.useState(false);
+  const [copiedCoreIdea, setCopiedCoreIdea] = React.useState(false);
+  const handleCopyCoreIdea = React.useCallback(async () => {
+    if (!item) return;
+    const text = buildAgentCoreIdeaPrompt(item);
+    await copyToClipboard(text);
+    setCopiedCoreIdea(true);
+    toast.success(`已复制 AI 核心思想复用包（${text.length} 字），直接粘贴发给你的 Agent 即可复用`);
+    window.setTimeout(() => setCopiedCoreIdea(false), 2000);
+  }, [item]);
   const [confirmSaveEditOpen, setConfirmSaveEditOpen] = React.useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
   const [deletingItem, setDeletingItem] = React.useState(false);
@@ -1413,6 +1423,19 @@ export function ReadingDrawer({
                         复利工作站
                       </span>
                     )}
+
+                    {/* 1-Click Copy Reusable AI Core Idea & Key Points directly for Agent */}
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      data-copy-core-idea="true"
+                      onClick={() => void handleCopyCoreIdea()}
+                      title="一键复制该视频的 AI 核心思想、重点框架与避坑清单，直接粘贴发给你的 AI Agent 复用执行"
+                      className="border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:border-sky-500"
+                    >
+                      {copiedCoreIdea ? <Check className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      <span>{copiedCoreIdea ? '已复制思想' : '复制核心思想'}</span>
+                    </Button>
 
                     {/* Crown-Jewel Personal Distillery Trigger (Transforms Dual-Pane -> Precision 2-Card Stack + Right Note Column) */}
                     {!item.is_demo && (
@@ -2499,15 +2522,26 @@ export function ReadingDrawer({
                                 <span className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--cv-ink-muted)]">
                                   核心记忆钩子
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => openEditMode(item, 'basic')}
-                                  title="直接编辑基础标题与记忆钩子"
-                                  className="opacity-0 group-hover/hook:opacity-100 focus-visible:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-[var(--cv-accent)] hover:bg-[var(--cv-surface)] cursor-pointer transition-opacity"
-                                >
-                                  <Pencil className="w-2.5 h-2.5" />
-                                  <span>改这里</span>
-                                </button>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyCoreIdea()}
+                                    title="一键复制整片 AI 核心思想与重点框架，直接发给 Agent 复用"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-sky-700 dark:text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 cursor-pointer transition-colors"
+                                  >
+                                    {copiedCoreIdea ? <Check className="w-2.5 h-2.5" /> : <Sparkles className="w-2.5 h-2.5" />}
+                                    <span>{copiedCoreIdea ? '已复制' : '复制核心思想给 Agent'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditMode(item, 'basic')}
+                                    title="直接编辑基础标题与记忆钩子"
+                                    className="opacity-0 group-hover/hook:opacity-100 focus-visible:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-[var(--cv-accent)] hover:bg-[var(--cv-surface)] cursor-pointer transition-opacity"
+                                  >
+                                    <Pencil className="w-2.5 h-2.5" />
+                                    <span>改这里</span>
+                                  </button>
+                                </div>
                               </div>
                               <p className="m-0 text-[13.5px] font-semibold leading-snug text-[var(--cv-ink)]">
                                 {item.tldr}

@@ -30,7 +30,15 @@ import {
   type DistilledNoteSourceVideo,
   type DistilleryStats,
 } from '@/lib/api';
-import { CATEGORIES, cn, copyToClipboard, PLATFORM_META, safeMediaSrc, type VisualEffectsMode } from '@/lib/utils';
+import {
+  buildDistilledNoteCoreIdeaPrompt,
+  CATEGORIES,
+  cn,
+  copyToClipboard,
+  PLATFORM_META,
+  safeMediaSrc,
+  type VisualEffectsMode,
+} from '@/lib/utils';
 import { Button } from './ui/button';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AiEditingHandoffModal, type AiEditingContext } from './AduDirectorHandoffModal';
@@ -663,6 +671,20 @@ export function DistilleryView({
                   <Button size="sm" variant="primary" onClick={() => startEditNote(selectedNote)}>
                     <Pencil className="w-3.5 h-3.5" />
                     <span>编辑笔记</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="subtle"
+                    onClick={async () => {
+                      const text = buildDistilledNoteCoreIdeaPrompt(selectedNote);
+                      await copyToClipboard(text);
+                      toast.success(`已复制《${selectedNote.title.slice(0, 18)}》核心思想复用包，直接发给 Agent 即可复用`);
+                    }}
+                    title="一键复制这篇沉淀笔记的核心思想与判断框架，直接粘贴发给 AI Agent 复用执行"
+                    className="border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:border-sky-500"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>复制核心思想</span>
                   </Button>
                   <Button
                     size="sm"
