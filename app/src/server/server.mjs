@@ -20,6 +20,9 @@ import {
   ADU_DIRECTOR_ECOSYSTEM,
   AI_EDITING_ECOSYSTEM,
 } from './compound-engine.mjs';
+import { createVaultBackup, listBackups, restoreVaultBackup } from './backup-manager.mjs';
+import { backfillMissingComments, scanRepairQueue } from './repair-engine.mjs';
+import { parseSha256SumsText } from './updater-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,7 +51,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.1.0';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.2.0';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -80,6 +83,30 @@ function compareSemver(a, b) {
     if (da < db) return -1;
   }
   return 0;
+}
+
+function fetchHttpsText(urlStr, timeoutMs = 4000, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      urlStr,
+      {
+        timeout: timeoutMs,
+        headers: { 'User-Agent': `ClipVault/${APP_VERSION} (Windows; Local-First)` },
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          fetchHttpsText(new URL(res.headers.location, urlStr).toString(), timeoutMs, redirectsLeft - 1).then(resolve, reject);
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }));
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('读取校验和超时')));
+  });
 }
 
 function fetchHttpsJson(urlStr, timeoutMs = 5500) {
@@ -182,7 +209,7 @@ async function checkGithubUpdate(force = false) {
     }
     const d = resp.data;
     const latest = String(d.tag_name || '').replace(/^v/i, '').trim() || APP_VERSION;
-    const assets = Array.isArray(d.assets)
+    const rawAssets = Array.isArray(d.assets)
       ? d.assets.map((a) => ({
           name: String(a.name || ''),
           size: Number(a.size || 0),
@@ -190,6 +217,21 @@ async function checkGithubUpdate(force = false) {
           url: String(a.browser_download_url || ''),
         }))
       : [];
+    // Best-effort fetch SHA256SUMS.txt from the same release so the desktop updater verifies exact hash!
+    let shaMap = {};
+    const shaAsset = rawAssets.find((a) => /^sha256sums(\.txt)?$/i.test(a.name) && a.url);
+    if (shaAsset) {
+      try {
+        const shaResp = await fetchHttpsText(shaAsset.url, 3800);
+        if (shaResp.status === 200 && shaResp.text) {
+          shaMap = parseSha256SumsText(shaResp.text);
+        }
+      } catch {}
+    }
+    const assets = rawAssets.map((a) => ({
+      ...a,
+      sha256: shaMap[a.name] || '',
+    }));
     const notes = String(d.body || '').replace(/\r\n/g, '\n').trim().slice(0, 1200);
     const snapshot = {
       checked_at: now,
@@ -309,7 +351,7 @@ fs.mkdirSync(PROCESSED_DIR, { recursive: true });
 fs.mkdirSync(FAILED_DIR, { recursive: true });
 writeActiveRuntimePointer({ app_root: APP_ROOT, data_dir: DATA_DIR, db_path: DB_PATH, config_path: CONFIG_MIRROR_PATH, port: PORT });
 
-const store = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
+let store = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
 const sseClients = new Set();
 let liveProgress = {
   active: false,
@@ -348,6 +390,43 @@ const MIME = {
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(data));
+}
+
+function streamRequestToFile(req, destAbs, maxBytes) {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+    const ws = fs.createWriteStream(destAbs);
+    let total = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        ws.destroy();
+        try { if (fs.existsSync(destAbs)) fs.unlinkSync(destAbs); } catch {}
+        reject(new Error(`上传文件超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MB）`));
+        req.destroy();
+        return;
+      }
+      ws.write(chunk);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      ws.end(() => resolve(total));
+    });
+    req.on('error', (err) => {
+      aborted = true;
+      ws.destroy();
+      try { if (fs.existsSync(destAbs)) fs.unlinkSync(destAbs); } catch {}
+      reject(err);
+    });
+    ws.on('error', (err) => {
+      aborted = true;
+      req.destroy();
+      reject(err);
+    });
+  });
 }
 
 function readBody(req, maxBytes = 10 * 1024 * 1024) {
@@ -464,7 +543,42 @@ const server = http.createServer(async (req, res) => {
         agent_bootstrap_path: resolveDocPath('docs/AGENT_BOOTSTRAP.md', '../AGENT_BOOTSTRAP.md'),
         agent_operations_path: resolveDocPath('docs/AGENT_OPERATIONS.md', '../docs/AGENT_OPERATIONS.md'),
         editorial_spec_path: resolveDocPath('docs/CARD_EDITORIAL_SPEC.md', '../docs/CARD_EDITORIAL_SPEC.md'),
+        update_tutorial_path: resolveDocPath('docs/UPDATE_TUTORIAL_V3.1.md', '../docs/UPDATE_TUTORIAL_V3.1.md'),
         adapter_spec_path: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
+        fts_enabled: Boolean(store.ftsEnabled),
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/sync/live-status') {
+      const manifestPath = path.join(WORK_DIR, 'batches', 'manifest.json');
+      let batchProgress = null;
+      if (fs.existsSync(manifestPath)) {
+        try {
+          const mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const batches = Array.isArray(mf.batches) ? mf.batches : [];
+          const completed = batches.filter((b) => b.status === 'completed').length;
+          const total = Number(mf.total_batches || batches.length || 0);
+          batchProgress = {
+            created_at: mf.created_at || '',
+            mode: mf.mode || 'incremental',
+            total_items: Number(mf.total_items || 0),
+            total_batches: total,
+            completed_batches: completed,
+            pending_batches: Math.max(0, total - completed),
+            finalized: Boolean(mf.finalized || (total > 0 && completed >= total)),
+          };
+        } catch {}
+      }
+      const recentRuns = store.listPenetrationRuns(3);
+      return sendJson(res, 200, {
+        ok: true,
+        progress: liveProgress,
+        batch_progress: batchProgress,
+        latest_run: recentRuns[0] || null,
+        has_active_work: Boolean(
+          liveProgress.active ||
+          (batchProgress && !batchProgress.finalized && batchProgress.pending_batches > 0)
+        ),
       });
     }
 
@@ -1847,6 +1961,210 @@ const server = http.createServer(async (req, res) => {
         item: updated,
         storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
       });
+    }
+
+    // Batch operations on multiple selected video cards (never harms Personal Distillery notes!)
+    if (method === 'POST' && pathname === '/api/videos/batch') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const action = String(body.action || '').trim();
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      if (!['status', 'category', 'release_media', 'to_benchmark', 'delete'].includes(action)) {
+        return sendJson(res, 400, { ok: false, error: '不支持的批量操作类型' });
+      }
+      if (!ids.length) {
+        return sendJson(res, 400, { ok: false, error: '请至少选择 1 条视频卡片' });
+      }
+      const result = store.batchUpdateItems({
+        ids,
+        action,
+        status: String(body.status || ''),
+        category: String(body.category || ''),
+        mediaDir: MEDIA_DIR,
+      });
+      broadcast('vault_updated', { reason: `batch_${action}`, ...result });
+      return sendJson(res, 200, {
+        ...result,
+        storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
+      });
+    }
+
+    // Repair queue summary & lightweight comment-only backfill
+    if (method === 'GET' && pathname === '/api/repair/summary') {
+      const probeMp4 = urlObj.searchParams.get('probe') === '1';
+      const scan = scanRepairQueue(store, MEDIA_DIR, { probeMp4 });
+      return sendJson(res, 200, {
+        ok: true,
+        counts: scan.counts,
+        missing_comments_sample: scan.missing_comments.slice(0, 20),
+        missing_video_sample: scan.missing_video.slice(0, 20),
+        l1_degraded_sample: scan.l1_degraded.slice(0, 20),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/repair/comments') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      const platform = String(body.platform || '').trim().toLowerCase();
+      const limit = Math.max(1, Math.min(20, Number(body.limit) || 8));
+      const resBackfill = await backfillMissingComments({
+        store,
+        mediaDir: MEDIA_DIR,
+        authDir: AUTH_DIR,
+        workDir: WORK_DIR,
+        runAdapter,
+        getAdapter,
+        ids,
+        platform,
+        limit,
+        onProgress: async (p) => {
+          liveProgress = { ...p, updated_at: new Date().toISOString() };
+          broadcast('penetration_progress', liveProgress);
+        },
+      });
+      if (resBackfill.updated > 0) {
+        broadcast('vault_updated', {
+          reason: 'comments_backfilled',
+          updated: resBackfill.updated,
+          touched_ids: resBackfill.results.filter((r) => r.ok && r.comments_added > 0).map((r) => r.id),
+        });
+      }
+      return sendJson(res, 200, resBackfill);
+    }
+
+    // Drag-and-drop WeChat Channels / Local MP4 direct inbox upload
+    if (method === 'POST' && pathname === '/api/channels/inbox-upload') {
+      const rawNameHeader = String(req.headers['x-file-name'] || urlObj.searchParams.get('filename') || 'channels_video.mp4');
+      const decodedName = safeDecodeUri(rawNameHeader) || rawNameHeader;
+      const ext = path.extname(decodedName).toLowerCase();
+      if (!['.mp4', '.mov', '.mkv', '.webm'].includes(ext)) {
+        return sendJson(res, 400, { ok: false, error: '仅支持拖入 MP4 / MOV / MKV / WEBM 视频文件' });
+      }
+      const rawTitle = safeDecodeUri(String(req.headers['x-video-title'] || '')) || path.basename(decodedName, ext);
+      const rawAuthor = safeDecodeUri(String(req.headers['x-video-author'] || '')) || '';
+      const safeStem = rawTitle.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 64) || `channels_${Date.now()}`;
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      const finalFileName = `${stamp}_${safeStem}${ext}`;
+      const destAbs = path.join(CHANNELS_INBOX_DIR, finalFileName);
+      const totalBytes = await streamRequestToFile(req, destAbs, 500 * 1024 * 1024);
+      if (totalBytes < 4096) {
+        try { fs.unlinkSync(destAbs); } catch {}
+        return sendJson(res, 400, { ok: false, error: '上传的视频文件过小或为空' });
+      }
+      const sidecar = {
+        title: rawTitle.trim().slice(0, 120),
+        author: rawAuthor.trim().slice(0, 60),
+        platform: 'channels',
+        uploaded_at: new Date().toISOString(),
+        original_filename: decodedName,
+      };
+      fs.writeFileSync(destAbs.replace(/\.[^.]+$/, '.json'), JSON.stringify(sidecar, null, 2), 'utf8');
+      let inboxCount = 0;
+      try {
+        inboxCount = fs.readdirSync(CHANNELS_INBOX_DIR).filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f)).length;
+      } catch {}
+      broadcast('vault_updated', { reason: 'channels_inbox_upload', filename: finalFileName, inbox_count: inboxCount });
+      return sendJson(res, 200, {
+        ok: true,
+        filename: finalFileName,
+        path: destAbs,
+        size_bytes: totalBytes,
+        size_mb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
+        inbox_dir: CHANNELS_INBOX_DIR,
+        inbox_count: inboxCount,
+        sidecar,
+      });
+    }
+
+    // Full-Vault Backup Export, List, Download & Safe Restore (excludes auth/ cookies!)
+    if (method === 'GET' && pathname === '/api/backup/list') {
+      return sendJson(res, 200, {
+        ok: true,
+        backup_dir: path.join(DATA_DIR, 'backups'),
+        backups: listBackups(DATA_DIR),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/backup/export') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const includeMedia = Boolean(body.include_media);
+      const result = createVaultBackup({
+        dataDir: DATA_DIR,
+        dbPath: DB_PATH,
+        db: store.db,
+        appVersion: APP_VERSION,
+        includeMedia,
+      });
+      return sendJson(res, 200, {
+        ...result,
+        download_url: `/api/backup/download/${encodeURIComponent(result.filename)}`,
+        backups: listBackups(DATA_DIR),
+      });
+    }
+
+    const dlBackupMatch = pathname.match(/^\/api\/backup\/download\/([^/]+)$/);
+    if (method === 'GET' && dlBackupMatch) {
+      const decoded = safeDecodeUri(dlBackupMatch[1]);
+      if (!decoded || !/^[a-zA-Z0-9._-]+\.zip$/i.test(decoded)) {
+        return sendJson(res, 400, { ok: false, error: '非法备份文件名' });
+      }
+      const backupDir = path.join(DATA_DIR, 'backups');
+      const abs = path.resolve(backupDir, decoded);
+      if (!isInsideDir(abs, backupDir) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+        return sendJson(res, 404, { ok: false, error: '备份文件不存在' });
+      }
+      const stat = fs.statSync(abs);
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="${decoded}"`,
+      });
+      fs.createReadStream(abs).pipe(res);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/backup/restore') {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      let zipPath = '';
+      let tempUploadedZip = '';
+      try {
+        if (ct.includes('application/json')) {
+          const body = JSON.parse((await readBody(req)) || '{}');
+          const fn = path.basename(String(body.filename || '').trim());
+          if (!fn || !/^[a-zA-Z0-9._-]+\.zip$/i.test(fn)) {
+            return sendJson(res, 400, { ok: false, error: '请指定有效的备份文件名' });
+          }
+          const backupDir = path.join(DATA_DIR, 'backups');
+          const abs = path.resolve(backupDir, fn);
+          if (!isInsideDir(abs, backupDir) || !fs.existsSync(abs)) {
+            return sendJson(res, 404, { ok: false, error: '本地备份目录中未找到该备份文件' });
+          }
+          zipPath = abs;
+        } else {
+          tempUploadedZip = path.join(WORK_DIR, `restore_upload_${Date.now()}.zip`);
+          await streamRequestToFile(req, tempUploadedZip, 1024 * 1024 * 1024);
+          zipPath = tempUploadedZip;
+        }
+
+        const resRestore = restoreVaultBackup({
+          zipPath,
+          dataDir: DATA_DIR,
+          dbPath: DB_PATH,
+          db: store.db,
+          appVersion: APP_VERSION,
+          onBeforeReplace: () => {
+            try { store.close(); } catch {}
+          },
+          onAfterReplace: () => {
+            store = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
+          },
+        });
+        broadcast('vault_updated', { reason: 'backup_restored' });
+        return sendJson(res, 200, { ...resRestore, backups: listBackups(DATA_DIR) });
+      } finally {
+        if (tempUploadedZip) {
+          try { if (fs.existsSync(tempUploadedZip)) fs.unlinkSync(tempUploadedZip); } catch {}
+        }
+      }
     }
 
     const itemMatch = pathname.match(/^\/api\/items\/(\d+)$/);

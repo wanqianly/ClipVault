@@ -28,7 +28,8 @@ interface DesktopUpdaterBridge {
     filename: string;
     version: string;
     useMirror?: boolean;
-  }) => Promise<{ ok: boolean; filePath?: string; error?: string; cancelled?: boolean }>;
+    expectedSha256?: string;
+  }) => Promise<{ ok: boolean; filePath?: string; error?: string; cancelled?: boolean; sha256Verified?: boolean; routeLabel?: string }>;
   cancelUpdateDownload?: () => Promise<{ ok: boolean }>;
   installDownloadedUpdate?: (opts: { filePath: string }) => Promise<{ ok: boolean; error?: string }>;
   revealPath?: (p: string) => Promise<boolean>;
@@ -46,6 +47,9 @@ interface UpdateDownloadProgress {
   speedBps?: number;
   etaSec?: number;
   error?: string;
+  sha256?: string;
+  sha256Verified?: boolean;
+  routeLabel?: string;
 }
 
 interface UpdatePromptDialogProps {
@@ -101,8 +105,8 @@ export function UpdatePromptDialog({
       : {
           ok: true,
           auto_push_enabled: updateInfo?.auto_push_enabled ?? true,
-          current_version: updateInfo?.current_version || '3.1.0',
-          latest_version: '3.2.0',
+          current_version: updateInfo?.current_version || '3.2.0',
+          latest_version: '3.3.0',
           has_update: true,
           should_prompt: true,
           dismissed_version: '',
@@ -204,6 +208,7 @@ export function UpdatePromptDialog({
       filename: activeAsset.name,
       version: displayInfo.latest_version,
       useMirror,
+      expectedSha256: activeAsset.sha256 || '',
     });
     if (!res.ok && !res.cancelled) {
       setDlState({
@@ -364,13 +369,20 @@ export function UpdatePromptDialog({
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--cv-ink)] truncate">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--cv-accent)] shrink-0" />
                     <span className="truncate">
-                      {dlState.status === 'verifying' ? '正在校验安装包完整性...' : `正在下载 ${dlState.filename || ''}`}
+                      {dlState.status === 'verifying'
+                        ? '正在进行 SHA-256 与 PE 完整性校验...'
+                        : `正在下载 ${dlState.filename || ''}`}
                     </span>
                   </span>
                   <span className="font-mono-num font-bold text-[var(--cv-accent)] shrink-0">
                     {(dlState.percent ?? 0).toFixed(1)}%
                   </span>
                 </div>
+                {dlState.routeLabel && (
+                  <div className="text-[10.5px] text-[var(--cv-ink-muted)] truncate">
+                    线路：{dlState.routeLabel}（支持直连 + 双加速镜像自动回退）
+                  </div>
+                )}
                 <div className="h-2 rounded-full bg-[var(--cv-surface)] overflow-hidden border border-[var(--cv-border)]">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-[var(--cv-accent)] to-emerald-500 transition-[width] duration-200"
@@ -424,7 +436,9 @@ export function UpdatePromptDialog({
                 <div className="flex items-center justify-between gap-2 text-[12px] font-semibold text-[var(--cv-done)]">
                   <span className="inline-flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>安装包已就绪并通过完整性校验</span>
+                    <span>
+                      {dlState.sha256Verified ? 'SHA-256 哈希与 PE 校验通过' : '安装包已就绪并通过完整性校验'}
+                    </span>
                   </span>
                   <span className="font-mono-num text-[10.5px]">{formatAssetMb(dlState.totalBytes)}</span>
                 </div>

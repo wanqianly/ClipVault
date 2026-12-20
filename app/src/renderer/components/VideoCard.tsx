@@ -34,10 +34,13 @@ interface VideoCardProps {
   item: VideoItem;
   index?: number;
   selected: boolean;
+  selectionMode?: boolean;
+  bulkSelected?: boolean;
+  onToggleBulkSelect?: (id: number) => void;
   isFreshArrival: boolean;
   isPinned?: boolean;
   isDistilled?: boolean;
-  onOpen: (id: number) => void;
+  onOpen: (id: number, seekSec?: number | null) => void;
   onToggleStar: (item: VideoItem) => void;
   onQuickStatus: (id: number, status: VideoItem['status']) => void;
   onFilterAuthor: (author: string) => void;
@@ -48,6 +51,9 @@ export const VideoCard = React.memo(function VideoCard({
   item,
   index = 0,
   selected,
+  selectionMode = false,
+  bulkSelected = false,
+  onToggleBulkSelect,
   isFreshArrival,
   isPinned = false,
   isDistilled = false,
@@ -118,18 +124,44 @@ export const VideoCard = React.memo(function VideoCard({
       data-cat={item.category}
       data-cat-slot={catSlot}
       onPointerMove={handlePointerMove}
-      onClick={() => onOpen(item.id)}
+      onClick={() => {
+        if (selectionMode && onToggleBulkSelect) {
+          onToggleBulkSelect(item.id);
+          return;
+        }
+        onOpen(item.id, item.match_seconds ?? null);
+      }}
       style={
         isFreshArrival
           ? { boxShadow: '0 0 0 2px var(--cv-accent), 0 18px 36px -12px rgb(0 113 227 / 0.28)' }
           : undefined
       }
       className={cn(
-        'cat-tone cv-card-surface cv-specular-card cv-video-card group flex flex-col rounded-[16px] overflow-hidden cursor-pointer',
+        'cat-tone cv-card-surface cv-specular-card cv-video-card group relative flex flex-col rounded-[16px] overflow-hidden cursor-pointer',
         index >= 6 && 'cv-card-deferred',
-        selected && 'ring-2 ring-[var(--pigment)]'
+        selected && 'ring-2 ring-[var(--pigment)]',
+        bulkSelected && 'ring-2 ring-[var(--cv-accent)] bg-[var(--cv-accent-soft)]/25'
       )}
     >
+      {selectionMode && (
+        <button
+          type="button"
+          data-card-select-box="true"
+          aria-label={bulkSelected ? '取消选择' : '选择此视频'}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleBulkSelect?.(item.id);
+          }}
+          className={cn(
+            'absolute top-2.5 left-2.5 z-20 h-6 w-6 rounded-lg border-2 flex items-center justify-center shadow-md transition-all cursor-pointer',
+            bulkSelected
+              ? 'bg-[var(--cv-accent)] border-[var(--cv-accent)] text-white scale-105'
+              : 'bg-black/55 border-white/80 text-transparent hover:bg-black/75'
+          )}
+        >
+          <Check className="w-3.5 h-3.5 stroke-[3]" />
+        </button>
+      )}
       {/* Visual Header: Crisp 16:9 Cover (Keyframe or Original) or Bespoke Mineral Plate */}
       {coverUrl ? (
         <div className="relative aspect-video bg-[var(--cv-inset)] border-b border-[var(--cv-border)] overflow-hidden">
@@ -146,7 +178,7 @@ export const VideoCard = React.memo(function VideoCard({
           {/* Subtle top & bottom optical scrim for crisp pill contrast without heavy nested backdrop-blur */}
           <div className="absolute inset-0 bg-gradient-to-b from-black/42 via-transparent via-45% to-black/68 pointer-events-none transition-opacity duration-200 group-hover:opacity-92" />
 
-          <div className="absolute top-2.5 inset-x-3 flex items-center justify-between gap-2">
+          <div className={cn('absolute top-2.5 inset-x-3 flex items-center justify-between gap-2 transition-[padding] duration-150', selectionMode && 'pl-8')}>
             <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
               <span
                 className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold shadow-sm border border-white/20 shrink-0"
@@ -332,12 +364,29 @@ export const VideoCard = React.memo(function VideoCard({
           </div>
         )}
 
-        {/* Search Match Snippet when matched inside body/transcript/keyframes */}
+        {/* Search Match Snippet with optional one-click timecode jump */}
         {item.match_snippet && (
           <div className="px-2.5 py-1.5 rounded-[8px] border border-[var(--cv-accent)]/25 bg-[var(--cv-accent-soft)]/55 text-[11.5px] text-[var(--cv-ink-2)] leading-snug">
-            <span className="font-semibold text-[var(--cv-accent)] mr-1.5">
-              {item.match_reason || '正文提及'}：
-            </span>
+            <div className="flex items-center justify-between gap-2 mb-0.5">
+              <span className="font-semibold text-[var(--cv-accent)]">
+                {item.match_reason || '正文提及'}
+              </span>
+              {item.match_timestamp && (
+                <button
+                  type="button"
+                  data-search-jump-tc="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpen(item.id, item.match_seconds ?? 0);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--cv-accent)] text-white px-2 py-0.5 text-[10px] font-mono font-semibold hover:opacity-90 cursor-pointer shrink-0"
+                  title={`点击直接跳播到 ${item.match_timestamp}`}
+                >
+                  <Play className="w-2.5 h-2.5 fill-current" />
+                  {item.match_timestamp} 跳播
+                </button>
+              )}
+            </div>
             <span className="line-clamp-2">{item.match_snippet}</span>
           </div>
         )}

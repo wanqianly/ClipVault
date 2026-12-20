@@ -84,6 +84,19 @@ import {
   type EditSectionId,
 } from './CardEditDeck';
 import { DistillNoteComposer } from './DistillNoteComposer';
+import { ImageNoteGallery } from './ImageNoteGallery';
+import {
+  PLAYBACK_RATES as RATES,
+  formatClock,
+  formatItemMarkdown,
+  getSavedPlaybackSec,
+  isImageNoteItem,
+  parsePointTimecode,
+  parseTranscriptLines,
+  savePlaybackSec,
+  type ParsedChapter,
+  type TranscriptLine,
+} from '@/lib/reading-helpers';
 
 interface CaptureDesktopBridge {
   captureRect?: (rect: ParticleRect) => Promise<RawBgraBitmap | null>;
@@ -105,6 +118,7 @@ function findCachedLoadedImage(src: string): HTMLImageElement | null {
 
 interface ReadingDrawerProps {
   item: VideoItem | null;
+  initialSeekSec?: number | null;
   positionLabel: string;
   tourActive?: boolean;
   fxMode?: VisualEffectsMode;
@@ -129,134 +143,9 @@ interface ReadingDrawerProps {
   onJumpRelated: (id: number) => void;
 }
 
-interface ParsedChapter {
-  idx: number;
-  timeSec: number | null;
-  tc: string;
-  text: string;
-  raw: string;
-  frameSrc?: string;
-}
-
-interface TranscriptLine {
-  idx: number;
-  timeSec: number | null;
-  tc: string;
-  text: string;
-}
-
-function formatClock(sec: number): string {
-  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-}
-
-function parsePointTimecode(raw: string): { tc: string; timeSec: number | null; cleanText: string } {
-  const m = raw.match(/(?:\[|【|\()?(\d{1,2}:\d{2}(?::\d{2})?)(?:\]|】|\))?/);
-  if (!m) return { tc: '', timeSec: null, cleanText: raw.trim() };
-  const tc = m[1];
-  const timeSec = parseTimecodeToSeconds(tc);
-  const cleanText = raw.replace(m[0], '').replace(/^[\s\-—:：·]+/, '').trim() || raw.trim();
-  return { tc, timeSec, cleanText };
-}
-
-function parseTranscriptLines(raw: string): TranscriptLine[] {
-  if (!raw || !raw.trim()) return [];
-  const rawLines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const out: TranscriptLine[] = [];
-  rawLines.forEach((line, idx) => {
-    const m = line.match(/^(?:\[|【)?(\d{1,2}:\d{2}(?::\d{2})?)(?:\]|】)?[\s\-—:：]*(.*)$/);
-    if (m) {
-      out.push({
-        idx,
-        tc: m[1],
-        timeSec: parseTimecodeToSeconds(m[1]),
-        text: m[2].trim() || line,
-      });
-    } else {
-      out.push({ idx, tc: '', timeSec: null, text: line });
-    }
-  });
-  return out;
-}
-
-function formatItemMarkdown(it: VideoItem): string {
-  const lines = [`# ${it.title}`];
-  const meta = [
-    `平台：${PLATFORM_META[it.platform]?.label || it.platform}`,
-    `穿透等级：${it.penetration_level}`,
-    it.author ? `博主：@${it.author}` : '',
-    `领域：${it.category}`,
-    `体裁：${it.content_type}`,
-    it.rating ? `含金量：${it.rating}/5` : '',
-    it.collected_at ? `收藏：${it.collected_at}` : '',
-  ].filter(Boolean);
-  lines.push(meta.join(' | '));
-  if (it.url) lines.push(`原视频：${it.url}`);
-  lines.push('');
-  if (it.tldr) lines.push(`> ${it.tldr}`, '');
-  if (it.pitfalls) lines.push('## 前提限制与避坑提醒', it.pitfalls, '');
-  if (it.key_points.length) lines.push('## 核心要点', ...it.key_points.map((x) => `- ${x}`), '');
-  if (it.steps.length) {
-    lines.push('## 实操步骤', ...it.steps.map((x, idx) => `- [${it.checklist_done.includes(idx) ? 'x' : ' '}] ${idx + 1}. ${x}`), '');
-  }
-  if (it.resources.length) lines.push('## 提及资源', ...it.resources.map((x) => `- ${x}`), '');
-  if (it.comment_highlights) lines.push('## 评论区精华', it.comment_highlights, '');
-  if (it.plain_explainer) lines.push('## 通俗解读与背景补充', it.plain_explainer, '');
-  if (it.user_notes) lines.push('## 我的批注', it.user_notes, '');
-  if (it.transcript) lines.push('## 逐字稿', it.transcript, '');
-  return lines.join('\n');
-}
-
-const RATES = [1, 1.25, 1.5, 2] as const;
-const PLAYBACK_MEMORY_KEY = 'clipvault:playback_pos:v1';
-
-function readPlaybackMemory(): Record<string, { t: number; ts: number }> {
-  try {
-    const raw = localStorage.getItem(PLAYBACK_MEMORY_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function getSavedPlaybackSec(videoKey?: string): number {
-  if (!videoKey) return 0;
-  const map = readPlaybackMemory();
-  const entry = map[videoKey];
-  return entry && Number.isFinite(entry.t) && entry.t >= 5 ? entry.t : 0;
-}
-
-function savePlaybackSec(videoKey: string | undefined, sec: number, duration: number) {
-  if (!videoKey || !Number.isFinite(sec) || !Number.isFinite(duration) || duration <= 12) return;
-  try {
-    const map = readPlaybackMemory();
-    if (sec < 5 || duration - sec <= 7) {
-      if (videoKey in map) {
-        delete map[videoKey];
-        localStorage.setItem(PLAYBACK_MEMORY_KEY, JSON.stringify(map));
-      }
-      return;
-    }
-    map[videoKey] = { t: Math.floor(sec), ts: Date.now() };
-    // Keep at most 80 most-recent entries
-    const entries = Object.entries(map);
-    if (entries.length > 80) {
-      entries.sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
-      localStorage.setItem(PLAYBACK_MEMORY_KEY, JSON.stringify(Object.fromEntries(entries.slice(0, 80))));
-    } else {
-      localStorage.setItem(PLAYBACK_MEMORY_KEY, JSON.stringify(map));
-    }
-  } catch {}
-}
-
 export function ReadingDrawer({
   item,
+  initialSeekSec = null,
   positionLabel,
   tourActive = false,
   fxMode = 'smooth',
@@ -545,20 +434,28 @@ export function ReadingDrawer({
 
   const tryResumePlayback = React.useCallback(
     (v: HTMLVideoElement | null) => {
-      if (!v || !item || item.is_demo || tourActive) return;
-      const memKey = item.video_key || `id:${item.id}`;
+      if (!v || !item || tourActive) return;
+      const memKey = `${item.video_key || `id:${item.id}`}:${initialSeekSec ?? 'auto'}`;
       if (resumedForKeyRef.current === memKey) return;
       const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
-      if (dur <= 12) return;
+      if (initialSeekSec !== null && initialSeekSec !== undefined && initialSeekSec >= 0) {
+        resumedForKeyRef.current = memKey;
+        const clamped = dur > 0 ? Math.min(Math.max(0, dur - 0.5), initialSeekSec) : initialSeekSec;
+        v.currentTime = Math.max(0, clamped);
+        setCurrentTime(Math.max(0, clamped));
+        flashHud(`搜索定位 ${formatClock(Math.max(0, clamped))}`, 1800);
+        return;
+      }
+      if (item.is_demo || dur <= 12) return;
       resumedForKeyRef.current = memKey;
-      const savedSec = getSavedPlaybackSec(memKey);
+      const savedSec = getSavedPlaybackSec(item.video_key || `id:${item.id}`);
       if (savedSec >= 5 && dur > savedSec + 8) {
         v.currentTime = savedSec;
         setCurrentTime(savedSec);
         flashHud(`已续播至 ${formatClock(savedSec)}`, 1600);
       }
     },
-    [item, tourActive, flashHud]
+    [item, tourActive, initialSeekSec, flashHud]
   );
 
   // Also attempt resume if browser served cached video metadata synchronously before React attached listener
@@ -1784,6 +1681,21 @@ export function ReadingDrawer({
                             </button>
                           )}
                         </>
+                      ) : isImageNoteItem(item) ? (
+                        <div className="relative z-10 w-full h-full p-2.5 overflow-y-auto flex flex-col justify-center">
+                          <ImageNoteGallery
+                            slides={keyframes.map((kf) => ({ ...kf, src: safeMediaSrc(kf.src) }))}
+                            coverFallback={coverUrl}
+                            title={item.title}
+                            platform={item.platform}
+                            distillMode={distillMode}
+                            onCaptureSlide={(_slide, idx) => {
+                              setSlideIdx(idx);
+                              toast.info(`已选定第 ${idx + 1} 页图文，点击右侧沉淀栏「摘录当前帧」即可永久收入笔记`);
+                            }}
+                            onOpenLightbox={(src, caption) => setLightboxFrame({ src, timestamp: '', caption })}
+                          />
+                        </div>
                       ) : (
                         <>
                           {/* Keyframe Slideshow Stage for uncached legacy videos or image-notes/articles */}
@@ -1878,7 +1790,8 @@ export function ReadingDrawer({
                       )}
                     </div>
 
-                    {/* PRECISION OPTICAL WAVEFORM PROGRESS RULER (3-Bar Rich Amber Keypoints + Tallest Crimson Active Zone) */}
+                    {/* PRECISION OPTICAL WAVEFORM PROGRESS RULER (hidden cleanly for pure image-note carousels) */}
+                    {!isImageNoteItem(item) && (
                     <div className="space-y-2 shrink-0">
                       <div className="relative pt-1 pb-0.5 select-none">
                         {/* Hover Chapter Thumbnail & Title Preview */}
@@ -2223,6 +2136,7 @@ export function ReadingDrawer({
                         </div>
                       </div>
                     </div>
+                    )}
 
                     {/* LIVE "CURRENTLY EXPLAINING" SPOTLIGHT BAR */}
                     {(currentChapter || currentLyric) && (

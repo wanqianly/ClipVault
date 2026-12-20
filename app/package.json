@@ -1,6 +1,6 @@
 {
   "name": "clipvault",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "private": false,
   "description": "ClipVault — Cross-platform short-video bookmark curation & AI agent scheduled digest studio for Windows",
   "author": "ClipVault Contributors",
@@ -41,7 +41,8 @@
       },
       {
         "from": "src/adapters",
-        "to": "backend/src/adapters"
+        "to": "backend/src/adapters",
+        "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
       },
       {
         "from": "src/mcp",
@@ -49,7 +50,8 @@
       },
       {
         "from": "tools",
-        "to": "backend/tools"
+        "to": "backend/tools",
+        "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
       },
       {
         "from": "requirements.txt",
@@ -66,6 +68,10 @@
       {
         "from": "../docs/AGENT_OPERATIONS.md",
         "to": "backend/docs/AGENT_OPERATIONS.md"
+      },
+      {
+        "from": "../docs/UPDATE_TUTORIAL_V3.1.md",
+        "to": "backend/docs/UPDATE_TUTORIAL_V3.1.md"
       },
       {
         "from": "assets/demo",

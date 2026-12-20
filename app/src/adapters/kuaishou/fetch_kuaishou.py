@@ -188,13 +188,29 @@ def action_catalog(auth_file: str, scopes_str: str, max_items: int):
         page.goto(profile_url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(3000)
 
+        def click_first_tab(selectors):
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.is_visible(timeout=2200):
+                        loc.click()
+                        page.wait_for_timeout(2000)
+                        return True
+                except Exception:
+                    continue
+            return False
+
         if "favorite" in scopes:
             try:
-                tab = page.locator("text=收藏").first
-                if tab.is_visible(timeout=4000):
-                    tab.click()
-                    page.wait_for_timeout(2000)
-                for _ in range(7):
+                clicked = click_first_tab([
+                    "[role='tab']:has-text('收藏')",
+                    ".profile-tab >> text=收藏",
+                    "text=收藏",
+                    "a[href*='collect']",
+                ])
+                if not clicked:
+                    warnings.append("未能定位快手「收藏」标签页")
+                for _ in range(9):
                     if len(fav_feeds) >= max_items or captcha_hit:
                         break
                     page.mouse.wheel(0, 1200)
@@ -204,11 +220,17 @@ def action_catalog(auth_file: str, scopes_str: str, max_items: int):
 
         if "like" in scopes and not captcha_hit:
             try:
-                tab = page.locator("text=赞").first
-                if tab.is_visible(timeout=4000):
-                    tab.click()
-                    page.wait_for_timeout(2000)
-                for _ in range(6):
+                clicked = click_first_tab([
+                    "[role='tab']:has-text('赞过')",
+                    "[role='tab']:has-text('赞')",
+                    "[role='tab']:has-text('喜欢')",
+                    ".profile-tab >> text=赞",
+                    "text=赞",
+                    "a[href*='like']",
+                ])
+                if not clicked:
+                    warnings.append("未能定位快手「赞」标签页")
+                for _ in range(7):
                     if len(like_feeds) >= max_items or captcha_hit:
                         break
                     page.mouse.wheel(0, 1200)

@@ -277,6 +277,8 @@ export interface VideoItem {
   search_score?: number;
   match_reason?: string;
   match_snippet?: string;
+  match_timestamp?: string;
+  match_seconds?: number | null;
 }
 
 export interface AppConfig {
@@ -545,6 +547,46 @@ export interface HealthInfo {
   version: string;
   port: number;
   data_dir: string;
+  fts_enabled?: boolean;
+}
+
+export interface BackupEntry {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  size_mb: number;
+  created_at: string;
+  is_pre_restore?: boolean;
+}
+
+export interface RepairSummary {
+  ok: boolean;
+  counts: {
+    l1_degraded: number;
+    duration_mismatch: number;
+    missing_video: number;
+    weak_keyframes: number;
+    missing_comments: number;
+  };
+  missing_comments_sample?: Array<{ id: number; platform: string; title: string; author: string }>;
+  missing_video_sample?: Array<{ id: number; platform: string; title: string; duration: string }>;
+  l1_degraded_sample?: Array<{ id: number; platform: string; title: string; reason: string }>;
+}
+
+export interface SyncLiveStatus {
+  ok: boolean;
+  progress: PenetrationProgress;
+  batch_progress: {
+    created_at: string;
+    mode: string;
+    total_items: number;
+    total_batches: number;
+    completed_batches: number;
+    pending_batches: number;
+    finalized: boolean;
+  } | null;
+  latest_run: PenetrationRun | null;
+  has_active_work: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -560,7 +602,7 @@ export interface UpdateCheckResult {
   release_url: string;
   repo_url: string;
   published_at: string;
-  assets: Array<{ name: string; size: number; url: string }>;
+  assets: Array<{ name: string; size: number; url: string; sha256?: string }>;
   checked_at: string;
   error?: string;
 }
@@ -971,6 +1013,88 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: file,
+    });
+  },
+  uploadChannelsInboxVideo: async (
+    file: File,
+    meta?: { title?: string; author?: string }
+  ) =>
+    reqJson<{
+      ok: boolean;
+      filename: string;
+      path: string;
+      size_bytes: number;
+      size_mb: number;
+      inbox_dir: string;
+      inbox_count: number;
+    }>('/api/channels/inbox-upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name || 'channels_video.mp4'),
+        'X-Video-Title': encodeURIComponent(meta?.title || ''),
+        'X-Video-Author': encodeURIComponent(meta?.author || ''),
+      },
+      body: file,
+    }),
+  batchUpdateVideos: (payload: {
+    ids: number[];
+    action: 'status' | 'category' | 'release_media' | 'to_benchmark' | 'delete';
+    status?: string;
+    category?: string;
+  }) =>
+    reqJson<{ ok: boolean; action: string; affected: number; freed_bytes: number; ids: number[]; storage?: StorageStatus }>(
+      '/api/videos/batch',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  getSyncLiveStatus: () => reqJson<SyncLiveStatus>('/api/sync/live-status'),
+  getRepairSummary: (probe = false) => reqJson<RepairSummary>(`/api/repair/summary${probe ? '?probe=1' : ''}`),
+  backfillComments: (payload?: { ids?: number[]; platform?: string; limit?: number }) =>
+    reqJson<{
+      ok: boolean;
+      attempted: number;
+      updated: number;
+      empty: number;
+      failed: number;
+      remaining_missing: number;
+      results: Array<{ id: number; title: string; ok: boolean; comments_added?: number; reason?: string; note?: string }>;
+    }>('/api/repair/comments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    }),
+  listVaultBackups: () => reqJson<{ ok: boolean; backup_dir: string; backups: BackupEntry[] }>('/api/backup/list'),
+  exportVaultBackup: (includeMedia = false) =>
+    reqJson<{
+      ok: boolean;
+      filename: string;
+      path: string;
+      size_bytes: number;
+      size_mb: number;
+      file_count: number;
+      download_url: string;
+      backups: BackupEntry[];
+    }>('/api/backup/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_media: includeMedia }),
+    }),
+  restoreVaultBackup: async (opts: { filename?: string; file?: File }) => {
+    if (opts.file) {
+      return reqJson<{ ok: boolean; restored_from: string; entries: number; backups: BackupEntry[] }>('/api/backup/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: opts.file,
+      });
+    }
+    return reqJson<{ ok: boolean; restored_from: string; entries: number; backups: BackupEntry[] }>('/api/backup/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: opts.filename || '' }),
     });
   },
 };

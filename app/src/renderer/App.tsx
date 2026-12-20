@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Calendar,
   CalendarRange,
+  CheckSquare,
   Download,
   ExternalLink,
   Eye,
@@ -29,6 +30,7 @@ import {
   type IntegrationInfo,
   type PenetrationProgress,
   type StorageStatus,
+  type SyncLiveStatus,
   type UpdateCheckResult,
   type VaultStats,
   type VideoItem,
@@ -63,6 +65,9 @@ import { DistilleryView } from './components/DistilleryView';
 import { AiEditingHandoffModal } from './components/AduDirectorHandoffModal';
 import { StarFeedbackDialog } from './components/StarFeedbackDialog';
 import { UpdatePromptDialog } from './components/UpdatePromptDialog';
+import { BulkActionBar } from './components/BulkActionBar';
+import { ChannelsDropOverlay } from './components/ChannelsDropOverlay';
+import { SyncLiveBanner } from './components/SyncLiveBanner';
 import { ViewingFocusPopover } from './components/ViewingFocusPopover';
 import { OnboardingGuide, type OnboardingMode } from './components/OnboardingGuide';
 import {
@@ -152,6 +157,11 @@ export default function App() {
   const [distilledNotes, setDistilledNotes] = React.useState<DistilledNote[]>([]);
   const [drawerListOverride, setDrawerListOverride] = React.useState<VideoItem[] | null>(null);
   const [progress, setProgress] = React.useState<PenetrationProgress | null>(null);
+  const [syncLiveStatus, setSyncLiveStatus] = React.useState<SyncLiveStatus | null>(null);
+  const [activeSeekSec, setActiveSeekSec] = React.useState<number | null>(null);
+  const [selectionMode, setSelectionMode] = React.useState(false);
+  const [bulkSelectedIds, setBulkSelectedIds] = React.useState<number[]>([]);
+  const [bulkBusy, setBulkBusy] = React.useState(false);
   const [updateInfo, setUpdateInfo] = React.useState<UpdateCheckResult | null>(null);
   const [updateBannerHidden, setUpdateBannerHidden] = React.useState(false);
   const [updatePreviewOpen, setUpdatePreviewOpen] = React.useState(false);
@@ -351,6 +361,7 @@ export default function App() {
     api.getConfig().then(setConfig).catch(() => {});
     api.getIntegration().then(setIntegration).catch(() => {});
     api.getProgress().then((p) => { if (p?.active) setProgress(p); }).catch(() => {});
+    api.getSyncLiveStatus().then(setSyncLiveStatus).catch(() => {});
     void refreshStorage();
     void refreshUpdate(false);
 
@@ -492,6 +503,7 @@ export default function App() {
       try {
         const p = JSON.parse((ev as MessageEvent).data || '{}') as PenetrationProgress;
         setProgress(p.active ? p : null);
+        api.getSyncLiveStatus().then(setSyncLiveStatus).catch(() => {});
       } catch {}
     });
     return () => es.close();
@@ -757,10 +769,49 @@ export default function App() {
   );
 
   // Stable callbacks so React.memo(VideoCard) avoids re-rendering 50+ cards on unrelated App state ticks
-  const handleOpenVideoCard = React.useCallback((id: number) => {
+  const handleOpenVideoCard = React.useCallback((id: number, seekSec?: number | null) => {
     setDrawerFallbackItem(null);
+    setActiveSeekSec(seekSec !== undefined && seekSec !== null && seekSec >= 0 ? seekSec : null);
     setSelectedId(id);
   }, []);
+
+  const handleToggleBulkSelect = React.useCallback((id: number) => {
+    setBulkSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
+  const handleBulkAction = React.useCallback(
+    async (payload: {
+      action: 'status' | 'category' | 'release_media' | 'to_benchmark' | 'delete';
+      status?: string;
+      category?: string;
+    }) => {
+      if (!bulkSelectedIds.length || bulkBusy) return;
+      setBulkBusy(true);
+      try {
+        const res = await api.batchUpdateVideos({ ids: bulkSelectedIds, ...payload });
+        if (payload.action === 'release_media') {
+          const mb = (res.freed_bytes / (1024 * 1024)).toFixed(1);
+          toast.success(`已释放 ${res.affected} 条本地视频缓存（腾出 ${mb} MB，文字卡片与沉淀池 100% 保留）`);
+        } else if (payload.action === 'delete') {
+          toast.success(`已删除 ${res.affected} 条视频卡片（沉淀池个人笔记不受影响）`);
+        } else if (payload.action === 'to_benchmark') {
+          toast.success(`已移入 ${res.affected} 条至「复利视频工作站」排期拆解`);
+        } else if (payload.action === 'category') {
+          toast.success(`已将 ${res.affected} 条统一归类到「${payload.category}」`);
+        } else {
+          toast.success(`已批量更新 ${res.affected} 条视频状态`);
+        }
+        if (res.storage) setStorage(res.storage);
+        setBulkSelectedIds([]);
+        await fetchAll();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '批量操作失败');
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [bulkSelectedIds, bulkBusy, fetchAll]
+  );
 
   const handleToggleStarCard = React.useCallback(
     (item: VideoItem) => {
@@ -1153,39 +1204,8 @@ export default function App() {
 
           {/* Update notifications are now delivered via the sleek floating UpdatePromptDialog (cancelable) */}
 
-          {/* Live Penetration Progress Ribbon (Only visible while Agent is actively penetrating) */}
-          <AnimatePresence>
-            {progress?.active && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                className="overflow-hidden border-b border-[var(--cv-accent)]/25 bg-[var(--cv-accent-soft)]/60 shrink-0"
-              >
-                <div className="px-6 py-2 flex items-center justify-between gap-4 text-[12px]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="cv-pulse-ring relative w-2 h-2 rounded-full bg-[var(--cv-accent)] shrink-0" />
-                    <span className="font-semibold text-[var(--cv-accent)] shrink-0 tabular-nums">
-                      正在穿透 {progress.current} / {progress.total || '?'}
-                    </span>
-                    <span className="text-[var(--cv-ink)] truncate">
-                      {progress.stage}
-                      {progress.current_title ? ` · ${progress.current_title}` : ''}
-                    </span>
-                  </div>
-                  <div className="w-36 h-1.5 rounded-full bg-[var(--cv-surface)] overflow-hidden shrink-0">
-                    <motion.div
-                      className="h-full rounded-full bg-[var(--cv-accent)]"
-                      animate={{
-                        width: `${progress.total > 0 ? Math.min(100, Math.round((progress.current / progress.total) * 100)) : 35}%`,
-                      }}
-                      transition={{ type: 'spring', stiffness: 260, damping: 28 }}
-                    />
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+          {/* Unified Live Penetration & Batch Progress Ribbon (Only visible while Agent is actively working) */}
+          <SyncLiveBanner progress={progress} liveStatus={syncLiveStatus} />
 
           {/* Main Reading Canvas */}
           <div
@@ -1251,6 +1271,24 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center gap-1.5 flex-wrap">
+                  <Button
+                    size="sm"
+                    variant={selectionMode ? 'primary' : 'subtle'}
+                    data-bulk-toggle="true"
+                    onClick={() => {
+                      setSelectionMode((v) => {
+                        const next = !v;
+                        if (!next) setBulkSelectedIds([]);
+                        return next;
+                      });
+                    }}
+                    className="h-8 px-2.5 text-[12px] gap-1"
+                    title="勾选多张卡片批量释放视频空间、改分类或归档"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    <span>{selectionMode ? `退出多选(${bulkSelectedIds.length})` : '多选管理'}</span>
+                  </Button>
+
                   <select
                     value={filters.penetration_level}
                     onChange={(e) => updateFilters({ penetration_level: e.target.value })}
@@ -1683,6 +1721,9 @@ export default function App() {
                             index={idx}
                             item={it}
                             selected={it.id === selectedId}
+                            selectionMode={selectionMode}
+                            bulkSelected={bulkSelectedIds.includes(it.id)}
+                            onToggleBulkSelect={handleToggleBulkSelect}
                             isFreshArrival={freshIds.has(it.id)}
                             isPinned={focusResult.pinnedIds.has(it.id)}
                             isDistilled={Boolean(stats?.distillery_stats?.distilled_video_keys?.includes(it.video_key) || stats?.distillery_stats?.distilled_video_ids?.includes(it.id))}
@@ -1706,6 +1747,9 @@ export default function App() {
                     index={idx}
                     item={it}
                     selected={it.id === selectedId}
+                    selectionMode={selectionMode}
+                    bulkSelected={bulkSelectedIds.includes(it.id)}
+                    onToggleBulkSelect={handleToggleBulkSelect}
                     isFreshArrival={freshIds.has(it.id)}
                     isPinned={focusResult.pinnedIds.has(it.id)}
                     isDistilled={Boolean(stats?.distillery_stats?.distilled_video_keys?.includes(it.video_key) || stats?.distillery_stats?.distilled_video_ids?.includes(it.id))}
@@ -1840,6 +1884,7 @@ export default function App() {
       {/* Dual-Pane Cinema Study Studio */}
       <ReadingDrawer
         item={selectedItem}
+        initialSeekSec={activeSeekSec}
         positionLabel={positionLabel}
         tourActive={tourPhase === 'tour' || tourPhase === 'demo-cleanup'}
         fxMode={fxMode}
@@ -1861,6 +1906,7 @@ export default function App() {
         onClose={() => {
           const closingDemo = Boolean(selectedItem?.is_demo);
           setSelectedId(null);
+          setActiveSeekSec(null);
           setDrawerFallbackItem(null);
           if (!creatorZoneOpen && !compoundStudioOpen) setDrawerListOverride(null);
           if (closingDemo && demoOpenedForTourRef.current && (tourPhase === 'closed' || tourPhase === 'tour')) {
@@ -1920,6 +1966,27 @@ export default function App() {
         integration={integration}
         onSaveConfig={handleSaveConfig}
       />
+
+      {/* Floating Multi-Select Bulk Action Bar */}
+      <BulkActionBar
+        selectedIds={bulkSelectedIds}
+        totalVisible={visibleItems.length}
+        selectedWithVideoCount={
+          visibleItems.filter((it) => bulkSelectedIds.includes(it.id) && Boolean(it.local_video_path) && !it.is_demo).length
+        }
+        categories={(stats?.categories ?? []).map((c) => c.name)}
+        busy={bulkBusy}
+        onSelectAllVisible={() => setBulkSelectedIds(visibleItems.map((it) => it.id))}
+        onClearSelection={() => setBulkSelectedIds([])}
+        onExitSelectionMode={() => {
+          setSelectionMode(false);
+          setBulkSelectedIds([]);
+        }}
+        onBatchAction={handleBulkAction}
+      />
+
+      {/* Window-Wide Drag-and-Drop Overlay for WeChat Channels / Local MP4 */}
+      <ChannelsDropOverlay onUploaded={() => void fetchAll()} />
 
       {/* Backup Manual Import Modal */}
       <ImportModal

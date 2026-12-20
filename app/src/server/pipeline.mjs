@@ -42,6 +42,7 @@ import {
   resolveScheduledRunDate,
   shouldSkipColdArchive,
 } from './sync-policy.mjs';
+import { backfillMissingComments, scanRepairQueue as scanRepairQueueEngine } from './repair-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -77,99 +78,8 @@ function formatSecToClock(seconds) {
     : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function probeLocalMp4DurationSec(absPath) {
-  if (!absPath || !fs.existsSync(absPath)) return -1;
-  try {
-    const out = execFileSync(
-      'ffprobe',
-      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', absPath],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }
-    ).trim();
-    const val = Number.parseFloat(out);
-    return Number.isFinite(val) && val > 0 ? Math.round(val * 10) / 10 : -2;
-  } catch {
-    return -2;
-  }
-}
-
-function scanRepairQueue(store) {
-  const all = store.listItems({ status: 'all', sort: 'collected_desc' }).filter((it) => !it.is_demo);
-  const l1Degraded = [];
-  const durationMismatch = [];
-  const missingVideo = [];
-  const weakKeyframes = [];
-
-  for (const it of all) {
-    const isNote = /图文轮播|长图文|文章/.test(it.penetration_note || '');
-    const metaSec = parseDurationSeconds(it.duration);
-    const kfCount = Array.isArray(it.keyframes) ? it.keyframes.length : 0;
-
-    if (it.penetration_level === 'L1') {
-      l1Degraded.push({
-        id: it.id,
-        video_key: it.video_key,
-        title: it.title,
-        url: it.url,
-        reason: it.penetration_note || '此前下载失败降级为 L1',
-      });
-    }
-
-    if (!isNote && it.url) {
-      if (!it.local_video_path) {
-        missingVideo.push({ id: it.id, video_key: it.video_key, title: it.title, duration: it.duration });
-      } else {
-        const rel = String(it.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-        const abs = path.resolve(MEDIA_DIR, rel);
-        if (!isInsideDir(abs, MEDIA_DIR) || !fs.existsSync(abs) || fs.statSync(abs).size < 12_000) {
-          durationMismatch.push({
-            id: it.id,
-            video_key: it.video_key,
-            title: it.title,
-            meta_sec: metaSec,
-            actual_sec: -1,
-            reason: '本地视频文件缺失或损坏',
-          });
-        } else {
-          const actualSec = probeLocalMp4DurationSec(abs);
-          const mismatch =
-            actualSec < 0 ||
-            (metaSec >= 10 && actualSec <= 3.8) ||
-            (metaSec >= 15 && Math.abs(actualSec - metaSec) > Math.max(8, metaSec * 0.25));
-          if (mismatch) {
-            durationMismatch.push({
-              id: it.id,
-              video_key: it.video_key,
-              title: it.title,
-              meta_sec: metaSec,
-              actual_sec: actualSec,
-              reason: `本地视频时长 ${actualSec}s 与原片 ${metaSec}s 严重不符`,
-            });
-          } else if (['L3', 'L4'].includes(it.penetration_level) && kfCount <= 1 && Math.max(metaSec, actualSec) >= 35) {
-            weakKeyframes.push({
-              id: it.id,
-              video_key: it.video_key,
-              title: it.title,
-              duration_sec: Math.round(Math.max(metaSec, actualSec)),
-              keyframe_count: kfCount,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    l1_degraded: l1Degraded,
-    duration_mismatch: durationMismatch,
-    missing_video: missingVideo,
-    weak_keyframes: weakKeyframes,
-    counts: {
-      l1_degraded: l1Degraded.length,
-      duration_mismatch: durationMismatch.length,
-      missing_video: missingVideo.length,
-      weak_keyframes: weakKeyframes.length,
-    },
-  };
+function scanRepairQueue(store, opts = {}) {
+  return scanRepairQueueEngine(store, MEDIA_DIR, opts);
 }
 
 function buildBatchFiles(readyPayload, packsPath, batchSizeInput = 3) {
@@ -1898,6 +1808,7 @@ async function cmdCommit(args) {
       `｜穿透等级分布：L4全息 ${aggLevels.L4} · L3音文 ${aggLevels.L3} · L2视觉 ${aggLevels.L2} · L1轻量 ${aggLevels.L1}` +
       (coldArchived > 0 ? `｜已将 ${coldArchived} 条历史未选视频归入冷库，后续仅穿透增量` : '');
 
+    const activeDurationSec = Math.max(1, Number(meta.prepare_duration_sec || 0) + Math.min(300, Math.max(2, aggSuccessCount * 12)));
     runId = store.recordPenetrationRun(
       {
         mode: meta.mode || 'manual',
@@ -1914,6 +1825,7 @@ async function cmdCommit(args) {
         l2_count: aggLevels.L2,
         l1_count: aggLevels.L1,
         duration_sec: durationSec,
+        active_duration_sec: activeDurationSec,
         summary: summaryText,
         started_at: startedAt,
         finished_at: finishedAt,
@@ -2462,6 +2374,36 @@ async function cmdRepair(args) {
   console.log(JSON.stringify({ ok: true, attempted: targetIds.length, fixed_count: fixedCount, results, remaining_counts: remaining.counts }, null, 2));
 }
 
+async function cmdRepairComments(args) {
+  const store = createDatabase(DB_PATH, CONFIG_PATH);
+  const ids = args.id
+    ? String(args.id).split(',').map((s) => Number(s.trim())).filter(Boolean)
+    : [];
+  const limit = Math.max(1, Math.min(30, Number(args.limit) || 10));
+  const platform = String(args.platform || '').trim().toLowerCase();
+  const res = await backfillMissingComments({
+    store,
+    mediaDir: MEDIA_DIR,
+    authDir: AUTH_DIR,
+    workDir: WORK_DIR,
+    runAdapter,
+    getAdapter,
+    ids,
+    platform,
+    limit,
+    onProgress: reportProgress,
+  });
+  store.close();
+  if (res.updated > 0) {
+    await notifyLiveServer({
+      reason: 'comments_backfilled',
+      updated: res.updated,
+      touched_ids: res.results.filter((r) => r.ok && r.comments_added > 0).map((r) => r.id),
+    });
+  }
+  console.log(JSON.stringify(res, null, 2));
+}
+
 async function cmdCompoundList() {
   const store = createDatabase(DB_PATH, CONFIG_PATH);
   const overview = store.getCompoundStudioOverview();
@@ -2512,6 +2454,7 @@ async function main() {
   if (cmd === 'commit') return cmdCommit(args);
   if (cmd === 'extract-frames') return cmdExtractFrames(args);
   if (cmd === 'repair') return cmdRepair(args);
+  if (cmd === 'repair-comments') return cmdRepairComments(args);
   if (cmd === 'creators') return cmdCreators();
   if (cmd === 'follow') return cmdFollow(args);
   if (cmd === 'unfollow') return cmdUnfollow(args);
@@ -2521,9 +2464,9 @@ async function main() {
   if (cmd === 'compound-list') return cmdCompoundList();
   if (cmd === 'compound-commit') return cmdCompoundCommit(args);
 
-  console.log(`ClipVault 3.0 Unified Pipeline & Compound Studio CLI
+  console.log(`ClipVault 3.2 Unified Pipeline & Compound Studio CLI
 用法：
-  node pipeline.mjs login           [--platform douyin|channels|bilibili|xiaohongshu|kuaishou]
+  node pipeline.mjs login           [--platform douyin|channels|bilibili|xiaohongshu|kuaishou|youtube]
   node pipeline.mjs plan            [--platform douyin,bilibili,...] [--scopes favorite,like] [--top-n 15]
   node pipeline.mjs prepare         [--plan <plan.json>] [--ids key1,key2] [--batch-size 3]
   node pipeline.mjs next-batch      [--batch <N>]
@@ -2532,6 +2475,7 @@ async function main() {
   node pipeline.mjs compound-commit <deconstruct.json>
   node pipeline.mjs extract-frames  --id <ID> [--timestamps "00:15,00:48,01:25"]
   node pipeline.mjs repair          [--dry-run] [--limit 5]
+  node pipeline.mjs repair-comments [--id <id1,id2>] [--platform douyin] [--limit 10]
   node pipeline.mjs cache-video     --id <id1,id2> | --missing [--limit 5]
   node pipeline.mjs storage         [--prune | --clear-all]
   node pipeline.mjs creators

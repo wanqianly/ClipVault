@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP, normalizeDeconstruct } from './parser.mjs';
-import { buildShowcaseDemoItems } from './demo-showcase.mjs';
+import { buildShowcaseDemoItems, DEMO_VIDEO_KEY } from './demo-showcase.mjs';
+import { initFtsEngine, scoreSearchMatch } from './fts-search.mjs';
 
 export const DEFAULT_CONFIG = {
   platforms: ['douyin'],
@@ -486,6 +487,31 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     return next;
   }
 
+  // Auto-clean obsolete legacy demo records (e.g. v2.0 demo pointing to deleted clipvault_demo_2.0.mp4)
+  try {
+    db.prepare('DELETE FROM videos WHERE is_demo = 1 AND video_key != ?').run(DEMO_VIDEO_KEY);
+  } catch {}
+
+  const fts = initFtsEngine(db);
+
+  function syncFtsVideoById(id) {
+    if (!fts.enabled || !id) return;
+    try {
+      const row = db
+        .prepare(`SELECT v.*, u.user_notes, u.custom_category, u.custom_tags_json FROM videos v LEFT JOIN user_state u ON u.video_key = v.video_key WHERE v.id = ?`)
+        .get(Number(id));
+      if (row) fts.syncVideoRow(row);
+    } catch {}
+  }
+
+  function syncFtsNoteById(id) {
+    if (!fts.enabled || !id) return;
+    try {
+      const row = db.prepare('SELECT * FROM distilled_notes WHERE id = ?').get(Number(id));
+      if (row) fts.syncNoteRow(row);
+    } catch {}
+  }
+
   // Ensure config mirror exists on startup
   getConfig();
 
@@ -813,12 +839,59 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       throw err;
     }
 
+    for (const tid of touchedIds) syncFtsVideoById(tid);
     syncCatalogIndex();
     return { total_parsed: items.length, inserted, updated, skipped, touched_ids: touchedIds };
   }
 
   function recordPenetrationRun(run, isDemo = 0) {
     const now = new Date().toISOString();
+    const mode = run.mode || 'incremental';
+    const startedAt = run.started_at || now;
+    const finishedAt = run.finished_at || now;
+    const demoFlag = isDemo ? 1 : 0;
+    const rawDur = Math.max(1, Number(run.duration_sec || 0));
+    const safeDur =
+      rawDur > 3600 && Number(run.active_duration_sec || 0) > 0
+        ? Math.max(1, Math.round(Number(run.active_duration_sec)))
+        : Math.min(rawDur, 3600);
+
+    // Idempotency guard: if the exact same prepare session (started_at + mode) commits again,
+    // update the existing run record in place instead of creating duplicate ghost rows.
+    const existing = db
+      .prepare('SELECT id FROM penetration_runs WHERE started_at = ? AND mode = ? AND is_demo = ? ORDER BY id DESC LIMIT 1')
+      .get(startedAt, mode, demoFlag);
+
+    if (existing?.id) {
+      db.prepare(`
+        UPDATE penetration_runs SET
+          platforms_json = ?, scopes_json = ?, status = ?,
+          scanned_count = ?, target_count = ?, success_count = ?, failed_count = ?, skipped_count = ?,
+          l4_count = ?, l3_count = ?, l2_count = ?, l1_count = ?,
+          duration_sec = ?, summary = ?, error_detail = ?, finished_at = ?
+        WHERE id = ?
+      `).run(
+        JSON.stringify(run.platforms || ['douyin']),
+        JSON.stringify(run.scopes || ['favorite', 'like']),
+        run.status || 'success',
+        Number(run.scanned_count || 0),
+        Number(run.target_count || 0),
+        Number(run.success_count || 0),
+        Number(run.failed_count || 0),
+        Number(run.skipped_count || 0),
+        Number(run.l4_count || 0),
+        Number(run.l3_count || 0),
+        Number(run.l2_count || 0),
+        Number(run.l1_count || 0),
+        safeDur,
+        String(run.summary || ''),
+        String(run.error_detail || ''),
+        finishedAt,
+        Number(existing.id)
+      );
+      return Number(existing.id);
+    }
+
     const info = db.prepare(`
       INSERT INTO penetration_runs (
         mode, platforms_json, scopes_json, status,
@@ -827,7 +900,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         duration_sec, summary, error_detail, is_demo, started_at, finished_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      run.mode || 'incremental',
+      mode,
       JSON.stringify(run.platforms || ['douyin']),
       JSON.stringify(run.scopes || ['favorite', 'like']),
       run.status || 'success',
@@ -840,12 +913,12 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       Number(run.l3_count || 0),
       Number(run.l2_count || 0),
       Number(run.l1_count || 0),
-      Number(run.duration_sec || 0),
+      safeDur,
       String(run.summary || ''),
       String(run.error_detail || ''),
-      isDemo ? 1 : 0,
-      run.started_at || now,
-      run.finished_at || now
+      demoFlag,
+      startedAt,
+      finishedAt
     );
     return Number(info.lastInsertRowid);
   }
@@ -922,69 +995,20 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       });
     }
 
-    function extractSnippet(text, token) {
-      const s = String(text || '').replace(/\s+/g, ' ').trim();
-      if (!s) return '';
-      const idx = s.toLowerCase().indexOf(token);
-      if (idx < 0) return '';
-      const start = Math.max(0, idx - 16);
-      const end = Math.min(s.length, idx + token.length + 26);
-      return `${start > 0 ? '…' : ''}${s.slice(start, end)}${end < s.length ? '…' : ''}`;
-    }
-
-    function scoreSearchMatch(it, tokens) {
-      const fields = [
-        { key: 'title', label: '标题命中', weight: 100, text: it.title || '' },
-        { key: 'resources', label: '提及工具命中', weight: 78, text: (it.resources || []).join(' · ') },
-        { key: 'author', label: '博主名命中', weight: 74, text: it.author || '' },
-        { key: 'tldr', label: '核心结论命中', weight: 68, text: it.tldr || '' },
-        { key: 'tags', label: '领域/标签命中', weight: 60, text: `${it.category || ''} ${it.content_type || ''} ${(it.tags || []).join(' ')}` },
-        { key: 'points', label: '要点/步骤命中', weight: 36, text: [...(it.key_points || []), ...(it.steps || [])].join(' ') },
-        { key: 'comments', label: '热评/避坑命中', weight: 32, text: `${it.comment_highlights || ''} ${it.pitfalls || ''} ${(it.comments || []).map((c) => `${c.user} ${c.text}`).join(' ')}` },
-        { key: 'body', label: '正文顺带提及', weight: 14, text: `${it.plain_explainer || ''} ${it.extra_notes || ''} ${it.user_notes || ''}` },
-        { key: 'frames', label: '关键帧/逐字稿提及', weight: 10, text: `${(it.keyframes || []).map((k) => k.caption || '').join(' ')} ${it.transcript || ''}` },
-      ];
-
-      const fullHay = fields.map((f) => f.text).join(' ').toLowerCase();
-      if (!tokens.every((tk) => fullHay.includes(tk))) return null;
-
-      let totalScore = 0;
-      let bestField = null;
-      let bestToken = tokens[0];
-      for (const tk of tokens) {
-        let tkBest = null;
-        for (const f of fields) {
-          if (f.text && f.text.toLowerCase().includes(tk)) {
-            if (!tkBest || f.weight > tkBest.weight) tkBest = f;
-          }
-        }
-        if (tkBest) {
-          totalScore += tkBest.weight;
-          if (!bestField || tkBest.weight > bestField.weight) {
-            bestField = tkBest;
-            bestToken = tk;
-          }
-        }
-      }
-      // Extra boost when the exact full query phrase matches title
-      const fullQuery = tokens.join(' ');
-      if ((it.title || '').toLowerCase().includes(fullQuery)) totalScore += 45;
-
-      const reason = bestField ? bestField.label : '全文匹配';
-      const snippet = bestField && bestField.weight < 65 ? extractSnippet(bestField.text, bestToken) : '';
-      return { score: totalScore, reason, snippet };
-    }
-
     const hasQuery = Boolean(filters.q && String(filters.q).trim());
     if (hasQuery) {
       const tokens = String(filters.q).trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const ftsCandidateIds = fts.queryVideoIds(tokens);
+      const pool = ftsCandidateIds ? items.filter((it) => ftsCandidateIds.has(Number(it.id))) : items;
       const scored = [];
-      for (const it of items) {
+      for (const it of pool) {
         const m = scoreSearchMatch(it, tokens);
         if (m) {
           it.search_score = m.score;
           it.match_reason = m.reason;
           it.match_snippet = m.snippet;
+          it.match_timestamp = m.match_timestamp || '';
+          it.match_seconds = m.match_seconds;
           scored.push(it);
         }
       }
@@ -1151,6 +1175,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       }
     }
 
+    syncFtsVideoById(Number(id));
     syncCatalogIndex();
     const updated = getItemById(id);
     if (updated) updated._style_learned = styleLearned;
@@ -1162,6 +1187,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     if (!existing) return false;
     const ok = db.prepare('DELETE FROM videos WHERE id = ?').run(Number(id)).changes > 0;
     if (ok) {
+      fts.deleteVideoRow(Number(id));
       // NEVER cascade-delete user's personal distilled notes! Mark their source video entry as released.
       try {
         markSourceVideoReleasedInNotes(Number(id), existing.video_key || '');
@@ -1237,8 +1263,105 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     }
     vals.push(Number(id));
     db.prepare(`UPDATE videos SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    syncFtsVideoById(Number(id));
     syncCatalogIndex();
     return getItemById(id);
+  }
+
+  function updateVideoComments(id, comments = [], commentCount = 0) {
+    const existing = getItemById(id);
+    if (!existing) return null;
+    const clean = (Array.isArray(comments) ? comments : [])
+      .filter((c) => c && String(c.text || '').trim())
+      .slice(0, 20)
+      .map((c) => ({
+        user: String(c.user || '网友').slice(0, 40),
+        text: String(c.text || '').trim().slice(0, 400),
+        digg_count: Math.max(0, Number(c.digg_count || 0)),
+        is_author: Boolean(c.is_author),
+      }));
+    const now = new Date().toISOString();
+    const nextCnt = Math.max(Number(existing.comment_count || 0), Number(commentCount || 0), clean.length);
+    db.prepare('UPDATE videos SET comments_json = ?, comment_count = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(clean), nextCnt, now, Number(id));
+    syncFtsVideoById(Number(id));
+    return getItemById(id);
+  }
+
+  function batchUpdateItems({ ids = [], action = '', status = '', category = '', mediaDir = '' } = {}) {
+    const uniqueIds = [...new Set((Array.isArray(ids) ? ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+    if (!uniqueIds.length) return { ok: true, affected: 0, freed_bytes: 0, ids: [] };
+
+    let affected = 0;
+    let freedBytes = 0;
+    const touched = [];
+
+    if (action === 'status' && ['inbox', 'todo', 'done', 'trash'].includes(status)) {
+      for (const id of uniqueIds) {
+        const res = updateItem(id, { status, record_style_learning: false });
+        if (res) {
+          affected += 1;
+          touched.push(id);
+        }
+      }
+    } else if (action === 'category' && String(category || '').trim()) {
+      const cat = String(category).trim().slice(0, 32);
+      for (const id of uniqueIds) {
+        const res = updateItem(id, { category: cat, record_style_learning: false });
+        if (res) {
+          affected += 1;
+          touched.push(id);
+        }
+      }
+    } else if (action === 'release_media') {
+      const baseMedia = mediaDir ? path.resolve(mediaDir) : '';
+      for (const id of uniqueIds) {
+        const cur = getItemById(id);
+        if (!cur || !cur.local_video_path) continue;
+        if (cur.is_demo) continue;
+        if (baseMedia) {
+          const rel = String(cur.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+          const abs = path.resolve(baseMedia, rel);
+          const checkRel = path.relative(baseMedia, abs);
+          if (checkRel && !checkRel.startsWith('..') && !path.isAbsolute(checkRel) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            try {
+              freedBytes += fs.statSync(abs).size || 0;
+              fs.unlinkSync(abs);
+            } catch {}
+          }
+        }
+        setLocalVideoPath(id, '');
+        affected += 1;
+        touched.push(id);
+      }
+    } else if (action === 'to_benchmark') {
+      const moved = setVideoWorkspaceScope(uniqueIds, 'benchmark', { deconstruct_status: 'queued_next' });
+      affected = moved.length;
+      touched.push(...moved.map((m) => m.id));
+    } else if (action === 'delete') {
+      const baseMedia = mediaDir ? path.resolve(mediaDir) : '';
+      for (const id of uniqueIds) {
+        const cur = getItemById(id);
+        if (!cur) continue;
+        if (!cur.is_demo && baseMedia && cur.local_video_path) {
+          const rel = String(cur.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+          const abs = path.resolve(baseMedia, rel);
+          const checkRel = path.relative(baseMedia, abs);
+          if (checkRel && !checkRel.startsWith('..') && !path.isAbsolute(checkRel) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            try {
+              freedBytes += fs.statSync(abs).size || 0;
+              fs.unlinkSync(abs);
+            } catch {}
+          }
+        }
+        if (deleteItem(id)) {
+          affected += 1;
+          touched.push(id);
+        }
+      }
+    }
+
+    return { ok: true, action, affected, freed_bytes: freedBytes, ids: touched };
   }
 
   function getSetting(key, fallback = null) {
@@ -2149,7 +2272,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       );
     }
     if (filters.q && String(filters.q).trim()) {
-      const q = String(filters.q).trim().toLowerCase();
+      const tokens = String(filters.q).trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const ftsNoteIds = fts.queryNoteIds(tokens);
+      if (ftsNoteIds) {
+        notes = notes.filter((n) => ftsNoteIds.has(Number(n.id)));
+      }
       notes = notes.filter((n) => {
         const hay = [
           n.title,
@@ -2161,7 +2288,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         ]
           .join(' ')
           .toLowerCase();
-        return hay.includes(q);
+        return tokens.every((tk) => hay.includes(tk));
       });
     }
     return notes;
@@ -2208,7 +2335,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         now
       );
     const created = getDistilledNoteById(Number(info.lastInsertRowid));
-    if (created) syncDistilleryMirror(created);
+    if (created) {
+      syncFtsNoteById(created.id);
+      syncDistilleryMirror(created);
+    }
     return created;
   }
 
@@ -2276,7 +2406,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     );
 
     const updated = getDistilledNoteById(Number(id));
-    if (updated) syncDistilleryMirror(updated);
+    if (updated) {
+      syncFtsNoteById(updated.id);
+      syncDistilleryMirror(updated);
+    }
     return updated;
   }
 
@@ -2285,6 +2418,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     if (!existing) return false;
     const ok = db.prepare('DELETE FROM distilled_notes WHERE id = ?').run(Number(id)).changes > 0;
     if (ok) {
+      fts.deleteNoteRow(Number(id));
       removeStaleDistilleryMirrorFiles(Number(id), '');
     }
     return ok;
@@ -2398,17 +2532,19 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   }
 
   function loadDemoData(appRoot) {
-    // Clear any legacy SVG demo items first so only the clean real-video showcase demo appears
-    db.prepare("DELETE FROM videos WHERE is_demo = 1 AND video_key != 'demo:clipvault-2.0-showcase'").run();
+    // Clear any legacy/obsolete demo items first so only the single current real-video showcase demo appears
+    db.prepare('DELETE FROM videos WHERE is_demo = 1 AND video_key != ?').run(DEMO_VIDEO_KEY);
     const demoItems = buildShowcaseDemoItems(appRoot);
-    const res = importItems(demoItems, 'demo', '载入内置 ClipVault 2.0 实机口播演示视频（体验后可一键关闭移除）', 1);
+    const res = importItems(demoItems, 'demo', '载入内置 ClipVault 3.1/3.2 实机口播演示视频（体验后可一键关闭移除）', 1);
     const demoItemId = res.touched_ids?.[0] ?? null;
     const demoItem = demoItemId ? getItemById(demoItemId) : null;
     return { ...res, demo_item_id: demoItemId, demo_item: demoItem };
   }
 
   function clearDemoData() {
+    const demoRows = db.prepare('SELECT id FROM videos WHERE is_demo = 1').all();
     const deletedVideos = db.prepare('DELETE FROM videos WHERE is_demo = 1').run().changes;
+    for (const r of demoRows) fts.deleteVideoRow(r.id);
     db.prepare('DELETE FROM penetration_runs WHERE is_demo = 1').run();
     syncCatalogIndex();
     return { deleted: deletedVideos };
@@ -2448,7 +2584,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     updateItem,
     setLocalVideoPath,
     updateVideoMediaMeta,
+    updateVideoComments,
+    batchUpdateItems,
     deleteItem,
+    ftsEnabled: fts.enabled,
+    rebuildFtsIndex: () => fts.rebuildIfNeeded(true),
     getPlatforms,
     listFollowedCreators,
     upsertFollowedCreator,

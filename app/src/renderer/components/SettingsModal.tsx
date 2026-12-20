@@ -49,6 +49,7 @@ import {
 } from '@/lib/api';
 import { cn, copyToClipboard, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
+import { VaultBackupAndRepairPanel } from './VaultBackupAndRepairPanel';
 import { ConfirmDialog } from './ConfirmDialog';
 import type { ParticleRect } from './CinemaParticleField';
 
@@ -185,7 +186,7 @@ export function SettingsModal({
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('3.1.0');
+  const [appVersion, setAppVersion] = React.useState('3.2.0');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
@@ -1204,6 +1205,8 @@ export function SettingsModal({
                       </div>
                     </section>
 
+                    <VaultBackupAndRepairPanel onVaultRestored={() => void onRefreshStorage()} />
+
                     <p className="m-0 px-1 text-[11.5px] text-[var(--cv-ink-muted)] leading-relaxed">
                       💡 懒得手动点？直接对你接入的 Agent 说「帮我把最近 5 条旧视频也缓存成可播放」或「把空间上限改成 15G」即可自动完成。
                     </p>
@@ -1427,6 +1430,15 @@ export function SettingsModal({
                       <pre className="m-0 p-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] overflow-x-auto">
                         {mcpSnippet}
                       </pre>
+                    </section>
+
+                    <section className="p-3.5 rounded-[12px] border border-amber-500/30 bg-amber-500/[0.06] space-y-1 text-[12px]">
+                      <div className="font-semibold text-[var(--cv-ink)]">
+                        🛡️ Windows 安装提示（SmartScreen 未知发布者说明）
+                      </div>
+                      <p className="m-0 text-[var(--cv-ink-2)] leading-relaxed">
+                        ClipVault 是 100% 透明 MIT 个人开源项目，未购买昂贵的商业 EV 代码签名证书。首次下载 GitHub Release 安装包（Setup / Portable）若弹出 Windows「已保护你的电脑」，点击弹窗上的<strong>「更多信息」→「仍要运行」</strong>即可正常安装；3.2 起应用内直下升级已内置 <strong>SHA-256 哈希校验</strong> 保障文件完整。
+                      </p>
                     </section>
                   </Tabs.Content>
 

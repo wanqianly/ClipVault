@@ -6,7 +6,8 @@ import { getBeijingDateString } from './parser.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_APP_ROOT = path.resolve(__dirname, '../..');
-const DEMO_VIDEO_FILENAME = 'clipvault_demo_3.1.mp4';
+export const DEMO_VIDEO_FILENAME = 'clipvault_demo_3.1.mp4';
+export const DEMO_VIDEO_KEY = 'demo:clipvault-3.1-showcase';
 
 export function resolveDemoAssetsDir(appRoot = DEFAULT_APP_ROOT) {
   const candidates = [

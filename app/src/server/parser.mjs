@@ -64,7 +64,14 @@ export function sanitizeMediaRef(raw) {
   if (!raw || typeof raw !== 'string') return '';
   const s = raw.trim();
   if (!s) return '';
-  if (s.startsWith('/api/media/') || s.startsWith('data:image/svg+xml;base64,')) return s;
+  if (
+    s.startsWith('/api/media/') ||
+    s.startsWith('/api/demo-assets/') ||
+    s.startsWith('/api/distillery-assets/') ||
+    s.startsWith('data:image/svg+xml;base64,')
+  ) {
+    return s;
+  }
   if (/^https?:\/\//i.test(s)) return sanitizeHttpUrl(s);
   // Relative media path under data/media/
   const clean = s.replace(/\\/g, '/').replace(/^\/+/, '');

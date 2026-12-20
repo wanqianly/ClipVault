@@ -12,6 +12,7 @@ const {
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
 const { spawn } = require('node:child_process');
@@ -584,7 +585,39 @@ function sendUpdateProgress(payload) {
   } catch {}
 }
 
-function verifyPeExecutable(filePath) {
+const RELEASE_MIRRORS = [
+  { id: 'ghfast', label: '国内镜像 1（ghfast.top）', prefix: 'https://ghfast.top/' },
+  { id: 'ghproxy', label: '国内镜像 2（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
+];
+
+function buildUpdateRouteCandidates(rawUrl, useMirror = false) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return [];
+  const isOfficial = clean.startsWith('https://github.com/wanqianly/ClipVault/releases/');
+  const mirrors = isOfficial
+    ? RELEASE_MIRRORS.map((m) => ({ id: m.id, label: m.label, url: `${m.prefix}${clean}` }))
+    : [];
+  const direct = { id: 'direct', label: 'GitHub 官方直连', url: clean };
+  const list = useMirror ? [...mirrors, direct] : [direct, ...mirrors];
+  return list.filter((c) => isAllowedReleaseUrl(c.url));
+}
+
+function computeFileSha256Sync(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(256 * 1024);
+    let read = 0;
+    while ((read = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(read === buf.length ? buf : buf.subarray(0, read));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex').toLowerCase();
+}
+
+function verifyPeExecutable(filePath, expectedSha256 = '') {
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size < 1024 * 1024) {
@@ -592,12 +625,29 @@ function verifyPeExecutable(filePath) {
     }
     const fd = fs.openSync(filePath, 'r');
     const hdr = Buffer.alloc(2);
-    fs.readSync(fd, hdr, 0, 2, 0);
-    fs.closeSync(fd);
+    try {
+      fs.readSync(fd, hdr, 0, 2, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
     if (hdr[0] !== 0x4d || hdr[1] !== 0x5a) {
       return { ok: false, reason: '下载内容不是有效的 Windows 安装包（可能被网络拦截），请切换下载线路' };
     }
-    return { ok: true, size: stat.size };
+    const sha256 = computeFileSha256Sync(filePath);
+    const exp = String(expectedSha256 || '').trim().toLowerCase();
+    if (/^[a-f0-9]{64}$/.test(exp)) {
+      if (sha256 !== exp) {
+        return {
+          ok: false,
+          size: stat.size,
+          sha256,
+          sha256Verified: false,
+          reason: '安装包 SHA-256 哈希校验未通过（可能下载损坏或被劫持），已自动拦截安装',
+        };
+      }
+      return { ok: true, size: stat.size, sha256, sha256Verified: true };
+    }
+    return { ok: true, size: stat.size, sha256, sha256Verified: false };
   } catch (err) {
     return { ok: false, reason: String(err?.message || '安装包校验失败') };
   }
@@ -629,15 +679,12 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
   const rawUrl = String(opts.url || '').trim();
   const version = String(opts.version || '').replace(/^v/i, '').trim();
   const useMirror = Boolean(opts.useMirror);
+  const expectedSha256 = String(opts.expectedSha256 || '').trim().toLowerCase();
   const rawFilename = path.basename(String(opts.filename || `ClipVault-Update-${version || 'latest'}.exe`).trim());
   const safeFilename = rawFilename.replace(/[^a-zA-Z0-9._-]/g, '_') || 'ClipVault-Update.exe';
 
-  const targetUrl =
-    useMirror && rawUrl.startsWith('https://github.com/wanqianly/ClipVault/releases/')
-      ? `https://ghfast.top/${rawUrl}`
-      : rawUrl;
-
-  if (!isAllowedReleaseUrl(targetUrl)) {
+  const candidates = buildUpdateRouteCandidates(rawUrl, useMirror);
+  if (!candidates.length) {
     return { ok: false, error: '仅允许从 ClipVault 官方 GitHub Release 下载安装包' };
   }
 
@@ -654,21 +701,27 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
   const partPath = `${finalPath}.part`;
 
   // Reuse already verified local installer for the exact same filename!
-  if (fs.existsSync(finalPath) && verifyPeExecutable(finalPath).ok) {
-    const size = fs.statSync(finalPath).size;
-    const readyPayload = {
-      status: 'ready',
-      filename: safeFilename,
-      version,
-      filePath: finalPath,
-      receivedBytes: size,
-      totalBytes: size,
-      percent: 100,
-      speedBps: 0,
-      etaSec: 0,
-    };
-    sendUpdateProgress(readyPayload);
-    return { ok: true, ...readyPayload };
+  if (fs.existsSync(finalPath)) {
+    const cachedCheck = verifyPeExecutable(finalPath, expectedSha256);
+    if (cachedCheck.ok) {
+      const readyPayload = {
+        status: 'ready',
+        filename: safeFilename,
+        version,
+        filePath: finalPath,
+        receivedBytes: cachedCheck.size,
+        totalBytes: cachedCheck.size,
+        percent: 100,
+        speedBps: 0,
+        etaSec: 0,
+        sha256: cachedCheck.sha256,
+        sha256Verified: Boolean(cachedCheck.sha256Verified),
+        routeLabel: '本地已校验缓存',
+      };
+      sendUpdateProgress(readyPayload);
+      return { ok: true, ...readyPayload };
+    }
+    try { fs.unlinkSync(finalPath); } catch {}
   }
 
   try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
@@ -684,6 +737,7 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     lastEmitAt: 0,
     receivedBytes: 0,
     totalBytes: 0,
+    routeLabel: candidates[0].label,
   };
   activeUpdateDownload = state;
 
@@ -696,6 +750,7 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     percent: 0,
     speedBps: 0,
     etaSec: 0,
+    routeLabel: state.routeLabel,
   });
 
   const downloadWithRedirects = (currentUrl, redirectsLeft = 6) =>
@@ -706,7 +761,7 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
       const req = mod.get(
         currentUrl,
         {
-          timeout: 30_000,
+          timeout: 25_000,
           headers: { 'User-Agent': `ClipVault/${app.getVersion()} (Windows; InAppUpdater)` },
         },
         (res) => {
@@ -719,10 +774,12 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
           }
           if (res.statusCode !== 200) {
             res.resume();
-            return reject(new Error(`服务器返回 HTTP ${res.statusCode}，可切换线路或浏览器下载`));
+            return reject(new Error(`服务器返回 HTTP ${res.statusCode}`));
           }
 
           state.totalBytes = Number(res.headers['content-length'] || 0);
+          state.receivedBytes = 0;
+          state.startedAt = Date.now();
           const ws = fs.createWriteStream(partPath);
           state.ws = ws;
 
@@ -754,6 +811,7 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
                 percent,
                 speedBps,
                 etaSec,
+                routeLabel: state.routeLabel,
               });
             }
           });
@@ -775,28 +833,63 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
       state.req = req;
       req.on('timeout', () => {
         req.destroy();
-        reject(new Error('连接超时，建议点击「切换加速线路重试」或使用浏览器下载'));
+        reject(new Error('线路连接超时'));
       });
       req.on('error', (err) => reject(err));
     });
 
   try {
-    await downloadWithRedirects(targetUrl);
-    sendUpdateProgress({
-      status: 'verifying',
-      filename: safeFilename,
-      version,
-      receivedBytes: state.receivedBytes,
-      totalBytes: state.totalBytes || state.receivedBytes,
-      percent: 99.5,
-      speedBps: 0,
-      etaSec: 0,
-    });
-    const check = verifyPeExecutable(partPath);
-    if (!check.ok) {
+    let lastRouteErr = null;
+    let verifiedCheck = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const route = candidates[i];
+      if (state.cancelled) throw new Error('已取消下载');
+      state.routeLabel = route.label;
+      state.receivedBytes = 0;
+      state.totalBytes = 0;
       try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
-      throw new Error(check.reason);
+      sendUpdateProgress({
+        status: 'downloading',
+        filename: safeFilename,
+        version,
+        receivedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+        speedBps: 0,
+        etaSec: 0,
+        routeLabel: i > 0 ? `自动切换至 ${route.label}` : route.label,
+      });
+      try {
+        await downloadWithRedirects(route.url);
+        sendUpdateProgress({
+          status: 'verifying',
+          filename: safeFilename,
+          version,
+          receivedBytes: state.receivedBytes,
+          totalBytes: state.totalBytes || state.receivedBytes,
+          percent: 99.5,
+          speedBps: 0,
+          etaSec: 0,
+          routeLabel: route.label,
+        });
+        const check = verifyPeExecutable(partPath, expectedSha256);
+        if (!check.ok) {
+          try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+          throw new Error(check.reason);
+        }
+        verifiedCheck = check;
+        break;
+      } catch (routeErr) {
+        if (state.cancelled) throw routeErr;
+        lastRouteErr = routeErr;
+        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+      }
     }
+
+    if (!verifiedCheck) {
+      throw lastRouteErr || new Error('全部下载线路均失败，请稍后重试或使用浏览器下载');
+    }
+
     try { if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath); } catch {}
     fs.renameSync(partPath, finalPath);
     activeUpdateDownload = null;
@@ -806,11 +899,14 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
       filename: safeFilename,
       version,
       filePath: finalPath,
-      receivedBytes: check.size,
-      totalBytes: check.size,
+      receivedBytes: verifiedCheck.size,
+      totalBytes: verifiedCheck.size,
       percent: 100,
       speedBps: 0,
       etaSec: 0,
+      sha256: verifiedCheck.sha256,
+      sha256Verified: Boolean(verifiedCheck.sha256Verified),
+      routeLabel: state.routeLabel,
     };
     sendUpdateProgress(readyPayload);
     return { ok: true, ...readyPayload };
@@ -820,7 +916,7 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
     if (cancelled) return { ok: false, cancelled: true };
     const message = String(err?.message || '下载失败');
-    sendUpdateProgress({ status: 'error', filename: safeFilename, version, error: message });
+    sendUpdateProgress({ status: 'error', filename: safeFilename, version, error: message, routeLabel: state.routeLabel });
     return { ok: false, error: message };
   }
 });

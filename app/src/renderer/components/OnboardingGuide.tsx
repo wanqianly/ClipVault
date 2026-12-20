@@ -412,7 +412,7 @@ export function OnboardingGuide({
               </div>
               <div>
                   <h2 className="font-editorial text-[20px] font-bold m-0 text-[var(--cv-ink)]">
-                    欢迎来到 ClipVault 3.1
+                    欢迎来到 ClipVault 3.2
                   </h2>
                   <p className="m-0 mt-0.5 text-[12.5px] text-[var(--cv-ink-2)]">
                     花 30 秒带你快速上手 6 平台收纳、复利工作站、个人沉淀池与 AI 剪辑联动。

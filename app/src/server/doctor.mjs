@@ -44,6 +44,33 @@ function findFfmpeg() {
   return { ok: false, path: '', version: '' };
 }
 
+function findFfprobe(ffmpegPath = '') {
+  const candidates = [
+    process.env.FFPROBE_PATH,
+    ffmpegPath && /ffmpeg(\.exe)?$/i.test(ffmpegPath) ? ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1') : '',
+    'ffprobe',
+    'C:\\ffmpeg\\bin\\ffprobe.exe',
+    'C:\\Program Files\\ffmpeg\\bin\\ffprobe.exe',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    const r = tryCmd(c, ['-version']);
+    if (r.ok) return { ok: true, path: c, version: r.output };
+  }
+  return { ok: false, path: '', version: '' };
+}
+
+function findYtDlp(pythonBinInfo) {
+  const cli = tryCmd('yt-dlp', ['--version']);
+  if (cli.ok) return { ok: true, via: 'cli', bin: 'yt-dlp', version: cli.output };
+  if (pythonBinInfo?.ok && pythonBinInfo.bin) {
+    const pyBin = String(pythonBinInfo.rawBin || pythonBinInfo.bin).trim();
+    const prefix = Array.isArray(pythonBinInfo.prefixArgs) ? pythonBinInfo.prefixArgs : [];
+    const mod = tryCmd(pyBin, [...prefix, '-m', 'yt_dlp', '--version']);
+    if (mod.ok) return { ok: true, via: 'python-module', bin: `${pyBin} -m yt_dlp`, version: mod.output };
+  }
+  return { ok: false, via: 'missing', bin: '', version: '' };
+}
+
 function findSystemBrowser() {
   const edgePaths = [
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
@@ -96,6 +123,8 @@ print(json.dumps({'modules': mods, 'cuda': cuda, 'playwright_chromium': pw_chrom
     return {
       ok: true,
       bin: [py.bin, ...py.prefixArgs].join(' '),
+      rawBin: py.bin,
+      prefixArgs: py.prefixArgs,
       version: py.version,
       modules: parsed.modules,
       cuda: parsed.cuda,
@@ -125,7 +154,9 @@ function checkAdaptersAuth() {
 
 function main() {
   const ffmpeg = findFfmpeg();
+  const ffprobe = findFfprobe(ffmpeg.path);
   const python = checkPythonStack();
+  const ytDlp = findYtDlp(python);
   const sysBrowser = findSystemBrowser();
   const { adapters, auth } = checkAdaptersAuth();
 
@@ -137,6 +168,7 @@ function main() {
   const missingPython = Object.entries(python.modules || {})
     .filter(([, ok]) => !ok)
     .map(([name]) => (name === 'cv2' ? 'opencv-python' : name === 'PIL' ? 'pillow' : name === 'faster_whisper' ? 'faster-whisper' : name));
+  if (!ytDlp.ok) missingPython.push('yt-dlp');
 
   const readyForPenetration =
     ffmpeg.ok &&
@@ -146,6 +178,7 @@ function main() {
     Boolean(python.modules?.faster_whisper) &&
     Boolean(python.modules?.playwright) &&
     browserReady;
+  const youtubeReady = Boolean(readyForPenetration && ytDlp.ok);
 
   const fixes = [];
   if (missingPython.length) {
@@ -162,6 +195,7 @@ function main() {
 
   const report = {
     ok: readyForPenetration,
+    youtube_ready: youtubeReady,
     app_root: APP_ROOT,
     data_dir: DATA_DIR,
     data_dir_resolved_via: RUNTIME.resolvedVia,
@@ -176,10 +210,13 @@ function main() {
     agent_bootstrap: resolveDoc('docs/AGENT_BOOTSTRAP.md', '../AGENT_BOOTSTRAP.md'),
     agent_operations: resolveDoc('docs/AGENT_OPERATIONS.md', '../docs/AGENT_OPERATIONS.md'),
     editorial_spec: resolveDoc('docs/CARD_EDITORIAL_SPEC.md', '../docs/CARD_EDITORIAL_SPEC.md'),
+    update_tutorial: resolveDoc('docs/UPDATE_TUTORIAL_V3.1.md', '../docs/UPDATE_TUTORIAL_V3.1.md'),
     adapter_spec: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
     installed_adapters: adapters,
     node: { ok: true, version: process.version },
     ffmpeg,
+    ffprobe,
+    yt_dlp: ytDlp,
     python,
     browser: { ok: browserReady, via: browserVia },
     auth,
@@ -190,10 +227,11 @@ function main() {
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`[ClipVault Doctor] 整体穿透引擎就绪: ${report.ok ? 'YES' : 'NO'}`);
+    console.log(`[ClipVault Doctor] 整体穿透引擎就绪: ${report.ok ? 'YES' : 'NO'} | YouTube 引擎就绪: ${youtubeReady ? 'YES' : 'NO（缺少 yt-dlp）'}`);
     console.log(`  Data Dir  : ${DATA_DIR} (${RUNTIME.resolvedVia})`);
     console.log(`  Node.js   : ${report.node.version} | UI Built: ${uiBuilt ? 'YES' : 'NO'}`);
-    console.log(`  FFmpeg    : ${ffmpeg.ok ? ffmpeg.path : 'MISSING'}`);
+    console.log(`  FFmpeg    : ${ffmpeg.ok ? ffmpeg.path : 'MISSING'} | FFprobe: ${ffprobe.ok ? 'OK' : 'MISSING'}`);
+    console.log(`  yt-dlp    : ${ytDlp.ok ? `${ytDlp.version} (${ytDlp.via})` : 'MISSING（如需 YouTube 请 pip install yt-dlp）'}`);
     console.log(`  Python    : ${python.ok ? `${python.version} (${python.bin})` : 'MISSING'} (CUDA: ${python.cuda ? 'YES' : 'CPU'})`);
     console.log(`  Browser   : ${browserReady ? `OK (${browserVia})` : 'MISSING'}`);
     console.log(`  Media Libs: ${JSON.stringify(python.modules)}`);

@@ -1665,9 +1665,109 @@ async def do_resolve_creator(auth_file: Path, nickname: str = "", video_urls: li
     })
 
 
+async def do_comments_only(
+    auth_file: Path,
+    video_id: str,
+    url: str,
+    out_meta: Path | None = None,
+):
+    """Lightweight comments-only fetcher: opens video detail page to capture top comments without re-downloading video."""
+    try:
+        from playwright.async_api import async_playwright
+    except Exception:
+        emit({"ok": False, "status": "missing_dependency", "reason": "未安装 playwright"})
+        return
+
+    cookies = load_cookies(auth_file)
+    target_url = url or (f"https://www.douyin.com/video/{video_id}" if video_id else "")
+    if not target_url:
+        emit({"ok": False, "status": "bad_args", "reason": "缺少视频链接或 video_id"})
+        return
+
+    async def probe(headless: bool) -> dict:
+        detail_local: dict = {}
+        comments_local: list = []
+        captcha_local = False
+        async with async_playwright() as p:
+            browser = await launch_browser_with_fallback(p, headless=headless)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 840})
+            if cookies:
+                await context.add_cookies(cookies)
+            page = await context.new_page()
+
+            async def on_resp(resp):
+                u = resp.url
+                if "/aweme/v1/web/aweme/detail/" in u:
+                    try:
+                        data = await resp.json()
+                        d = data.get("aweme_detail") or {}
+                        if d:
+                            detail_local.update(d)
+                    except Exception:
+                        pass
+                elif "/aweme/v1/web/comment/list/" in u:
+                    try:
+                        if not video_id or f"aweme_id={video_id}" in u:
+                            data = await resp.json()
+                            cmts = data.get("comments") or []
+                            if isinstance(cmts, list):
+                                comments_local.extend(cmts)
+                    except Exception:
+                        pass
+
+            page.on("response", on_resp)
+            try:
+                await page.goto(target_url, wait_until="commit", timeout=35000)
+                detail_sec = -1
+                for sec in range(22):
+                    await asyncio.sleep(1.0)
+                    if detail_local and detail_sec < 0:
+                        detail_sec = sec
+                    if len(comments_local) >= 8:
+                        await asyncio.sleep(0.8)
+                        break
+                    if detail_local and int((detail_local.get("statistics") or {}).get("comment_count") or 0) == 0:
+                        break
+                    if detail_sec >= 0 and (sec - detail_sec) >= 6:
+                        break
+                    if sec % 4 == 3:
+                        try:
+                            txt = await page.inner_text("body")
+                            if "验证" in txt and ("滑块" in txt or "拖动" in txt):
+                                captcha_local = True
+                                break
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                await browser.close()
+        return {"detail": detail_local, "comments": comments_local, "captcha": captcha_local}
+
+    res = await probe(headless=True)
+    if not res["comments"] and not res["captcha"] and not res["detail"]:
+        res = await probe(headless=False)
+
+    if res["captcha"] and not res["comments"]:
+        emit({"ok": False, "status": "captcha_blocked", "reason": "拉取评论触发抖音安全验证，已诚实暂停"})
+        return
+
+    au = (res["detail"] or {}).get("author") or {}
+    author_sec = str(au.get("sec_uid") or "").strip()
+    top_comments = extract_top_comments(res["comments"], author_sec_uid=author_sec, limit=15)
+    comment_count = int(((res["detail"] or {}).get("statistics") or {}).get("comment_count") or len(top_comments))
+    if out_meta:
+        out_meta.parent.mkdir(parents=True, exist_ok=True)
+        out_meta.write_text(
+            json.dumps({"top_comments": top_comments, "comment_count": comment_count}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    emit({"ok": True, "status": "ok", "comments_count": len(top_comments), "comment_count": comment_count, "top_comments": top_comments})
+
+
 def main():
     parser = argparse.ArgumentParser(description="ClipVault Douyin Adapter")
-    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "resolve-creator", "download"])
+    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "resolve-creator", "download", "comments"])
     parser.add_argument("--auth-file", required=True)
     parser.add_argument("--scopes", default="favorite")
     parser.add_argument("--max-items", type=int, default=500)
@@ -1699,6 +1799,15 @@ def main():
     elif args.action == "resolve-creator":
         v_urls = [u.strip() for u in args.video_url.split(",") if u.strip()]
         asyncio.run(do_resolve_creator(auth_file, args.nickname, v_urls))
+    elif args.action == "comments":
+        asyncio.run(
+            do_comments_only(
+                auth_file,
+                args.video_id,
+                args.url,
+                out_meta=Path(args.out_meta) if args.out_meta else None,
+            )
+        )
     elif args.action == "download":
         if not args.out:
             emit({"ok": False, "status": "bad_args", "reason": "缺少 --out 路径"})

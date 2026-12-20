@@ -4,3 +4,5 @@ numpy>=1.24.0
 scenedetect>=0.6.4
 faster-whisper>=1.0.0
 playwright>=1.45.0
+yt-dlp>=2024.10.0
+

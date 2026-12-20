@@ -195,13 +195,29 @@ def action_catalog(auth_file: str, scopes_str: str, max_items: int):
         page.goto("https://www.xiaohongshu.com/user/profile/me", wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(3000)
 
+        def click_first_tab(selectors):
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.is_visible(timeout=2200):
+                        loc.click()
+                        page.wait_for_timeout(2000)
+                        return True
+                except Exception:
+                    continue
+            return False
+
         if "favorite" in scopes:
             try:
-                fav_tab = page.locator("text=收藏").first
-                if fav_tab.is_visible(timeout=4000):
-                    fav_tab.click()
-                    page.wait_for_timeout(2000)
-                for _ in range(8):
+                clicked = click_first_tab([
+                    "[role='tab']:has-text('收藏')",
+                    ".sub-tab-list >> text=收藏",
+                    "text=收藏",
+                    "a[href*='tab=collect']",
+                ])
+                if not clicked:
+                    warnings.append("未能定位小红书「收藏」标签页（可能页面改版或未登录完整）")
+                for _ in range(10):
                     if len(captured_fav) >= max_items or captcha_hit:
                         break
                     page.mouse.wheel(0, 1200)
@@ -211,11 +227,16 @@ def action_catalog(auth_file: str, scopes_str: str, max_items: int):
 
         if "like" in scopes and not captcha_hit:
             try:
-                like_tab = page.locator("text=赞过").first
-                if like_tab.is_visible(timeout=4000):
-                    like_tab.click()
-                    page.wait_for_timeout(2000)
-                for _ in range(6):
+                clicked = click_first_tab([
+                    "[role='tab']:has-text('赞过')",
+                    "[role='tab']:has-text('喜欢')",
+                    ".sub-tab-list >> text=赞过",
+                    "text=赞过",
+                    "a[href*='tab=like']",
+                ])
+                if not clicked:
+                    warnings.append("未能定位小红书「赞过」标签页")
+                for _ in range(8):
                     if len(captured_like) >= max_items or captcha_hit:
                         break
                     page.mouse.wheel(0, 1200)
