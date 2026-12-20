@@ -58,7 +58,7 @@ interface SettingsModalProps {
   onThemeChange: (t: ThemeId) => void;
   fxMode: VisualEffectsMode;
   onFxModeChange: (m: VisualEffectsMode) => void;
-  onPreviewParticles?: (rect?: ParticleRect | null) => void;
+  onPreviewParticles?: (rect?: ParticleRect | null, shellEl?: HTMLElement | null) => void;
   config: AppConfig | null;
   storage: StorageStatus | null;
   onSaveConfig: (next: AppConfig) => Promise<void>;
@@ -122,8 +122,8 @@ const FX_MODES: Array<{
   {
     id: 'particle',
     name: '粒子特效',
-    badge: '最高 · 聚散视效',
-    subtitle: '点开双栏放映室彩色粒子聚拢合成、关闭彩色粒子消散飘离（苹果 / 华为风）+ 完整棱镜光波。',
+    badge: '最高 · 流沙聚散',
+    subtitle: '双栏放映室实帧万级微粒流沙聚拢合成与流体旋涡消散（鸿蒙 7 / 苹果风）+ 完整棱镜光波。',
     icon: 'sparkles',
   },
 ];
@@ -159,7 +159,7 @@ export function SettingsModal({
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('2.2.0');
+  const [appVersion, setAppVersion] = React.useState('2.6.1');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
@@ -449,9 +449,11 @@ export function SettingsModal({
                             size="sm"
                             variant="subtle"
                             onClick={() => {
-                              const r = modalShellRef.current?.getBoundingClientRect();
+                              const el = modalShellRef.current;
+                              const r = el?.getBoundingClientRect();
                               onPreviewParticles(
-                                r ? { left: r.left, top: r.top, width: r.width, height: r.height } : null
+                                r ? { left: r.left, top: r.top, width: r.width, height: r.height } : null,
+                                el
                               );
                             }}
                             title="预览双栏放映室的彩色粒子聚拢与消散特效"
@@ -956,7 +958,7 @@ export function SettingsModal({
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault 2.2 MCP 配置 JSON');
+                            toast.success('已复制 ClipVault 2.6 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />

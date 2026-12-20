@@ -60,7 +60,25 @@ import {
   type VisualEffectsMode,
 } from '@/lib/utils';
 import { Button } from './ui/button';
-import type { CinemaParticleTrigger, ParticleRect } from './CinemaParticleField';
+import type { CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './CinemaParticleField';
+
+interface CaptureDesktopBridge {
+  captureRect?: (rect: ParticleRect) => Promise<RawBgraBitmap | null>;
+}
+
+function findCachedLoadedImage(src: string): HTMLImageElement | null {
+  if (!src || typeof document === 'undefined') return null;
+  const imgs = document.querySelectorAll('img');
+  for (let i = 0; i < imgs.length; i++) {
+    const img = imgs[i];
+    if (!img.complete || img.naturalWidth <= 0) continue;
+    const attrSrc = img.getAttribute('src') || '';
+    if (attrSrc === src || img.src === src || (src.startsWith('/') && img.src.endsWith(src))) {
+      return img;
+    }
+  }
+  return null;
+}
 
 interface ReadingDrawerProps {
   item: VideoItem | null;
@@ -238,9 +256,14 @@ export function ReadingDrawer({
   const scrubberTrackRef = React.useRef<HTMLDivElement | null>(null);
   const dialogShellRef = React.useRef<HTMLDivElement | null>(null);
   const prevOpenRef = React.useRef(false);
-  const lastOpenMetaRef = React.useRef<{ rect: ParticleRect | null; accentHex: string }>({
+  const closeSnapshotCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const closeAlreadyFiredRef = React.useRef(false);
+  const closingInFlightRef = React.useRef(false);
+  const closeHandlerRef = React.useRef<() => void>(onClose);
+  const lastOpenMetaRef = React.useRef<{ rect: ParticleRect | null; accentHex: string; coverSrc: string }>({
     rect: null,
     accentHex: '#0071E3',
+    coverSrc: '',
   });
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
@@ -640,7 +663,7 @@ export function ReadingDrawer({
           setEditMode(false);
           return;
         }
-        onClose();
+        closeHandlerRef.current();
       } else if (e.code === 'Space' && localVideoSrc && !editMode) {
         e.preventDefault();
         togglePlay();
@@ -799,45 +822,159 @@ export function ReadingDrawer({
     }
   };
 
-  // Capture cinema shell geometry + category accent so Particle FX (Apple/HarmonyOS coalesce & dissolve)
-  // triggers identically whether opened/closed via click, Esc, overlay, or button.
+  const captureLiveVideoFrame = React.useCallback((): HTMLCanvasElement | null => {
+    const v = videoRef.current;
+    if (!v || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return null;
+    try {
+      const c = closeSnapshotCanvasRef.current || document.createElement('canvas');
+      closeSnapshotCanvasRef.current = c;
+      const scale = Math.min(1, 320 / Math.max(v.videoWidth, v.videoHeight));
+      c.width = Math.max(1, Math.round(v.videoWidth * scale));
+      c.height = Math.max(1, Math.round(v.videoHeight * scale));
+      const ctx = c.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(v, 0, 0, c.width, c.height);
+      return c;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleCloseWithParticles = React.useCallback(() => {
+    if (closingInFlightRef.current) return;
+
+    if (fxMode !== 'particle' || !onParticleTrigger || !item) {
+      onClose();
+      return;
+    }
+
+    // Stop playback immediately so audio responds in 0ms and the captured frame is razor-sharp
+    if (videoRef.current && !videoRef.current.paused) {
+      try {
+        videoRef.current.pause();
+      } catch {}
+    }
+
+    const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+    const accentHex = getCategoryAccentHex(getCategorySlot(item.category), isDark);
+    const shell = dialogShellRef.current;
+    const r = shell?.getBoundingClientRect();
+    const rect =
+      r && r.width > 40 && r.height > 40
+        ? { left: r.left, top: r.top, width: r.width, height: r.height }
+        : lastOpenMetaRef.current.rect;
+    const liveFrame = captureLiveVideoFrame();
+    const fallbackCover =
+      safeMediaSrc(item.cover_url) ||
+      (item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '');
+
+    const desktopCap = (window as unknown as { clipvaultDesktop?: CaptureDesktopBridge }).clipvaultDesktop?.captureRect;
+
+    if (desktopCap && rect) {
+      closingInFlightRef.current = true;
+      void Promise.race([
+        desktopCap(rect).catch(() => null),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 110)),
+      ]).then((rawBitmap) => {
+        closingInFlightRef.current = false;
+        closeAlreadyFiredRef.current = true;
+        onParticleTrigger({
+          mode: 'close',
+          rect,
+          radius: 20,
+          accentHex,
+          isDark,
+          rawBitmap: rawBitmap || undefined,
+          domShell: rawBitmap ? undefined : shell,
+          mediaSource: rawBitmap ? undefined : liveFrame,
+          coverSrc: rawBitmap || liveFrame ? undefined : fallbackCover,
+          layout: 'cinema',
+        });
+        onClose();
+      });
+      return;
+    }
+
+    closeAlreadyFiredRef.current = true;
+    onParticleTrigger({
+      mode: 'close',
+      rect,
+      radius: 20,
+      accentHex,
+      isDark,
+      domShell: shell,
+      mediaSource: liveFrame,
+      coverSrc: liveFrame ? undefined : fallbackCover,
+      layout: 'cinema',
+    });
+    onClose();
+  }, [fxMode, onParticleTrigger, item, captureLiveVideoFrame, onClose]);
+  closeHandlerRef.current = handleCloseWithParticles;
+
+  // Capture cinema shell geometry + cover/frame so HarmonyOS-style Fluid Micro-Sand Particle FX
+  // triggers seamlessly whether opened/closed via click, Esc, overlay, or programmatic close.
   React.useLayoutEffect(() => {
     const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
     const accentHex = getCategoryAccentHex(catSlot, isDark);
+    const activeCoverSrc =
+      coverUrl || (keyframes.length > 0 ? safeMediaSrc(keyframes[0]?.src) : '');
+    const shell = dialogShellRef.current;
     const readRect = (): ParticleRect | null => {
-      const r = dialogShellRef.current?.getBoundingClientRect();
+      const r = shell?.getBoundingClientRect();
       return r && r.width > 40 && r.height > 40
         ? { left: r.left, top: r.top, width: r.width, height: r.height }
         : null;
     };
 
     if (open) {
+      closeAlreadyFiredRef.current = false;
+      closingInFlightRef.current = false;
       const rect = readRect();
-      lastOpenMetaRef.current = { rect: rect || lastOpenMetaRef.current.rect, accentHex };
+      lastOpenMetaRef.current = {
+        rect: rect || lastOpenMetaRef.current.rect,
+        accentHex,
+        coverSrc: activeCoverSrc,
+      };
     }
 
     if (open && !prevOpenRef.current) {
       if (fxMode === 'particle' && onParticleTrigger) {
-        onParticleTrigger({ mode: 'open', rect: readRect(), accentHex, isDark });
+        const cachedCover = findCachedLoadedImage(activeCoverSrc);
+        onParticleTrigger({
+          mode: 'open',
+          rect: readRect(),
+          radius: 20,
+          accentHex,
+          isDark,
+          domShell: shell,
+          revealEl: shell,
+          mediaSource: cachedCover,
+          coverSrc: cachedCover ? undefined : activeCoverSrc,
+          layout: 'cinema',
+        });
       }
     } else if (!open && prevOpenRef.current) {
-      if (fxMode === 'particle' && onParticleTrigger) {
+      if (!closeAlreadyFiredRef.current && fxMode === 'particle' && onParticleTrigger) {
         onParticleTrigger({
           mode: 'close',
           rect: lastOpenMetaRef.current.rect,
+          radius: 20,
           accentHex: lastOpenMetaRef.current.accentHex,
           isDark,
+          coverSrc: lastOpenMetaRef.current.coverSrc,
+          layout: 'cinema',
         });
       }
+      closeAlreadyFiredRef.current = false;
     }
     prevOpenRef.current = open;
-  }, [open, catSlot, fxMode, onParticleTrigger]);
+  }, [open, catSlot, coverUrl, keyframes, fxMode, onParticleTrigger]);
 
   const isBasicFx = fxMode === 'basic';
   const isParticleFx = fxMode === 'particle';
 
   return (
-    <Dialog.Root open={open} modal={!tourActive} onOpenChange={(o) => !o && onClose()}>
+    <Dialog.Root open={open} modal={!tourActive} onOpenChange={(o) => !o && handleCloseWithParticles()}>
       <AnimatePresence>
         {item && (
           <Dialog.Portal forceMount>
@@ -846,7 +983,7 @@ export function ReadingDrawer({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                transition={{ duration: isBasicFx ? 0.1 : 0.18 }}
+                transition={{ duration: isBasicFx ? 0.1 : isParticleFx ? 0.36 : 0.18 }}
                 className={cn(
                   'fixed inset-0 z-50',
                   isBasicFx ? 'bg-black/56' : 'bg-black/50 backdrop-blur-[4px]'
@@ -872,34 +1009,36 @@ export function ReadingDrawer({
                   isBasicFx
                     ? { opacity: 0 }
                     : isParticleFx
-                      ? { opacity: 0, scale: 0.962 }
+                      ? { opacity: 1 }
                       : { opacity: 0, scale: 0.952, y: 12 }
                 }
                 animate={
                   isBasicFx
                     ? { opacity: 1 }
-                    : { opacity: 1, scale: 1, y: 0 }
+                    : isParticleFx
+                      ? { opacity: 1 }
+                      : { opacity: 1, scale: 1, y: 0 }
                 }
                 exit={
                   isBasicFx
                     ? { opacity: 0 }
                     : isParticleFx
-                      ? { opacity: 0, scale: 0.972, transition: { duration: 0.22, ease: [0.4, 0, 1, 1] } }
+                      ? { opacity: 0, transition: { duration: 0.01 } }
                       : { opacity: 0, scale: 0.965, y: 10, transition: { duration: 0.18 } }
                 }
                 transition={
                   isBasicFx
                     ? { duration: 0.1 }
                     : isParticleFx
-                      ? { duration: 0.28, delay: 0.04, ease: [0.22, 1, 0.36, 1] }
+                      ? { duration: 0.01 }
                       : { type: 'spring', stiffness: 390, damping: 26, mass: 0.8 }
                 }
                 className="cat-tone cv-dialog-contain fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[min(1480px,95vw)] h-[min(92dvh,940px)] flex flex-col rounded-[20px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 {/* Compact 52px Top Chrome: Navigation + Title + Creator Follow + Quick Actions */}
-                <header className="h-[54px] px-4 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-3 shrink-0">
+                <header data-snap="header" className="h-[54px] px-4 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-3 shrink-0">
                   <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <Button size="sm" variant="subtle" onClick={onClose} title="返回 (Esc)" className="shrink-0">
+                    <Button size="sm" variant="subtle" onClick={handleCloseWithParticles} title="返回 (Esc)" className="shrink-0">
                       <ArrowLeft className="w-3.5 h-3.5" />
                       <span className="hidden sm:inline">返回</span>
                     </Button>
@@ -944,7 +1083,7 @@ export function ReadingDrawer({
                           <button
                             type="button"
                             onClick={() => {
-                              onClose();
+                              handleCloseWithParticles();
                               onOpenCreatorZone(matchedCreator.id);
                             }}
                             className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] hover:underline cursor-pointer"
@@ -1062,10 +1201,11 @@ export function ReadingDrawer({
                   {/* LEFT PANE: Top-Left Large Video Stage + Below Scrubber + Live Spotlight + Synced Filmstrip */}
                   <section
                     data-tour="cinema-stage"
+                    data-snap="left-pane"
                     className="flex flex-col min-h-0 p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller"
                   >
                     {/* TOP-LEFT HERO VIDEO / KEYFRAME SLIDESHOW STAGE (Large + Ambient Cinema Glow for 9:16 Portrait!) */}
-                    <div className="relative flex-1 min-h-[260px] lg:min-h-[340px] rounded-[16px] overflow-hidden border border-[var(--cv-border-strong)] bg-[#080B13] flex items-center justify-center shadow-lg group">
+                    <div data-snap="video-stage" className="relative flex-1 min-h-[260px] lg:min-h-[340px] rounded-[16px] overflow-hidden border border-[var(--cv-border-strong)] bg-[#080B13] flex items-center justify-center shadow-lg group">
                       {/* Ambient Cinema Glow Layer eliminates stark pitch-black sidebars on 9:16 vertical Douyin videos */}
                       {ambientBackdropSrc && (
                         <>
@@ -1324,6 +1464,7 @@ export function ReadingDrawer({
                           return (
                             <div
                               ref={scrubberTrackRef}
+                              data-snap="ruler"
                               role="slider"
                               aria-label="光学刻度播放进度与重点节点"
                               aria-valuemin={0}
@@ -1588,6 +1729,7 @@ export function ReadingDrawer({
                     {/* LIVE "CURRENTLY EXPLAINING" SPOTLIGHT BAR */}
                     {(currentChapter || currentLyric) && (
                       <div
+                        data-snap="spotlight"
                         className="shrink-0 rounded-[12px] border px-3.5 py-2.5 bg-[var(--cv-surface)] space-y-1"
                         style={{ borderColor: 'color-mix(in oklab, var(--cv-accent) 36%, var(--cv-border))' }}
                       >
@@ -1617,7 +1759,7 @@ export function ReadingDrawer({
 
                     {/* SYNCED HORIZONTAL KEYFRAME FILMSTRIP */}
                     {(keyframes.length > 0 || sheetUrl) && (
-                      <div className="shrink-0 space-y-1.5">
+                      <div data-snap="filmstrip" className="shrink-0 space-y-1.5">
                         <div className="flex items-center justify-between text-[11px] text-[var(--cv-ink-muted)]">
                           <span className="font-semibold">关键帧同步胶片带（点击秒跳画面）</span>
                           <div className="flex items-center gap-2">
@@ -1769,6 +1911,7 @@ export function ReadingDrawer({
                   {/* RIGHT PANE: Full-Information Companion Study Deck (Zero Info Lost!) */}
                   <aside
                     data-tour="cinema-notes"
+                    data-snap="right-pane"
                     className="flex flex-col min-h-0 bg-[var(--cv-surface-elevated)] overflow-hidden"
                   >
                     {editMode ? (
@@ -1919,6 +2062,7 @@ export function ReadingDrawer({
                         <div className="p-4 pb-3 border-b border-[var(--cv-border)] space-y-3 shrink-0">
                           {item.tldr && (
                             <div
+                              data-snap="hook-card"
                               className="px-3.5 py-2.5 rounded-[11px] border border-[var(--cv-border)]"
                               style={{
                                 backgroundColor: 'color-mix(in oklab, var(--pigment) 7%, var(--cv-inset))',
@@ -1935,6 +2079,7 @@ export function ReadingDrawer({
                           )}
 
                           <div
+                            data-snap="tabs"
                             role="tablist"
                             aria-label="伴读知识分栏"
                             onKeyDown={(e) => {
@@ -2025,6 +2170,7 @@ export function ReadingDrawer({
                                       return (
                                         <button
                                           key={ch.idx}
+                                          data-snap="note-card"
                                           ref={(el) => {
                                             chapterRefs.current[ch.idx] = el;
                                           }}

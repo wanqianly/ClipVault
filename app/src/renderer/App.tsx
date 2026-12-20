@@ -52,7 +52,7 @@ import { Sidebar } from './components/Sidebar';
 import { HeroDigest } from './components/HeroDigest';
 import { VideoCard } from './components/VideoCard';
 import { ReadingDrawer } from './components/ReadingDrawer';
-import { CinemaParticleField, type CinemaParticleHandle, type CinemaParticleTrigger, type ParticleRect } from './components/CinemaParticleField';
+import { CinemaParticleField, type CinemaParticleHandle, type CinemaParticleTrigger, type ParticleRect, type RawBgraBitmap } from './components/CinemaParticleField';
 import { CommandPalette } from './components/CommandPalette';
 import { PlatformHubModal } from './components/PlatformHubModal';
 import { ImportModal } from './components/ImportModal';
@@ -196,17 +196,81 @@ export default function App() {
     particleFieldRef.current?.trigger(opts);
   }, []);
 
+  const previewTimerRef = React.useRef<number | null>(null);
+  const previewShellRef = React.useRef<HTMLElement | null>(null);
+
+  const restorePreviewShell = React.useCallback(() => {
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    const el = previewShellRef.current;
+    if (el) {
+      el.style.opacity = '';
+      el.style.maskImage = '';
+      el.style.webkitMaskImage = '';
+      previewShellRef.current = null;
+    }
+  }, []);
+
   const handlePreviewParticles = React.useCallback(
-    (rect?: ParticleRect | null) => {
+    (rect?: ParticleRect | null, shellEl?: HTMLElement | null) => {
+      restorePreviewShell();
       const isDark = theme === 'starry-obsidian';
       const accentHex = theme === 'warm-paper' ? '#EA580C' : isDark ? '#A78BFA' : '#0071E3';
-      particleFieldRef.current?.trigger({ mode: 'open', rect, accentHex, isDark });
-      window.setTimeout(() => {
-        particleFieldRef.current?.trigger({ mode: 'close', rect, accentHex, isDark });
-      }, 520);
+      const desktop = (
+        window as unknown as {
+          clipvaultDesktop?: { captureRect?: (r: ParticleRect) => Promise<RawBgraBitmap | null> };
+        }
+      ).clipvaultDesktop;
+
+      const runSequence = (rawBitmap: RawBgraBitmap | null) => {
+        if (shellEl && rawBitmap) {
+          previewShellRef.current = shellEl;
+          shellEl.style.opacity = '0';
+        }
+        particleFieldRef.current?.trigger({
+          mode: 'close',
+          rect,
+          radius: 18,
+          accentHex,
+          isDark,
+          rawBitmap: rawBitmap || undefined,
+          layout: 'modal',
+        });
+        previewTimerRef.current = window.setTimeout(() => {
+          previewTimerRef.current = null;
+          particleFieldRef.current?.trigger({
+            mode: 'open',
+            rect,
+            radius: 18,
+            accentHex,
+            isDark,
+            rawBitmap: rawBitmap || undefined,
+            revealEl: shellEl && rawBitmap ? shellEl : undefined,
+            layout: 'modal',
+          });
+        }, 880);
+      };
+
+      if (desktop?.captureRect && rect) {
+        void Promise.race([
+          desktop.captureRect(rect).catch(() => null),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 110)),
+        ]).then((rawBitmap) => runSequence(rawBitmap));
+      } else {
+        runSequence(null);
+      }
     },
-    [theme]
+    [theme, restorePreviewShell]
   );
+
+  React.useEffect(() => {
+    if (!settingsOpen && (previewTimerRef.current !== null || previewShellRef.current)) {
+      restorePreviewShell();
+      particleFieldRef.current?.clear();
+    }
+  }, [settingsOpen, restorePreviewShell]);
 
   React.useEffect(() => {
     try {
@@ -1765,8 +1829,8 @@ export default function App() {
         onFeedbackUpdated={setFeedbackStatus}
       />
 
-      {/* Apple / HarmonyOS-Style Iridescent Dual-Pane Particle Coalesce & Dissolve Overlay (0% CPU when idle) */}
-      <CinemaParticleField ref={particleFieldRef} />
+      {/* Apple / HarmonyOS-Style Iridescent Dual-Pane Fluid Micro-Sand Engine (Pre-warmed in particle mode, 0% idle cost) */}
+      <CinemaParticleField ref={particleFieldRef} enabled={fxMode === 'particle'} />
     </>
   );
 }

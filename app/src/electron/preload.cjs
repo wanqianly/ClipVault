@@ -13,4 +13,5 @@ contextBridge.exposeInMainWorld('clipvaultDesktop', {
   showNotification: (title, body) => ipcRenderer.invoke('clipvault:notify', { title, body }),
   getAutoLaunch: () => ipcRenderer.invoke('clipvault:get-auto-launch'),
   setAutoLaunch: (enabled) => ipcRenderer.invoke('clipvault:set-auto-launch', Boolean(enabled)),
+  captureRect: (rect) => ipcRenderer.invoke('clipvault:capture-rect', rect),
 });

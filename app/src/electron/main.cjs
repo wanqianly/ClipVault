@@ -544,6 +544,41 @@ ipcMain.handle('clipvault:set-auto-launch', (_event, enabled) => {
   return Boolean(app.getLoginItemSettings().openAtLogin);
 });
 
+ipcMain.handle('clipvault:capture-rect', async (_event, rect) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  try {
+    const content = mainWindow.getContentBounds();
+    const maxW = Math.max(1, content.width || 1440);
+    const maxH = Math.max(1, content.height || 920);
+    const x = Math.max(0, Math.min(maxW - 1, Math.round(Number(rect?.left || 0))));
+    const y = Math.max(0, Math.min(maxH - 1, Math.round(Number(rect?.top || 0))));
+    const width = Math.max(1, Math.min(maxW - x, Math.round(Number(rect?.width || 0))));
+    const height = Math.max(1, Math.min(maxH - y, Math.round(Number(rect?.height || 0))));
+    if (width < 24 || height < 24) return null;
+
+    const img = await mainWindow.webContents.capturePage({ x, y, width, height });
+    const sz = img.getSize();
+    if (!sz || sz.width <= 0 || sz.height <= 0) return null;
+
+    const targetW = Math.min(512, sz.width);
+    const targetH = Math.max(1, Math.round((sz.height * targetW) / sz.width));
+    const resized =
+      sz.width > targetW || sz.height > targetH
+        ? img.resize({ width: targetW, height: targetH, quality: 'good' })
+        : img;
+    const outSz = resized.getSize();
+    const bmp = resized.toBitmap({ scaleFactor: 1.0 });
+    if (!bmp || bmp.length !== outSz.width * outSz.height * 4) return null;
+    return {
+      width: outSz.width,
+      height: outSz.height,
+      bgra: new Uint8Array(bmp.buffer, bmp.byteOffset, bmp.byteLength),
+    };
+  } catch {
+    return null;
+  }
+});
+
 // Single-instance lock
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {

@@ -64,7 +64,7 @@ export function StarFeedbackDialog({
 
   const repoUrl = feedback?.repo_url || 'https://github.com/wanqianly/ClipVault';
   const issuesNewUrl = feedback?.issues_new_url || 'https://github.com/wanqianly/ClipVault/issues/new';
-  const version = feedback?.version || '2.2.0';
+  const version = feedback?.version || '2.6.1';
 
   // Sync rating initial state when modal opens
   React.useEffect(() => {

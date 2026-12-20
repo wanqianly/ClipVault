@@ -589,7 +589,7 @@ export function Sidebar({
                 ? 'GitHub 发现新版本，点击查看更新'
                 : storage
                   ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G`
-                  : 'ClipVault v2.2.0'
+                  : 'ClipVault v2.6.1'
             }
             className={cn(
               'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
@@ -602,7 +602,7 @@ export function Sidebar({
                     : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
             )}
           >
-            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.2'}
+            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v2.6'}
           </span>
         </button>
       </footer>
