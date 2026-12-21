@@ -46,7 +46,7 @@ interface SidebarProps {
   onTogglePinAuthor?: (author: string) => void;
 }
 
-export function Sidebar({
+export const Sidebar = React.memo(function Sidebar({
   stats,
   storage,
   hasUpdate,
@@ -688,7 +688,7 @@ export function Sidebar({
                 ? 'GitHub 发现新版本，点击查看更新'
                 : storage
                   ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G`
-                  : 'ClipVault v3.1.0'
+                  : 'ClipVault v3.3'
             }
             className={cn(
               'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
@@ -701,10 +701,10 @@ export function Sidebar({
                     : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
             )}
           >
-            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v3.1'}
+            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v3.3'}
           </span>
         </button>
       </footer>
     </aside>
   );
-}
+});

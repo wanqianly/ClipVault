@@ -102,11 +102,35 @@ export const VideoCard = React.memo(function VideoCard({
           ? 'bg-[var(--cv-todo-soft)] text-[var(--cv-todo)] border-[var(--cv-todo)]/25'
           : 'bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] border-[var(--cv-border)]';
 
+  const cardRectRef = React.useRef<DOMRect | null>(null);
+  const pointerRafRef = React.useRef<number>(0);
+  const pendingPointerRef = React.useRef<{ x: number; y: number; el: HTMLElement } | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (pointerRafRef.current) cancelAnimationFrame(pointerRafRef.current);
+    };
+  }, []);
+
+  const handlePointerEnter = (e: React.PointerEvent<HTMLElement>) => {
+    if (document.documentElement.dataset.fx === 'basic') return;
+    cardRectRef.current = e.currentTarget.getBoundingClientRect();
+  };
+
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (document.documentElement.dataset.fx === 'basic') return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
-    e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+    pendingPointerRef.current = { x: e.clientX, y: e.clientY, el: e.currentTarget };
+    if (pointerRafRef.current) return;
+    pointerRafRef.current = requestAnimationFrame(() => {
+      pointerRafRef.current = 0;
+      const p = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (!p) return;
+      const rect = cardRectRef.current || p.el.getBoundingClientRect();
+      cardRectRef.current = rect;
+      p.el.style.setProperty('--mx', `${p.x - rect.left}px`);
+      p.el.style.setProperty('--my', `${p.y - rect.top}px`);
+    });
   };
 
   const handleCopyResource = async (e: React.MouseEvent, res: string) => {
@@ -123,6 +147,7 @@ export const VideoCard = React.memo(function VideoCard({
     <article
       data-cat={item.category}
       data-cat-slot={catSlot}
+      onPointerEnter={handlePointerEnter}
       onPointerMove={handlePointerMove}
       onClick={() => {
         if (selectionMode && onToggleBulkSelect) {

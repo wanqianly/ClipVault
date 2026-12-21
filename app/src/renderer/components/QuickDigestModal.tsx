@@ -12,8 +12,9 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import type { VideoItem } from '@/lib/api';
-import { cn, PLATFORM_META } from '@/lib/utils';
+import { cn, PLATFORM_META, safeMediaSrc, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
 
 type BatchSize = 5 | 10 | 'all';
@@ -21,6 +22,8 @@ type SortMode = 'rating' | 'newest' | 'shortest';
 
 interface QuickDigestModalProps {
   open: boolean;
+  loading?: boolean;
+  fxMode?: VisualEffectsMode;
   onOpenChange: (open: boolean) => void;
   inboxItems: VideoItem[];
   onPatch: (id: number, patch: Partial<VideoItem>) => Promise<void>;
@@ -48,6 +51,8 @@ function parseLeadingTimecode(line: string): { sec: number | null; badge: string
 
 export function QuickDigestModal({
   open,
+  loading = false,
+  fxMode = 'smooth',
   onOpenChange,
   inboxItems,
   onPatch,
@@ -59,6 +64,8 @@ export function QuickDigestModal({
   const [index, setIndex] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const [stats, setStats] = React.useState({ done: 0, todo: 0, trash: 0, skipped: 0 });
+  const seededRef = React.useRef(false);
+  const isBasicFx = fxMode === 'basic';
 
   const buildQueue = React.useCallback(
     (source: VideoItem[], size: BatchSize, sort: SortMode) => {
@@ -74,11 +81,26 @@ export function QuickDigestModal({
   );
 
   React.useEffect(() => {
-    if (!open) return;
-    setQueue(buildQueue(inboxItems, batchSize, sortMode));
+    if (!open) {
+      seededRef.current = false;
+      return;
+    }
+    const nextQ = buildQueue(inboxItems, batchSize, sortMode);
+    setQueue(nextQ);
+    seededRef.current = nextQ.length > 0;
     setIndex(0);
     setStats({ done: 0, todo: 0, trash: 0, skipped: 0 });
-  }, [open, batchSize, sortMode, buildQueue]); // snapshot on open/mode change so list stays stable while triaging
+  }, [open, batchSize, sortMode, buildQueue]);
+
+  // Late-arrival hydration when Quick Digest was opened from a non-inbox view (initial snapshot empty)
+  React.useEffect(() => {
+    if (!open || seededRef.current || index > 0) return;
+    const nextQ = buildQueue(inboxItems, batchSize, sortMode);
+    if (nextQ.length > 0) {
+      seededRef.current = true;
+      setQueue(nextQ);
+    }
+  }, [open, inboxItems, batchSize, sortMode, index, buildQueue]);
 
   const current = queue[index] ?? null;
   const finished = queue.length > 0 && index >= queue.length;
@@ -99,6 +121,8 @@ export function QuickDigestModal({
         await onPatch(current.id, { status: kind });
         setStats((s) => ({ ...s, [kind]: s[kind] + 1 }));
         advance();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '操作失败，请重试');
       } finally {
         setBusy(false);
       }
@@ -132,7 +156,7 @@ export function QuickDigestModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, current, finished, handleAction, onOpenCinema]);
 
-  const coverSrc = current?.cover_url || current?.keyframes?.[0]?.src || '';
+  const coverSrc = safeMediaSrc(current?.cover_url || current?.keyframes?.[0]?.src || '');
   const remainingInbox = inboxItems.filter((it) => !it.is_demo && it.status === 'inbox').length;
 
   return (
@@ -145,16 +169,19 @@ export function QuickDigestModal({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="fixed inset-0 z-50 bg-black/48 backdrop-blur-[6px]"
+                transition={{ duration: isBasicFx ? 0.08 : 0.16 }}
+                className={cn(
+                  'fixed inset-0 z-50',
+                  isBasicFx ? 'bg-black/52' : 'bg-black/48 backdrop-blur-[6px]'
+                )}
               />
             </Dialog.Overlay>
             <Dialog.Content asChild aria-describedby={undefined}>
               <motion.div
-                initial={{ opacity: 0, scale: 0.96, y: 12 }}
+                initial={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 12 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.97, y: 8 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                exit={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 8 }}
+                transition={isBasicFx ? { duration: 0.09 } : { type: 'spring', stiffness: 420, damping: 28 }}
                 className="cv-chrome fixed left-1/2 top-1/2 z-50 w-[min(780px,94vw)] max-h-[88vh] -translate-x-1/2 -translate-y-1/2 rounded-[18px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl flex flex-col overflow-hidden outline-none"
               >
                 {/* Header */}
@@ -223,11 +250,19 @@ export function QuickDigestModal({
                 {/* Body */}
                 <div className="cv-scroller flex-1 overflow-y-auto p-5">
                   {queue.length === 0 ? (
-                    <div className="py-16 text-center space-y-2">
-                      <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
-                      <div className="text-[16px] font-bold text-[var(--cv-ink)]">待检阅已全部清零！</div>
-                      <p className="m-0 text-[12.5px] text-[var(--cv-ink-muted)]">放松一下，新收藏会自动在后台整理送达。</p>
-                    </div>
+                    loading ? (
+                      <div className="py-16 text-center space-y-2">
+                        <Zap className="w-8 h-8 text-[var(--cv-accent)] mx-auto animate-pulse" />
+                        <div className="text-[15px] font-bold text-[var(--cv-ink)]">正在加载待检阅清单...</div>
+                        <p className="m-0 text-[12px] text-[var(--cv-ink-muted)]">马上为你按含金量排好本轮速览。</p>
+                      </div>
+                    ) : (
+                      <div className="py-16 text-center space-y-2">
+                        <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
+                        <div className="text-[16px] font-bold text-[var(--cv-ink)]">待检阅已全部清零！</div>
+                        <p className="m-0 text-[12.5px] text-[var(--cv-ink-muted)]">放松一下，新收藏会自动在后台整理送达。</p>
+                      </div>
+                    )
                   ) : finished ? (
                     <div className="py-10 text-center space-y-4">
                       <CheckCircle2 className="w-12 h-12 text-emerald-500 mx-auto" />

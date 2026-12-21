@@ -53,6 +53,7 @@ export function EnvSetupWizardCard() {
     }
     prevRunningRef.current = true;
     const t = window.setInterval(async () => {
+      if (document.hidden) return;
       try {
         const st = await api.getEnvInstallStatus();
         if (st.ok) setJob(st);
@@ -261,15 +262,32 @@ export function EnvSetupWizardCard() {
               <Terminal className="w-3.5 h-3.5 text-[var(--cv-accent)] shrink-0" />
               <span className="truncate">{job.summary || job.label}</span>
             </div>
-            <span className="font-mono-num text-[10.5px] text-[var(--cv-ink-muted)] shrink-0">
-              {job.running
-                ? job.progress_pct !== null
-                  ? `${job.progress_pct}%`
-                  : '执行中...'
-                : job.job_ok
-                  ? '已完成'
-                  : '需排查'}
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono-num text-[10.5px] text-[var(--cv-ink-muted)] shrink-0">
+                {job.running
+                  ? job.progress_pct !== null
+                    ? `${job.progress_pct}%`
+                    : '执行中...'
+                  : job.job_ok
+                    ? '已完成'
+                    : '需排查'}
+              </span>
+              {job.running && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await api.cancelEnvInstall();
+                      if (res.ok) setJob(res);
+                      toast.info('已发送取消指令，正在中止任务');
+                    } catch {}
+                  }}
+                  className="px-1.5 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 text-[10px] font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 cursor-pointer"
+                >
+                  取消任务
+                </button>
+              )}
+            </div>
           </div>
           {job.running && (
             <div className="h-1 w-full bg-[var(--cv-inset)] overflow-hidden">

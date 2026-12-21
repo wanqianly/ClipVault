@@ -70,3 +70,24 @@ app/src/adapters/<platform_id>/
 - 下载单条视频到 `--out` 路径。
 - 成功返回：`{"ok": true, "path": "<mp4_path>", "size_bytes": 1234567}`
 - 失效/私密/不可下载诚实返回：`{"ok": false, "status": "video_unavailable", "reason": "视频已删除或设私密"}`（主程序将自动降级为 `L1 轻量穿透`，不会中断整批任务）。
+
+### 5. 可选单链接连通性自测：`--action probe-url --auth-file <path> --url <url>`
+- 供设置页「单链接平台自测器」轻量探测适配器连通性：**仅读取元数据，严禁下载大视频、严禁绕过验证码、严禁写库**。
+- 成功返回：
+```json
+{
+  "ok": true,
+  "platform": "bilibili",
+  "status": "ok",
+  "video_id": "BV1xx411c7mD",
+  "title": "视频标题",
+  "author": "UP主昵称",
+  "duration_sec": 325,
+  "media_kind": "video",
+  "has_stream": true,
+  "has_official_subtitle": true,
+  "comments_available": true
+}
+```
+- 遇风控/掉线诚实返回：`{"ok": false, "status": "captcha_blocked" | "auth_expired" | "video_unavailable", "reason": "..."}`。
+- 若第三方自定义插件尚未实现 `probe-url`，主程序会自动回退调用 `check-auth`。

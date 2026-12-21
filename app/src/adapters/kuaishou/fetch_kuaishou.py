@@ -362,6 +362,69 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
     )
 
 
+def action_probe_url(auth_file: str, url: str):
+    cookies = load_cookies(auth_file)
+    target_url = str(url or "").strip()
+    if not target_url:
+        emit({"ok": False, "status": "invalid_url", "reason": "缺少快手视频链接"})
+        return
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        emit({"ok": False, "status": "dependency_missing", "reason": "缺少 playwright 依赖"})
+        return
+
+    detail = {}
+    try:
+        with sync_playwright() as p:
+            browser = launch_browser(p, headless=True)
+            ctx = browser.new_context(user_agent=MODERN_UA, viewport={"width": 1280, "height": 840})
+            if cookies:
+                ctx.add_cookies(cookies)
+            page = ctx.new_page()
+
+            def on_resp(resp):
+                nonlocal detail
+                if "/graphql" not in resp.url:
+                    return
+                try:
+                    j = resp.json()
+                    data = j.get("data") or {}
+                    if "visionVideoDetail" in data and data["visionVideoDetail"]:
+                        detail = data["visionVideoDetail"]
+                except Exception:
+                    pass
+
+            page.on("response", on_resp)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=22000)
+            page.wait_for_timeout(2600)
+            browser.close()
+    except Exception as e:
+        emit({"ok": False, "status": "probe_error", "reason": f"快手探测异常: {e}"})
+        return
+
+    photo = detail.get("photo") or {}
+    author = detail.get("author") or {}
+    if not photo:
+        emit({"ok": False, "status": "auth_expired" if not cookies else "video_unavailable", "reason": "未能拦截到快手视频元数据（可能需登录或视频已下架）"})
+        return
+    dur_raw = int(photo.get("duration") or 0)
+    dur_sec = int(dur_raw / 1000) if dur_raw > 3600 else dur_raw
+    emit({
+        "ok": True,
+        "platform": "kuaishou",
+        "status": "ok",
+        "video_id": str(photo.get("id") or ""),
+        "title": str(photo.get("caption") or "")[:100],
+        "author": str(author.get("name") or ""),
+        "duration_sec": dur_sec,
+        "media_kind": "video",
+        "has_stream": bool(photo.get("photoUrl")),
+        "cover_url": str(photo.get("coverUrl") or ""),
+        "comments_available": True,
+    })
+
+
 def main():
     ap = argparse.ArgumentParser(description="ClipVault Kuaishou Specialized Adapter")
     ap.add_argument("--action", required=True)
@@ -383,6 +446,8 @@ def main():
         action_catalog(args.auth_file, args.scopes, args.max_items)
     elif args.action == "download":
         action_download(args.auth_file, args.video_id, args.url, args.out, args.out_meta, args.no_comments)
+    elif args.action == "probe-url":
+        action_probe_url(args.auth_file, args.url)
     elif args.action in ("creator-catalog", "resolve-creator"):
         emit({"ok": True, "resolved": False, "platform": "kuaishou", "items": [], "reason": "请在快手登录后提供博主主页链接或单条视频链接"})
     else:

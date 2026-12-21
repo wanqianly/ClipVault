@@ -13,6 +13,13 @@ const GB = 1024 * 1024 * 1024;
 const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.webm', '.mov']);
 
 let cachedAppSize = { path: '', bytes: 0, at: 0 };
+const storageStatusCache = new Map();
+const STORAGE_CACHE_TTL_MS = 5000;
+
+export function invalidateStorageCache() {
+  storageStatusCache.clear();
+  cachedAppSize = { path: '', bytes: 0, at: 0 };
+}
 
 function walkDirBytes(dirPath, { excludeNames = new Set(), filterExt = null, invertExt = false } = {}) {
   let bytes = 0;
@@ -87,7 +94,7 @@ export function formatBytesCompact(bytes) {
   return `${b} B`;
 }
 
-export function computeStorageStatus({ appRoot, dataDir, mediaDir, store }) {
+export function computeStorageStatus({ appRoot, dataDir, mediaDir, store, forceRefresh = false }) {
   const cfg = store.getConfig();
   const storageCfg = cfg.storage || {};
   const warnThresholds = (Array.isArray(storageCfg.warn_thresholds_gb) ? storageCfg.warn_thresholds_gb : [1, 3, 5, 8])
@@ -95,6 +102,40 @@ export function computeStorageStatus({ appRoot, dataDir, mediaDir, store }) {
     .filter((n) => Number.isFinite(n) && n > 0)
     .sort((a, b) => a - b);
   const maxLimitGb = Math.max(1, Math.min(100, Number(storageCfg.max_limit_gb) || 10));
+  const lastNotifiedGb = Number(store.getSetting('storage_last_notified_gb') || 0);
+
+  const cacheKey = `${path.resolve(appRoot || '')}|${path.resolve(dataDir || '')}|${path.resolve(mediaDir || '')}`;
+  const now = Date.now();
+  const hit = storageStatusCache.get(cacheKey);
+  if (!forceRefresh && hit && now - hit.at < STORAGE_CACHE_TTL_MS) {
+    const totalGb = hit.totalBytes / GB;
+    const limitBytes = maxLimitGb * GB;
+    const usagePct = Math.min(100, Number(((hit.totalBytes / Math.max(1, limitBytes)) * 100).toFixed(1)));
+    let crossedThresholdGb = 0;
+    let nextThresholdGb = null;
+    for (const th of warnThresholds) {
+      if (th > maxLimitGb) continue;
+      if (totalGb >= th) crossedThresholdGb = th;
+      else if (nextThresholdGb === null) nextThresholdGb = th;
+    }
+    const overLimit = totalGb >= maxLimitGb;
+    if (overLimit) crossedThresholdGb = maxLimitGb;
+    const shouldAlert = crossedThresholdGb > 0 && crossedThresholdGb > lastNotifiedGb;
+    return {
+      ...hit.snapshot,
+      max_limit_gb: maxLimitGb,
+      warn_thresholds_gb: warnThresholds,
+      usage_pct: usagePct,
+      crossed_threshold_gb: crossedThresholdGb,
+      next_threshold_gb: nextThresholdGb ?? maxLimitGb,
+      over_limit: overLimit,
+      should_alert: shouldAlert,
+      last_notified_gb: lastNotifiedGb,
+      auto_prune: storageCfg.auto_prune !== false,
+      video_cache_enabled: storageCfg.video_cache_enabled !== false,
+      video_codec_preset: storageCfg.video_codec_preset || 'h264_balanced',
+    };
+  }
 
   const appFootprint = measureAppFootprintBytes(appRoot, dataDir);
   const vidStat = walkDirBytes(mediaDir, { filterExt: VIDEO_EXTS, invertExt: false });
@@ -115,10 +156,9 @@ export function computeStorageStatus({ appRoot, dataDir, mediaDir, store }) {
   const overLimit = totalGb >= maxLimitGb;
   if (overLimit) crossedThresholdGb = maxLimitGb;
 
-  const lastNotifiedGb = Number(store.getSetting('storage_last_notified_gb') || 0);
   const shouldAlert = crossedThresholdGb > 0 && crossedThresholdGb > lastNotifiedGb;
 
-  return {
+  const baseSnapshot = {
     app_dir: appFootprint.dir,
     app_bytes: appFootprint.bytes,
     video_bytes: vidStat.bytes,
@@ -130,6 +170,11 @@ export function computeStorageStatus({ appRoot, dataDir, mediaDir, store }) {
     app_label: formatBytesCompact(appFootprint.bytes),
     video_label: formatBytesCompact(vidStat.bytes),
     data_other_label: formatBytesCompact(dataOtherBytes),
+  };
+  storageStatusCache.set(cacheKey, { at: now, totalBytes, snapshot: baseSnapshot });
+
+  return {
+    ...baseSnapshot,
     max_limit_gb: maxLimitGb,
     warn_thresholds_gb: warnThresholds,
     usage_pct: usagePct,
@@ -307,16 +352,23 @@ export function enforceStorageGuard({ appRoot, dataDir, mediaDir, store, clearAl
     curTotal = Math.max(0, curTotal - fsize);
   }
 
-  const statusAfter = computeStorageStatus({ appRoot, dataDir, mediaDir, store });
+  invalidateStorageCache();
+  const statusAfter = computeStorageStatus({ appRoot, dataDir, mediaDir, store, forceRefresh: true });
   // If user freed space below previous alerted threshold, reset notification watermark so future climbs remind cleanly
+  let finalStatus = statusAfter;
   if (statusAfter.crossed_threshold_gb < statusAfter.last_notified_gb) {
     store.setSetting('storage_last_notified_gb', String(statusAfter.crossed_threshold_gb));
+    finalStatus = {
+      ...statusAfter,
+      last_notified_gb: statusAfter.crossed_threshold_gb,
+      should_alert: false,
+    };
   }
 
   return {
     pruned_count: prunedCount,
     freed_bytes: freedBytes,
     freed_label: formatBytesCompact(freedBytes),
-    storage: computeStorageStatus({ appRoot, dataDir, mediaDir, store }),
+    storage: finalStatus,
   };
 }

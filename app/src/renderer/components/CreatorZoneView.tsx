@@ -76,6 +76,7 @@ const PrismOpticalDial = React.memo(
     ref
   ) {
     const trackRef = React.useRef<HTMLDivElement | null>(null);
+    const trackRectRef = React.useRef<DOMRect | null>(null);
     const pillSlideRef = React.useRef<HTMLDivElement | null>(null);
     const pillDotRef = React.useRef<HTMLSpanElement | null>(null);
     const pillDateRef = React.useRef<HTMLSpanElement | null>(null);
@@ -164,8 +165,8 @@ const PrismOpticalDial = React.memo(
                 : 'color-mix(in oklab, #A78BFA 62%, var(--cv-accent))';
           }
 
-          el.style.width = isNeedle ? '2.5px' : isItemMajor ? '1.8px' : '1.2px';
-          el.style.transform = `scaleY(${scaleY.toFixed(3)})`;
+          const sx = isNeedle ? 1.15 : isItemMajor ? 0.85 : 0.56;
+          el.style.transform = `scale3d(${sx.toFixed(2)}, ${scaleY.toFixed(3)}, 1)`;
           el.style.backgroundColor = bg;
           el.style.opacity = opacity.toFixed(3);
         }
@@ -180,15 +181,16 @@ const PrismOpticalDial = React.memo(
     }, [applyDialDom, items]);
 
     const computePosFromClientX = (clientX: number) => {
-      const el = trackRef.current;
-      if (!el || count <= 1) return 0;
-      const rect = el.getBoundingClientRect();
+      const rect = trackRectRef.current || trackRef.current?.getBoundingClientRect();
+      if (!rect || count <= 1) return 0;
+      trackRectRef.current = rect;
       const norm = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
       return norm * (count - 1);
     };
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       e.stopPropagation();
+      if (trackRef.current) trackRectRef.current = trackRef.current.getBoundingClientRect();
       e.currentTarget.setPointerCapture(e.pointerId);
       setDragging(true);
       onScrubStart();
@@ -196,9 +198,9 @@ const PrismOpticalDial = React.memo(
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-      const el = trackRef.current;
-      if (el) {
-        const rect = el.getBoundingClientRect();
+      const rect = trackRectRef.current || trackRef.current?.getBoundingClientRect();
+      if (rect) {
+        trackRectRef.current = rect;
         hoverNormRef.current = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
         if (!hovered) setHovered(true);
       }
@@ -267,6 +269,9 @@ const PrismOpticalDial = React.memo(
             aria-valuemax={Math.max(1, count)}
             aria-valuenow={1}
             tabIndex={0}
+            onPointerEnter={() => {
+              if (trackRef.current) trackRectRef.current = trackRef.current.getBoundingClientRect();
+            }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
@@ -290,7 +295,7 @@ const PrismOpticalDial = React.memo(
                   tickRefs.current[tIdx] = el;
                 }}
                 className="pointer-events-none h-[23px] origin-bottom rounded-full"
-                style={{ width: '1.2px', transform: 'scaleY(0.28)', opacity: 0.22 }}
+                style={{ width: '2.2px', transform: 'scale3d(0.56, 0.28, 1)', opacity: 0.22 }}
               />
             ))}
           </div>
@@ -464,12 +469,13 @@ export function CreatorZoneView({
             ? `translate3d(${xPx.toFixed(1)}px, ${yPx.toFixed(1)}px, 0px) scale(${scale.toFixed(4)})`
             : `perspective(1850px) translate3d(${xPx.toFixed(1)}px, ${yPx.toFixed(1)}px, 0px) rotateY(${totalTilt.toFixed(2)}deg) scale(${scale.toFixed(4)})`;
 
+        const isMoving = Math.abs(vel) > 0.015 || draggingRef.current;
         cardEl.style.visibility = 'visible';
         cardEl.style.pointerEvents = 'auto';
         cardEl.style.transform = cardTransform;
         cardEl.style.opacity = opacity.toFixed(3);
         cardEl.style.zIndex = String(zIndex);
-        cardEl.style.willChange = isPixelLocked ? 'auto' : 'transform, opacity';
+        cardEl.style.willChange = isMoving && !isPixelLocked ? 'transform, opacity' : 'auto';
         cardEl.style.setProperty('--peek-x', `${sign * 14}px`);
         cardEl.dataset.front = isFront ? 'true' : 'false';
 
@@ -483,7 +489,7 @@ export function CreatorZoneView({
             const coverScale =
               1 + Math.min(0.065, absDelta * 0.042 + Math.min(0.025, Math.abs(vel) * 0.01));
             imgEl.style.transform = `translate3d(${coverShiftPx.toFixed(1)}px, 0px, 0px) scale(${coverScale.toFixed(4)})`;
-            imgEl.style.willChange = 'transform';
+            imgEl.style.willChange = isMoving ? 'transform' : 'auto';
           }
         }
 
@@ -646,7 +652,7 @@ export function CreatorZoneView({
       setRawItems(instant);
     }
     try {
-      const res = await api.getCreatorZone(creatorId || undefined);
+      const res = await api.getCreatorZone(creatorId || undefined, { compact: true });
       if (seq !== loadSeqRef.current) return;
       const nextCreators = res.creators || [];
       creatorsCacheRef.current = nextCreators;
@@ -734,6 +740,11 @@ export function CreatorZoneView({
       } catch (err) {
         // Revert optimistic update on failure
         setRawItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, starred: !nextStarred } : it)));
+        if (allItemsCacheRef.current) {
+          allItemsCacheRef.current = allItemsCacheRef.current.map((it) =>
+            it.id === item.id ? { ...it, starred: !nextStarred } : it
+          );
+        }
         toast.error(err instanceof Error ? err.message : '标星失败');
       }
     },
@@ -743,6 +754,7 @@ export function CreatorZoneView({
   // Keyboard navigation: Left/Right = glide, Home = back to newest, S = star, P = Prism Easter Egg, Enter = open, Esc = exit
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (backgroundPaused) return;
       if (addPanelOpen) {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -777,7 +789,7 @@ export function CreatorZoneView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [addPanelOpen, activeIndex, items, onExit, onOpenItem, stepBy, glideTo, handleToggleStarLocal, handleTriggerEasterEgg]);
+  }, [backgroundPaused, addPanelOpen, activeIndex, items, onExit, onOpenItem, stepBy, glideTo, handleToggleStarLocal, handleTriggerEasterEgg]);
 
   // Silky wheel glide: discrete mouse wheel notches advance exact integer slots; trackpad stays 1:1 continuous
   const handleWheel = (e: React.WheelEvent) => {

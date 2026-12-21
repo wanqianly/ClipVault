@@ -1765,9 +1765,100 @@ async def do_comments_only(
     emit({"ok": True, "status": "ok", "comments_count": len(top_comments), "comment_count": comment_count, "top_comments": top_comments})
 
 
+async def do_probe_url(auth_file: Path, url: str):
+    """Lightweight single-URL probe: intercepts aweme/detail metadata without downloading MP4."""
+    try:
+        from playwright.async_api import async_playwright
+    except Exception:
+        emit({"ok": False, "status": "dependency_missing", "reason": "未安装 playwright 依赖"})
+        return
+
+    target_url = str(url or "").strip()
+    if not target_url:
+        emit({"ok": False, "status": "invalid_url", "reason": "缺少抖音视频链接"})
+        return
+
+    cookies = load_cookies(auth_file)
+    detail_local: dict = {}
+    captcha_local = False
+    try:
+        async with async_playwright() as p:
+            browser = await launch_browser_with_fallback(p, headless=True)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 840})
+            if cookies:
+                await context.add_cookies(cookies)
+            page = await context.new_page()
+
+            async def on_resp(resp):
+                u = resp.url
+                if "/aweme/v1/web/aweme/detail/" in u:
+                    try:
+                        data = await resp.json()
+                        d = data.get("aweme_detail") or {}
+                        if d:
+                            detail_local.update(d)
+                    except Exception:
+                        pass
+
+            page.on("response", on_resp)
+            try:
+                await page.goto(target_url, wait_until="commit", timeout=25000)
+                for sec in range(15):
+                    await asyncio.sleep(1.0)
+                    if detail_local:
+                        break
+                    if sec % 4 == 3:
+                        try:
+                            txt = await page.inner_text("body")
+                            if "验证" in txt and ("滑块" in txt or "拖动" in txt):
+                                captcha_local = True
+                                break
+                        except Exception:
+                            pass
+            finally:
+                await browser.close()
+    except Exception as e:
+        emit({"ok": False, "status": "probe_error", "reason": f"抖音探测异常: {e}"})
+        return
+
+    if captcha_local and not detail_local:
+        emit({"ok": False, "status": "captcha_blocked", "reason": "抖音探测触发滑块安全验证，已诚实暂停"})
+        return
+    if not detail_local:
+        emit({
+            "ok": False,
+            "status": "auth_expired" if not cookies else "video_unavailable",
+            "reason": "未能拦截到抖音作品详情（请先确认扫码登录有效，或核实作品是否公开）",
+        })
+        return
+
+    aweme_type = int(detail_local.get("aweme_type") or 0)
+    is_image = aweme_type in (68, 163) or bool(detail_local.get("images"))
+    video = detail_local.get("video") or {}
+    dur_ms = int(video.get("duration") or 0)
+    cover_list = ((video.get("cover") or {}).get("url_list")) or []
+    author = detail_local.get("author") or {}
+    stats = detail_local.get("statistics") or {}
+    emit({
+        "ok": True,
+        "platform": "douyin",
+        "status": "ok",
+        "video_id": str(detail_local.get("aweme_id") or ""),
+        "title": str(detail_local.get("desc") or "").replace("\n", " ").strip()[:100],
+        "author": str(author.get("nickname") or ""),
+        "duration_sec": int(round(dur_ms / 1000)) if dur_ms > 0 else 0,
+        "media_kind": "image_note" if is_image else "video",
+        "slide_count": len(detail_local.get("images") or []),
+        "has_stream": bool(((video.get("play_addr") or {}).get("url_list")) or is_image),
+        "cover_url": str(cover_list[0]) if cover_list else "",
+        "comment_count": int(stats.get("comment_count") or 0),
+        "comments_available": True,
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description="ClipVault Douyin Adapter")
-    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "resolve-creator", "download", "comments"])
+    parser.add_argument("--action", required=True, choices=["login", "check-auth", "catalog", "creator-catalog", "resolve-creator", "download", "comments", "probe-url"])
     parser.add_argument("--auth-file", required=True)
     parser.add_argument("--scopes", default="favorite")
     parser.add_argument("--max-items", type=int, default=500)
@@ -1808,6 +1899,8 @@ def main():
                 out_meta=Path(args.out_meta) if args.out_meta else None,
             )
         )
+    elif args.action == "probe-url":
+        asyncio.run(do_probe_url(auth_file, args.url))
     elif args.action == "download":
         if not args.out:
             emit({"ok": False, "status": "bad_args", "reason": "缺少 --out 路径"})

@@ -261,6 +261,8 @@ export interface VideoItem {
   benchmark_note?: string;
   benchmark_niche?: string;
   extra_notes: string;
+  has_transcript?: boolean;
+  transcript_length?: number;
   transcript: string;
   raw_text: string;
   user_edited?: boolean;
@@ -613,6 +615,41 @@ export interface EnvInstallStatus {
   error?: string;
 }
 
+export interface AdapterProbeCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface AdapterProbePreview {
+  video_id: string;
+  title: string;
+  author: string;
+  duration_sec: number;
+  media_kind: string;
+  has_stream: boolean;
+  has_official_subtitle: boolean;
+  comments_available: boolean;
+  slide_count: number;
+  chapter_count: number;
+  cover_url: string;
+}
+
+export interface AdapterProbeResult {
+  ok: boolean;
+  platform: string;
+  platform_name: string;
+  status: string;
+  clean_url: string;
+  elapsed_ms: number;
+  auth_file_exists: boolean;
+  checks: AdapterProbeCheck[];
+  preview: AdapterProbePreview | null;
+  reason: string;
+  suggestion: string;
+  agent_prompt: string;
+}
+
 export interface SyncLiveStatus {
   ok: boolean;
   progress: PenetrationProgress;
@@ -707,11 +744,18 @@ export function buildQuery(f: FilterState): string {
 }
 
 export const api = {
-  listItems: (f: FilterState) => {
+  listItems: (f: FilterState, opts?: { compact?: boolean; signal?: AbortSignal }) => {
     const qs = buildQuery(f);
-    return reqJson<{ items: VideoItem[]; total: number; global_match_count?: number }>(`/api/items${qs ? `?${qs}` : ''}`);
+    const params = new URLSearchParams(qs);
+    if (opts?.compact) params.set('compact', '1');
+    const qStr = params.toString();
+    return reqJson<{ items: VideoItem[]; total: number; global_match_count?: number }>(
+      `/api/items${qStr ? `?${qStr}` : ''}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   },
-  getItem: (id: number) => reqJson<VideoItem>(`/api/items/${id}`),
+  getItem: (id: number, signal?: AbortSignal) =>
+    reqJson<VideoItem>(`/api/items/${id}`, signal ? { signal } : undefined),
   patchItem: (id: number, patch: Partial<VideoItem> & { record_style_learning?: boolean }) =>
     reqJson<VideoItem>(`/api/items/${id}`, {
       method: 'PATCH',
@@ -805,10 +849,16 @@ export const api = {
     }),
   removeCreator: (id: number) =>
     reqJson<{ ok: boolean }>(`/api/creators/${id}`, { method: 'DELETE' }),
-  getCreatorZone: (creatorId?: number) =>
-    reqJson<{ creators: FollowedCreator[]; items: VideoItem[]; total: number }>(
-      `/api/creator-zone${creatorId ? `?creator_id=${creatorId}` : ''}`
-    ),
+  getCreatorZone: (creatorId?: number, opts?: { compact?: boolean; signal?: AbortSignal }) => {
+    const params = new URLSearchParams();
+    if (creatorId) params.set('creator_id', String(creatorId));
+    if (opts?.compact) params.set('compact', '1');
+    const qs = params.toString();
+    return reqJson<{ creators: FollowedCreator[]; items: VideoItem[]; total: number }>(
+      `/api/creator-zone${qs ? `?${qs}` : ''}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  },
   addStyleRule: (rule: string) =>
     reqJson<StyleMemory>('/api/style-memory/rules', {
       method: 'POST',
@@ -1097,6 +1147,18 @@ export const api = {
   getEnvInstallStatus: () => reqJson<{ ok: boolean } & EnvInstallStatus>('/api/doctor/install-status'),
   startEnvInstall: (payload: { action: EnvInstallAction; use_mirror?: boolean; whisper_model?: string }) =>
     reqJson<{ ok: boolean } & EnvInstallStatus>('/api/doctor/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  cancelEnvInstall: () =>
+    reqJson<{ ok: boolean; cancelled?: boolean } & EnvInstallStatus>('/api/doctor/install-cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+  probeAdapterUrl: (payload: { url: string; platform?: string }) =>
+    reqJson<AdapterProbeResult>('/api/adapters/probe-url', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

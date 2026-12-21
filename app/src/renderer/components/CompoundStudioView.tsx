@@ -213,7 +213,11 @@ export function CompoundStudioView({
   });
   const [savingPersona, setSavingPersona] = React.useState(false);
 
+  const loadSeqRef = React.useRef(0);
+  const personaDirtyRef = React.useRef(false);
+
   const loadAll = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const [ov, cand] = await Promise.all([
         api.getCompoundOverview({
@@ -224,13 +228,16 @@ export function CompoundStudioView({
         }),
         api.getCompoundCandidates(),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setOverview(ov);
       setCandidates(cand);
-      if (ov.persona) setPersonaDraft(ov.persona);
+      if (ov.persona && !personaDirtyRef.current) setPersonaDraft(ov.persona);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载复利工作站失败');
+      if (seq === loadSeqRef.current) {
+        toast.error(err instanceof Error ? err.message : '加载复利工作站失败');
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [platFilter, statusFilter, authorFilter, query]);
 
@@ -241,12 +248,13 @@ export function CompoundStudioView({
     return () => window.clearTimeout(t);
   }, [loadAll, query]);
 
-  // Auto-poll when active deconstruct jobs are running
+  // Auto-poll when active deconstruct jobs are running (paused while tab/window is hidden)
   React.useEffect(() => {
     const activeJobs = (overview?.tasks || []).some((t) => t.status === 'running') ||
       (overview?.items || []).some((it) => it.deconstruct_status === 'running');
     if (!activeJobs) return;
     const iv = window.setInterval(() => {
+      if (document.hidden) return;
       void loadAll();
     }, 2800);
     return () => window.clearInterval(iv);
@@ -492,7 +500,7 @@ export function CompoundStudioView({
   const handleCopyAllAgentDeconstruct = async () => {
     const cli = integration?.pipeline_cli || 'node src/server/pipeline.mjs';
     const prompt = [
-      '请帮我处理 ClipVault 3.1「复利视频工作站」里的待拆解对标视频与对标博主：',
+      '请帮我处理 ClipVault 3.2「复利视频工作站」里的待拆解对标视频与对标博主：',
       `1. 调用 MCP clipvault_compound_list（或 node "${cli}" compound-list）读取所有待拆解队列（queued_now / queued_next）与我的创作者人设。`,
       '2. 【严格域隔离铁律】复利工作站的对标博主与对标视频严禁混入主知识库或重点博主专区，必须保持 workspace_scope="benchmark"。',
       '3. 对每条待拆解视频结合逐字稿、关键帧与评论热评，输出黄金 3 秒钩子、带时间码叙事节奏段、爆款成因、评论衍生选题及结合我的人设改写的复刻分镜脚本。',
@@ -618,6 +626,7 @@ export function CompoundStudioView({
     try {
       const res = await api.saveCreatorPersona(personaDraft);
       setPersonaDraft(res.persona);
+      personaDirtyRef.current = false;
       toast.success('已保存你的创作者人设档案，后续生成钩子与复制复刻包将自动带入');
       await loadAll();
     } catch (err) {
@@ -1523,7 +1532,10 @@ export function CompoundStudioView({
                       <input
                         type="text"
                         value={personaDraft[f.key as keyof CreatorPersona]}
-                        onChange={(e) => setPersonaDraft({ ...personaDraft, [f.key]: e.target.value })}
+                        onChange={(e) => {
+                          personaDirtyRef.current = true;
+                          setPersonaDraft({ ...personaDraft, [f.key]: e.target.value });
+                        }}
                         placeholder={f.ph}
                         className="w-full h-9 px-3 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
                       />
@@ -1534,7 +1546,10 @@ export function CompoundStudioView({
                     <textarea
                       rows={2}
                       value={personaDraft.custom_rules}
-                      onChange={(e) => setPersonaDraft({ ...personaDraft, custom_rules: e.target.value })}
+                      onChange={(e) => {
+                        personaDirtyRef.current = true;
+                        setPersonaDraft({ ...personaDraft, custom_rules: e.target.value });
+                      }}
                       placeholder="例如：绝不用“家人们/震惊体”，优先给 Windows 实操录屏分镜..."
                       className="w-full p-2.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)] resize-none"
                     />

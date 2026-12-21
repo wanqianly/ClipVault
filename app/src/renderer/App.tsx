@@ -53,6 +53,8 @@ import { SegmentedControl } from './components/ui/segmented-control';
 import { Sidebar } from './components/Sidebar';
 import { HeroDigest } from './components/HeroDigest';
 import { VideoCard } from './components/VideoCard';
+import { VaultFilterBar } from './components/VaultFilterBar';
+import { VaultViewport } from './components/VaultViewport';
 import type { CinemaParticleHandle, CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './components/CinemaParticleField';
 import type { SettingsTabId } from './components/SettingsModal';
 import { BulkActionBar } from './components/BulkActionBar';
@@ -173,6 +175,7 @@ export default function App() {
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [drawerFallbackItem, setDrawerFallbackItem] = React.useState<VideoItem | null>(null);
+  const [drawerDetailItem, setDrawerDetailItem] = React.useState<VideoItem | null>(null);
   const [freshIds, setFreshIds] = React.useState<Set<number>>(new Set());
   const [syncFlash, setSyncFlash] = React.useState<string | null>(null);
 
@@ -204,16 +207,26 @@ export default function App() {
   const [starDialogOpen, setStarDialogOpen] = React.useState(false);
   const [quickDigestOpen, setQuickDigestOpen] = React.useState(false);
   const [quickDigestItems, setQuickDigestItems] = React.useState<VideoItem[]>([]);
+  const [quickDigestLoading, setQuickDigestLoading] = React.useState(false);
+  const itemsRef = React.useRef<VideoItem[]>(items);
+  itemsRef.current = items;
+  const drawerFallbackIdRef = React.useRef<number | null>(null);
+  drawerFallbackIdRef.current = drawerFallbackItem?.id ?? null;
 
   const handleOpenQuickDigest = React.useCallback(async () => {
-    const localInbox = items.filter((it) => !it.is_demo && it.status === 'inbox');
+    const localInbox = itemsRef.current.filter((it) => !it.is_demo && it.status === 'inbox');
     setQuickDigestItems(localInbox);
+    setQuickDigestLoading(true);
     setQuickDigestOpen(true);
     try {
-      const fresh = await api.listItems({ ...DEFAULT_FILTERS, status: 'inbox' });
+      const fresh = await api.listItems({ ...DEFAULT_FILTERS, status: 'inbox' }, { compact: true });
       setQuickDigestItems(fresh.items.filter((it) => !it.is_demo && it.status === 'inbox'));
-    } catch {}
-  }, [items]);
+    } catch {
+      // Keep local snapshot if offline
+    } finally {
+      setQuickDigestLoading(false);
+    }
+  }, []);
 
   // Foreground Viewing Focus (选片口味 / 先收起，默认重启自动回归原样，可切换记住设置)
   const [viewingFocus, setViewingFocus] = React.useState<ViewingFocusState>(() => loadBrowserViewingFocus());
@@ -230,6 +243,8 @@ export default function App() {
   const onboardingCheckedRef = React.useRef(false);
   const demoOpenedForTourRef = React.useRef(false);
 
+  const viewingFocusRef = React.useRef(viewingFocus);
+  viewingFocusRef.current = viewingFocus;
   const updateViewingFocus = React.useCallback((updater: (prev: ViewingFocusState) => ViewingFocusState) => {
     setViewingFocus((prev) => saveBrowserViewingFocus(updater(prev)));
   }, []);
@@ -347,26 +362,58 @@ export default function App() {
 
   const filtersRef = React.useRef(filters);
   filtersRef.current = filters;
+  const itemsAbortRef = React.useRef<AbortController | null>(null);
+  const itemsReqSeqRef = React.useRef(0);
+  const sseRefreshTimerRef = React.useRef<number | null>(null);
+  const freshTimerRef = React.useRef<number | null>(null);
+  const syncFlashTimerRef = React.useRef<number | null>(null);
 
-  const fetchAll = React.useCallback(async (overrideFilters?: FilterState) => {
+  const fetchItemsOnly = React.useCallback(async (overrideFilters?: FilterState) => {
     const activeFilters = overrideFilters ?? filtersRef.current;
-    const [itemsRes, statsRes, notesRes] = await Promise.all([
-      api.listItems(activeFilters),
+    itemsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    itemsAbortRef.current = ctrl;
+    const seq = ++itemsReqSeqRef.current;
+    try {
+      const itemsRes = await api.listItems(activeFilters, { compact: true, signal: ctrl.signal });
+      if (seq !== itemsReqSeqRef.current) return;
+      setItems(itemsRes.items || []);
+      setGlobalMatchCount(itemsRes.global_match_count ?? (itemsRes.items?.length || 0));
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      throw err;
+    }
+  }, []);
+
+  const fetchVaultMeta = React.useCallback(async () => {
+    const [statsRes, notesRes] = await Promise.all([
       api.getStats(),
       api.listDistilledNotes().catch(() => ({ ok: true, notes: [] as DistilledNote[], total: 0 })),
     ]);
-    setItems(itemsRes.items || []);
-    setGlobalMatchCount(itemsRes.global_match_count ?? (itemsRes.items?.length || 0));
     setStats(statsRes);
     setDistilledNotes(notesRes.notes || []);
   }, []);
 
+  const fetchAll = React.useCallback(
+    async (overrideFilters?: FilterState) => {
+      await Promise.all([fetchItemsOnly(overrideFilters), fetchVaultMeta()]);
+    },
+    [fetchItemsOnly, fetchVaultMeta]
+  );
+
+  // Initial load of stats + distilled notes once; subsequent filter typing ONLY re-queries items!
+  React.useEffect(() => {
+    void fetchVaultMeta().catch(() => {});
+  }, [fetchVaultMeta]);
+
   React.useEffect(() => {
     const t = window.setTimeout(() => {
-      fetchAll(filters).catch((err) => toast.error(err.message));
-    }, filters.q ? 140 : 0);
+      fetchItemsOnly(filters).catch((err) => {
+        if ((err as { name?: string })?.name !== 'AbortError') toast.error(err.message);
+      });
+    }, filters.q ? 160 : 0);
     return () => window.clearTimeout(t);
-  }, [filters, fetchAll]);
+  }, [filters, fetchItemsOnly]);
 
   const refreshStorage = React.useCallback(async () => {
     try {
@@ -495,7 +542,11 @@ export default function App() {
         if (Array.isArray(data.touched_ids) && data.touched_ids.length > 0) {
           const ids = data.touched_ids.map(Number);
           setFreshIds(new Set(ids));
-          window.setTimeout(() => setFreshIds(new Set()), 2500);
+          if (freshTimerRef.current !== null) window.clearTimeout(freshTimerRef.current);
+          freshTimerRef.current = window.setTimeout(() => {
+            freshTimerRef.current = null;
+            setFreshIds(new Set());
+          }, 2500);
         }
         const silentReasons = new Set([
           'demo_load',
@@ -534,12 +585,20 @@ export default function App() {
                   ? `Agent 自动送达：新增 ${ins} 条视频卡片`
                   : `Agent 已更新 ${upd} 条视频卡片`
             );
-            window.setTimeout(() => setSyncFlash(null), 3200);
+            if (syncFlashTimerRef.current !== null) window.clearTimeout(syncFlashTimerRef.current);
+            syncFlashTimerRef.current = window.setTimeout(() => {
+              syncFlashTimerRef.current = null;
+              setSyncFlash(null);
+            }, 3200);
           }
         }
       } catch {}
-      fetchAll().catch(() => {});
-      void refreshStorage();
+      if (sseRefreshTimerRef.current !== null) window.clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = window.setTimeout(() => {
+        sseRefreshTimerRef.current = null;
+        fetchAll().catch(() => {});
+        void refreshStorage();
+      }, 320);
     });
     es.addEventListener('config_updated', () => {
       api.getConfig().then(setConfig).catch(() => {});
@@ -553,7 +612,12 @@ export default function App() {
         api.getSyncLiveStatus().then(setSyncLiveStatus).catch(() => {});
       } catch {}
     });
-    return () => es.close();
+    return () => {
+      es.close();
+      if (sseRefreshTimerRef.current !== null) window.clearTimeout(sseRefreshTimerRef.current);
+      if (freshTimerRef.current !== null) window.clearTimeout(freshTimerRef.current);
+      if (syncFlashTimerRef.current !== null) window.clearTimeout(syncFlashTimerRef.current);
+    };
   }, [fetchAll, refreshStorage]);
 
   // Global keyboard shortcuts: Ctrl+K (Command Palette), Ctrl+I (Import), Ctrl+, (Settings)
@@ -586,15 +650,17 @@ export default function App() {
     async (id: number, patch: Partial<VideoItem> & { record_style_learning?: boolean }) => {
       const updated = await api.patchItem(id, patch);
       setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...updated } : it)));
-      if (drawerFallbackItem?.id === id) setDrawerFallbackItem(updated);
-      const statsRes = await api.getStats();
-      setStats(statsRes);
+      setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === id ? { ...it, ...updated } : it)) : prev));
+      setDrawerDetailItem((prev) => (prev?.id === id ? { ...prev, ...updated } : prev));
+      if (drawerFallbackIdRef.current === id) setDrawerFallbackItem(updated);
       if (patch.status !== undefined) {
         await fetchAll();
+      } else {
+        await fetchVaultMeta();
       }
       return updated;
     },
-    [drawerFallbackItem?.id, fetchAll]
+    [fetchAll, fetchVaultMeta]
   );
 
   const handleHardDelete = React.useCallback(
@@ -602,6 +668,8 @@ export default function App() {
       const res = await api.deleteItem(id);
       setSelectedId(null);
       setDrawerFallbackItem(null);
+      setDrawerDetailItem(null);
+      setDrawerListOverride((prev) => (prev ? prev.filter((it) => it.id !== id) : prev));
       const parts: string[] = ['已彻底删除该视频'];
       if (res.freed_bytes && res.freed_bytes > 0) {
         parts.push(`释放 ${(res.freed_bytes / (1024 * 1024)).toFixed(1)} MB 空间`);
@@ -644,7 +712,7 @@ export default function App() {
         setDrawerFallbackItem(res.demo_item);
         setSelectedId(res.demo_item.id);
       } else {
-        toast.success('已载入内置 3.1 实机演示视频，点开即可体验双栏放映室');
+        toast.success('已载入内置 3.2 实机演示视频，点开即可体验双栏放映室');
       }
       return res.demo_item ?? null;
     },
@@ -742,12 +810,13 @@ export default function App() {
   const handleToggleSnoozeVideoItem = React.useCallback(
     (target: VideoItem) => {
       if (target.is_demo) return;
-      const alreadySnoozed = viewingFocus.snoozedVideoIds.includes(target.id);
+      const cur = viewingFocusRef.current;
+      const alreadySnoozed = cur.snoozedVideoIds.includes(target.id);
       updateViewingFocus((prev) => toggleSnoozeVideo(prev, target.id));
       if (alreadySnoozed) {
         toast.success(`已恢复显示《${target.title.slice(0, 18)}》`);
       } else {
-        const modeHint = viewingFocus.persistMode === 'session' ? '下次重启自动复原' : '已按设置记住';
+        const modeHint = cur.persistMode === 'session' ? '下次重启自动复原' : '已按设置记住';
         toast.success(`已先收起《${target.title.slice(0, 18)}》（${modeHint}）`, {
           action: {
             label: '撤销',
@@ -756,7 +825,7 @@ export default function App() {
         });
       }
     },
-    [viewingFocus.snoozedVideoIds, viewingFocus.persistMode, updateViewingFocus]
+    [updateViewingFocus]
   );
 
   const handleToggleSnoozeCat = React.useCallback(
@@ -840,6 +909,13 @@ export default function App() {
           const mb = (res.freed_bytes / (1024 * 1024)).toFixed(1);
           toast.success(`已释放 ${res.affected} 条本地视频缓存（腾出 ${mb} MB，文字卡片与沉淀池 100% 保留）`);
         } else if (payload.action === 'delete') {
+          const delSet = new Set(bulkSelectedIds);
+          setDrawerListOverride((prev) => (prev ? prev.filter((it) => !delSet.has(it.id)) : prev));
+          if (selectedIdRef.current !== null && delSet.has(selectedIdRef.current)) {
+            setSelectedId(null);
+            setDrawerFallbackItem(null);
+            setDrawerDetailItem(null);
+          }
           toast.success(`已删除 ${res.affected} 条视频卡片（沉淀池个人笔记不受影响）`);
         } else if (payload.action === 'to_benchmark') {
           toast.success(`已移入 ${res.affected} 条至「复利视频工作站」排期拆解`);
@@ -861,16 +937,24 @@ export default function App() {
   );
 
   const handleToggleStarCard = React.useCallback(
-    (item: VideoItem) => {
-      void handlePatchItem(item.id, { starred: !item.starred });
+    async (item: VideoItem) => {
+      try {
+        await handlePatchItem(item.id, { starred: !item.starred });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '标星操作失败');
+      }
     },
     [handlePatchItem]
   );
 
   const handleQuickStatusCard = React.useCallback(
-    (id: number, st: VideoItem['status']) => {
-      void handlePatchItem(id, { status: st });
-      toast.success(`已标记为「${STATUS_LABELS[st]}」`);
+    async (id: number, st: VideoItem['status']) => {
+      try {
+        await handlePatchItem(id, { status: st });
+        toast.success(`已标记为「${STATUS_LABELS[st]}」`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '状态更新失败');
+      }
     },
     [handlePatchItem]
   );
@@ -882,10 +966,28 @@ export default function App() {
     [updateFilters]
   );
 
-  const handleExportMd = () => {
-    const qs = buildQuery(filters);
-    window.location.href = `/api/export/markdown${qs ? `?${qs}` : ''}`;
-  };
+  const handleExportMd = React.useCallback(async () => {
+    const qs = buildQuery(filtersRef.current);
+    try {
+      const resp = await fetch(`/api/export/markdown${qs ? `?${qs}` : ''}`);
+      if (!resp.ok) throw new Error(`导出失败（HTTP ${resp.status}）`);
+      const blob = await resp.blob();
+      const disp = resp.headers.get('content-disposition') || '';
+      const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+      const filename = fnMatch ? fnMatch[1] : `clipvault-${new Date().toISOString().slice(0, 10)}.md`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success(`已导出 ${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导出 Markdown 失败');
+    }
+  }, []);
 
   const handleOpenCreatorZone = React.useCallback((creatorId: number | null = null) => {
     setCompoundStudioOpen(false);
@@ -1020,9 +1122,36 @@ export default function App() {
 
   const selectedItem = React.useMemo(() => {
     if (selectedId === null) return null;
-    return activeDrawerList.find((x) => x.id === selectedId) ?? items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
-  }, [activeDrawerList, items, selectedId, drawerFallbackItem]);
+    const base = activeDrawerList.find((x) => x.id === selectedId) ?? items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
+    if (drawerDetailItem && drawerDetailItem.id === selectedId) {
+      return base ? { ...base, ...drawerDetailItem } : drawerDetailItem;
+    }
+    return base;
+  }, [activeDrawerList, items, selectedId, drawerFallbackItem, drawerDetailItem]);
   selectedItemRef.current = selectedItem;
+
+  // Seamless full-item hydration when opening a compact list card (fetches full transcript & related on demand)
+  const detailReqSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    if (selectedId === null) {
+      setDrawerDetailItem(null);
+      return;
+    }
+    const base = activeDrawerList.find((x) => x.id === selectedId) ?? items.find((x) => x.id === selectedId) ?? drawerFallbackItem;
+    if (drawerDetailItem && drawerDetailItem.id === selectedId) return;
+    if (base && (base.transcript || !base.has_transcript) && Array.isArray(base.related) && base.related.length > 0) return;
+    const ctrl = new AbortController();
+    const seq = ++detailReqSeqRef.current;
+    api
+      .getItem(selectedId, ctrl.signal)
+      .then((full) => {
+        if (seq === detailReqSeqRef.current && selectedIdRef.current === selectedId) {
+          setDrawerDetailItem(full);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [selectedId]);
 
   // Gently record real video opens for usage-milestone Star prompt (never interrupts reading)
   React.useEffect(() => {
@@ -1057,17 +1186,16 @@ export default function App() {
 
   const handleJumpRelated = React.useCallback(
     async (id: number) => {
-      const inList = items.find((x) => x.id === id);
-      if (inList) {
-        setDrawerFallbackItem(null);
-        setSelectedId(id);
-      } else {
+      try {
         const fetched = await api.getItem(id);
+        setDrawerDetailItem(fetched);
         setDrawerFallbackItem(fetched);
         setSelectedId(fetched.id);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '无法加载关联视频');
       }
     },
-    [items]
+    []
   );
 
   // Build active filter pills
@@ -1128,6 +1256,16 @@ export default function App() {
     return [...map.entries()];
   }, [visibleItems, view, filters.date_field]);
 
+  const bulkSelectedSet = React.useMemo(() => new Set(bulkSelectedIds), [bulkSelectedIds]);
+  const distilledKeySet = React.useMemo(
+    () => new Set(stats?.distillery_stats?.distilled_video_keys ?? []),
+    [stats?.distillery_stats?.distilled_video_keys]
+  );
+  const distilledIdSet = React.useMemo(
+    () => new Set(stats?.distillery_stats?.distilled_video_ids ?? []),
+    [stats?.distillery_stats?.distilled_video_ids]
+  );
+
   const totalInDb = (stats?.counts.all ?? 0) + (stats?.counts.trash ?? 0);
   const updateDialogOpen = Boolean(
     updatePreviewOpen || (updateInfo?.should_prompt && !updateBannerHidden && updateInfo?.auto_push_enabled !== false)
@@ -1143,6 +1281,43 @@ export default function App() {
   const tourMounted = useStickyMounted(tourPhase !== 'closed');
   const quickDigestMounted = useStickyMounted(quickDigestOpen);
   const particleMounted = useStickyMounted(fxMode === 'particle' || settingsOpen);
+
+  const renderVaultCard = React.useCallback(
+    (it: VideoItem, idx: number) => (
+      <VideoCard
+        key={it.id}
+        index={idx}
+        item={it}
+        selected={it.id === selectedId}
+        selectionMode={selectionMode}
+        bulkSelected={bulkSelectedSet.has(it.id)}
+        onToggleBulkSelect={handleToggleBulkSelect}
+        isFreshArrival={freshIds.has(it.id)}
+        isPinned={focusResult.pinnedIds.has(it.id)}
+        isDistilled={distilledKeySet.has(it.video_key) || distilledIdSet.has(it.id)}
+        onOpen={handleOpenVideoCard}
+        onToggleStar={handleToggleStarCard}
+        onQuickStatus={handleQuickStatusCard}
+        onFilterAuthor={handleFilterAuthorCard}
+        onSnoozeVideo={handleToggleSnoozeVideoItem}
+      />
+    ),
+    [
+      selectedId,
+      selectionMode,
+      bulkSelectedSet,
+      freshIds,
+      focusResult.pinnedIds,
+      distilledKeySet,
+      distilledIdSet,
+      handleToggleBulkSelect,
+      handleOpenVideoCard,
+      handleToggleStarCard,
+      handleQuickStatusCard,
+      handleFilterAuthorCard,
+      handleToggleSnoozeVideoItem,
+    ]
+  );
 
   return (
     <>
@@ -1287,543 +1462,62 @@ export default function App() {
               onOpenQuickDigest={() => void handleOpenQuickDigest()}
             />
 
-            {/* Filter Ribbon with Motion Sliding Pills (Crisp 2-Row Layout) */}
-            <section
-              aria-label="多维筛选栏"
-              className="cv-card-surface rounded-[14px] px-3.5 py-2.5 space-y-2"
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <SegmentedControl
-                    id="source-list"
-                    ariaLabel="来源列表"
-                    value={filters.source_list}
-                    onChange={(v) => updateFilters({ source_list: v })}
-                    options={[
-                      { value: 'all', label: '全部' },
-                      { value: '收藏', label: '收藏' },
-                      { value: '喜爱', label: '喜爱' },
-                      { value: '赞+藏', label: '赞+藏' },
-                    ]}
-                  />
+            <VaultFilterBar
+              filters={filters}
+              stats={stats}
+              view={view}
+              onViewChange={setView}
+              selectionMode={selectionMode}
+              bulkSelectedCount={bulkSelectedIds.length}
+              onToggleSelectionMode={() => {
+                setSelectionMode((v) => {
+                  const next = !v;
+                  if (!next) setBulkSelectedIds([]);
+                  return next;
+                });
+              }}
+              focusPopoverOpen={focusPopoverOpen}
+              onSetFocusPopoverOpen={setFocusPopoverOpen}
+              viewingFocus={viewingFocus}
+              updateViewingFocus={updateViewingFocus}
+              snoozedRulesCount={snoozedRulesCount}
+              pinnedRulesCount={pinnedRulesCount}
+              hiddenCountInView={focusResult.hiddenCount}
+              hiddenByPinFocus={focusResult.hiddenByPinFocus}
+              visibleCount={visibleItems.length}
+              itemsCount={items.length}
+              globalMatchCount={globalMatchCount}
+              activeChips={activeChips}
+              onUpdateFilters={updateFilters}
+              onResetAllFilters={resetAllFilters}
+              onSwitchGlobalSearch={() => setFilters({ ...DEFAULT_FILTERS, q: filters.q })}
+              onToggleSnoozeCategory={handleToggleSnoozeCat}
+              onToggleSnoozeAuthor={handleToggleSnoozeAuth}
+              onTogglePinCategory={handleTogglePinCat}
+              onTogglePinAuthor={handleTogglePinAuth}
+            />
 
-                  <SegmentedControl
-                    id="date-range"
-                    ariaLabel="时间范围"
-                    value={filters.date_range}
-                    onChange={(v) => updateFilters({ date_range: v, day: '' })}
-                    options={[
-                      { value: 'all', label: '全部时间' },
-                      { value: 'today', label: '今天' },
-                      { value: '7d', label: '近7天' },
-                      { value: '30d', label: '近30天' },
-                      { value: 'older', label: '更早' },
-                    ]}
-                  />
-
-                  <select
-                    value={filters.date_field}
-                    onChange={(e) => updateFilters({ date_field: e.target.value as 'collected_at' | 'published_at' })}
-                    aria-label="时间维度"
-                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
-                  >
-                    <option value="collected_at">按收藏日</option>
-                    <option value="published_at">按原发日</option>
-                  </select>
-                </div>
-
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <Button
-                    size="sm"
-                    variant={selectionMode ? 'primary' : 'subtle'}
-                    data-bulk-toggle="true"
-                    onClick={() => {
-                      setSelectionMode((v) => {
-                        const next = !v;
-                        if (!next) setBulkSelectedIds([]);
-                        return next;
-                      });
-                    }}
-                    className="h-8 px-2.5 text-[12px] gap-1"
-                    title="勾选多张卡片批量释放视频空间、改分类或归档"
-                  >
-                    <CheckSquare className="w-3.5 h-3.5" />
-                    <span>{selectionMode ? `退出多选(${bulkSelectedIds.length})` : '多选管理'}</span>
-                  </Button>
-
-                  <select
-                    value={filters.penetration_level}
-                    onChange={(e) => updateFilters({ penetration_level: e.target.value })}
-                    aria-label="穿透等级筛选"
-                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
-                  >
-                    <option value="all">全部等级</option>
-                    <option value="L4">L4 全息（帧+音文）</option>
-                    <option value="L3">L3 音文穿透</option>
-                    <option value="L2">L2 视觉关键帧</option>
-                    <option value="L1">L1 轻量元数据</option>
-                  </select>
-
-                  <select
-                    value={filters.min_rating}
-                    onChange={(e) => updateFilters({ min_rating: e.target.value })}
-                    aria-label="含金量筛选"
-                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
-                  >
-                    <option value="0">全部星级</option>
-                    <option value="5">仅 5★ 必看</option>
-                    <option value="4">4★ 及以上</option>
-                    <option value="3">3★ 及以上</option>
-                  </select>
-
-                  <label className="inline-flex items-center gap-1 text-[12px] text-[var(--cv-ink-2)] cursor-pointer select-none px-1">
-                    <input
-                      type="checkbox"
-                      checked={filters.hide_ads}
-                      onChange={(e) => updateFilters({ hide_ads: e.target.checked })}
-                      className="w-3.5 h-3.5 cursor-pointer"
-                    />
-                    <span>去推广</span>
-                  </label>
-
-                  <select
-                    value={filters.sort}
-                    onChange={(e) => updateFilters({ sort: e.target.value })}
-                    aria-label="排序方式"
-                    className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] cursor-pointer"
-                  >
-                    <option value="collected_desc">最新收藏</option>
-                    <option value="published_desc">最新发布</option>
-                    <option value="level_desc">穿透等级最高</option>
-                    <option value="rating_desc">含金量最高</option>
-                    <option value="digg_desc">点赞热度最高</option>
-                    <option value="updated_desc">最近操作</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Content-Type Wrapping Pill Row + View Mode Switcher */}
-              <div className="pt-2 border-t border-[var(--cv-border)] flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label="内容体裁">
-                  {(['all', ...CONTENT_TYPES] as const).map((t) => {
-                    const active = filters.content_type === t;
-                    return (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => updateFilters({ content_type: t })}
-                        className={cn(
-                          'h-[27px] px-3 rounded-full text-[12px] border transition-colors cursor-pointer',
-                          active
-                            ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
-                            : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
-                        )}
-                      >
-                        {t === 'all' ? '全部体裁' : t}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <div className="relative">
-                    <button
-                      type="button"
-                      data-tour="viewing-focus"
-                      onClick={() => setFocusPopoverOpen((o) => !o)}
-                      title="选片口味：置顶想先看的分类/博主，或先收起暂不想看的内容（默认重启自动回归）"
-                      className={cn(
-                        'inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer',
-                        snoozedRulesCount > 0 || pinnedRulesCount > 0 || focusPopoverOpen
-                          ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)]/45 text-[var(--cv-accent)] font-semibold'
-                          : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
-                      )}
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5" />
-                      <span>
-                        {snoozedRulesCount > 0 && pinnedRulesCount > 0
-                          ? `置顶${pinnedRulesCount} · 收起${snoozedRulesCount}`
-                          : snoozedRulesCount > 0
-                            ? `已收起 ${snoozedRulesCount}`
-                            : pinnedRulesCount > 0
-                              ? `已置顶 ${pinnedRulesCount}`
-                              : '选片口味'}
-                      </span>
-                    </button>
-
-                    <ViewingFocusPopover
-                      open={focusPopoverOpen}
-                      onClose={() => setFocusPopoverOpen(false)}
-                      state={viewingFocus}
-                      stats={stats}
-                      hiddenCountInView={focusResult.hiddenCount}
-                      onSetPersistMode={(mode: ViewingFocusPersistMode) => {
-                        updateViewingFocus((prev) => ({ ...prev, persistMode: mode }));
-                        toast.success(
-                          mode === 'session'
-                            ? '已设为「下次重启自动回归原样」'
-                            : '已设为「记住我的收起与置顶设置」'
-                        );
-                      }}
-                      onToggleFocusPinnedOnly={() =>
-                        updateViewingFocus((prev) => ({ ...prev, focusPinnedOnly: !prev.focusPinnedOnly }))
-                      }
-                      onToggleSnoozeCategory={handleToggleSnoozeCat}
-                      onToggleSnoozeAuthor={handleToggleSnoozeAuth}
-                      onTogglePinCategory={handleTogglePinCat}
-                      onTogglePinAuthor={handleTogglePinAuth}
-                      onClearSnoozedVideos={() => {
-                        updateViewingFocus((prev) => ({ ...prev, snoozedVideoIds: [] }));
-                        toast.success('已恢复全部单条略过的视频');
-                      }}
-                      onRestoreAllSnoozed={() => {
-                        updateViewingFocus((prev) => restoreAllSnoozed(prev));
-                        toast.success('已全部恢复显示');
-                      }}
-                      onResetAll={() => {
-                        updateViewingFocus((prev) => resetAllFocus(prev));
-                        toast.success('已清空全部选片偏好');
-                      }}
-                    />
-                  </div>
-
-                  <span className="text-[12px] text-[var(--cv-ink-muted)] tabular-nums">
-                    共 {visibleItems.length} 条
-                  </span>
-                  <SegmentedControl
-                    id="view-mode"
-                    ariaLabel="视图模式"
-                    value={view}
-                    onChange={setView}
-                    options={[
-                      { value: 'grid', label: '卡片', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
-                      { value: 'table', label: '表格', icon: <List className="w-3.5 h-3.5" /> },
-                      { value: 'timeline', label: '时间线', icon: <Calendar className="w-3.5 h-3.5" /> },
-                    ]}
-                  />
-                </div>
-              </div>
-
-              {/* Subtle Snooze / Focus Recovery Strip when items are tucked away in current view */}
-              {(focusResult.hiddenCount > 0 || (viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0)) && (
-                <div className="pt-2 border-t border-dashed border-[var(--cv-border)] flex items-center justify-between gap-2 flex-wrap text-[11.5px] text-[var(--cv-ink-2)]">
-                  <span className="inline-flex items-center gap-1.5">
-                    <EyeOff className="w-3.5 h-3.5 text-[var(--cv-ink-muted)]" />
-                    <span>
-                      {focusResult.hiddenCount > 0 && `当前画面已先收起 ${focusResult.hiddenCount} 条`}
-                      {focusResult.hiddenCount > 0 && viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0 && ' · '}
-                      {viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0 && `仅看置顶偏爱（其余 ${focusResult.hiddenByPinFocus} 条已折叠）`}
-                      <span className="text-[var(--cv-ink-muted)] ml-1.5">
-                        · {viewingFocus.persistMode === 'session' ? '重启后自动回归原样' : '已设为持久记住'}
-                      </span>
-                    </span>
-                  </span>
-                  <span className="inline-flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setFocusPopoverOpen(true)}
-                      className="text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] underline cursor-pointer"
-                    >
-                      调整保留开关
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateViewingFocus((prev) => ({
-                          ...restoreAllSnoozed(prev),
-                          focusPinnedOnly: false,
-                        }));
-                        toast.success('已恢复全部画面显示');
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] font-semibold hover:opacity-85 cursor-pointer"
-                    >
-                      <Eye className="w-3 h-3" />
-                      <span>一键全部恢复</span>
-                    </button>
-                  </span>
-                </div>
-              )}
-
-              {/* Removable Active Filter Chips */}
-              {activeChips.length > 0 && (
-                <div className="pt-2 border-t border-dashed border-[var(--cv-border)] flex items-center gap-1.5 flex-wrap">
-                  {activeChips.map((chip) => (
-                    <span
-                      key={chip.label}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold bg-[var(--cv-accent-soft)] text-[var(--cv-accent)]"
-                    >
-                      <span>{chip.label}</span>
-                      <button
-                        type="button"
-                        onClick={chip.clear}
-                        aria-label={`移除 ${chip.label}`}
-                        className="hover:opacity-75 cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </span>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={resetAllFilters}
-                    className="text-[12px] font-semibold text-[var(--cv-accent)] hover:underline px-1.5 cursor-pointer"
-                  >
-                    重置全部
-                  </button>
-                </div>
-              )}
-
-              {/* Smart Global Search Hint when active filters hide stronger matches */}
-              {filters.q.trim() && globalMatchCount > items.length && (
-                <div className="pt-2 border-t border-dashed border-[var(--cv-border)] flex items-center justify-between gap-3 flex-wrap text-[12px]">
-                  <span className="text-[var(--cv-ink-2)]">
-                    当前筛选范围内找到 <strong className="tabular-nums text-[var(--cv-ink)]">{items.length}</strong> 条，全库共有{' '}
-                    <strong className="tabular-nums text-[var(--cv-accent)]">{globalMatchCount}</strong> 条包含「{filters.q.trim()}」
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setFilters({ ...DEFAULT_FILTERS, q: filters.q })}
-                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] text-[11.5px] font-semibold cursor-pointer hover:opacity-92 shadow-xs"
-                  >
-                    <Search className="w-3 h-3" />
-                    <span>切换全库查看全部 {globalMatchCount} 条</span>
-                  </button>
-                </div>
-              )}
-            </section>
-
-            {/* Main Viewport: Empty State / Grid / Table / Timeline */}
-            {visibleItems.length === 0 ? (
-              <motion.section
-                data-tour="card-grid"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="cv-card-surface rounded-[18px] px-8 py-11 max-w-[720px] mx-auto my-5 text-center space-y-5"
-              >
-                {totalInDb === 0 ? (
-                  <>
-                    <div className="w-11 h-11 rounded-2xl bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] flex items-center justify-center mx-auto">
-                      <Radio className="w-5 h-5" />
-                    </div>
-                    <div className="space-y-2">
-                      <h2 className="font-editorial text-[21px] font-bold m-0">
-                        ClipVault 已就绪 · 等待 Agent 自动送达首批总结
-                      </h2>
-                      <p className="text-[13.5px] text-[var(--cv-ink-2)] max-w-[500px] mx-auto m-0">
-                        默认保持纯粹空库，绝不掺杂假数据。完成平台登录或接入豆包/AI Agent 后，所有视频总结会自动归类上墙，你只管轻松阅读。
-                      </p>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left">
-                      <div className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)]">
-                        <span className="font-mono-num text-[11px] font-bold text-[var(--cv-accent)]">01</span>
-                        <div className="font-semibold text-[13px] mt-1">三套精装主题随心切</div>
-                        <div className="text-[12px] text-[var(--cv-ink-muted)] mt-0.5">
-                          左下角或 Ctrl+K 一键切换苹果液态玻璃、暖白纸感与黑色星空
-                        </div>
-                      </div>
-                      <div className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)]">
-                        <span className="font-mono-num text-[11px] font-bold text-[var(--cv-accent)]">02</span>
-                        <div className="font-semibold text-[13px] mt-1">Agent 无人值守直写</div>
-                        <div className="text-[12px] text-[var(--cv-ink-muted)] mt-0.5">
-                          CLI 离线直写或 inbox 目录监听，自动去重且保护你的批注
-                        </div>
-                      </div>
-                      <div className="p-3.5 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)]">
-                        <span className="font-mono-num text-[11px] font-bold text-[var(--cv-accent)]">03</span>
-                        <div className="font-semibold text-[13px] mt-1">键盘连刷与实操闭环</div>
-                        <div className="text-[12px] text-[var(--cv-ink-muted)] mt-0.5">
-                          右侧弹性抽屉支持 J/K 连刷、时间码定位、步骤打勾与 MD 导出
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-center gap-2.5 flex-wrap">
-                      <Button variant="primary" onClick={() => setHubOpen(true)}>
-                        查看 Agent 自动直连配置
-                      </Button>
-                      <Button variant="subtle" onClick={() => void handleLoadDemo(true)}>
-                        <Sparkles className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
-                        <span>点开内置 2.0 实机演示视频体验放映室</span>
-                      </Button>
-                    </div>
-                  </>
-                ) : focusResult.hiddenCount > 0 || (viewingFocus.focusPinnedOnly && focusResult.hiddenByPinFocus > 0) ? (
-                  <div className="space-y-3">
-                    <h2 className="font-editorial text-[19px] font-bold m-0">当前筛选下的视频都被你「先收起」啦</h2>
-                    <p className="text-[13px] text-[var(--cv-ink-2)] m-0">
-                      视频都完好保存在库里，不会影响后台继续收录。
-                    </p>
-                    <Button
-                      variant="primary"
-                      onClick={() =>
-                        updateViewingFocus((prev) => ({ ...restoreAllSnoozed(prev), focusPinnedOnly: false }))
-                      }
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>一键恢复全部显示</span>
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <h2 className="font-editorial text-[19px] font-bold m-0">当前筛选条件下暂无匹配内容</h2>
-                    <p className="text-[13px] text-[var(--cv-ink-2)] m-0">
-                      可以放宽时间范围、切换平台或重置筛选条件查看全部沉淀。
-                    </p>
-                    <Button variant="subtle" onClick={resetAllFilters}>
-                      重置全部筛选
-                    </Button>
-                  </div>
-                )}
-              </motion.section>
-            ) : view === 'table' ? (
-              <div data-tour="card-grid" className="cv-card-surface cv-scroller rounded-[16px] overflow-x-auto">
-                <table className="w-full border-collapse text-[13px]">
-                  <thead>
-                    <tr className="bg-[var(--cv-inset)] text-[var(--cv-ink-muted)] text-[11.5px] text-left border-b border-[var(--cv-border)]">
-                      <th className="py-2.5 px-3.5 font-semibold">标题与核心结论</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">平台 / 领域</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">博主</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">含金量</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">热度</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">状态</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">收藏日</th>
-                      <th className="py-2.5 px-3 font-semibold whitespace-nowrap">原片</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--cv-border)]">
-                    {visibleItems.map((it) => {
-                      const url = safeHttpUrl(it.url);
-                      const likes = formatCompactNum(it.digg_count);
-                      return (
-                        <tr
-                          key={it.id}
-                          data-cat={it.category}
-                          data-cat-slot={getCategorySlot(it.category)}
-                          onClick={() => {
-                            setDrawerFallbackItem(null);
-                            setSelectedId(it.id);
-                          }}
-                          className="cat-tone hover:bg-[var(--cv-hover)] transition-colors cursor-pointer"
-                        >
-                          <td className="py-2.5 px-3.5 max-w-[360px]">
-                            <div className="font-editorial font-bold text-[14px] text-[var(--cv-ink)] truncate">
-                              {it.title}
-                            </div>
-                            <div className="text-[12px] text-[var(--cv-ink-muted)] truncate">{it.tldr}</div>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <span
-                              className="inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold mr-1"
-                              style={{ backgroundColor: 'var(--pigment)', color: 'var(--pigment-ink)' }}
-                            >
-                              {it.category}
-                            </span>
-                            <span className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                              {PLATFORM_META[it.platform]?.short}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap text-[var(--cv-ink-2)]">
-                            {it.author ? `@${it.author}` : '-'}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums font-semibold" style={{ color: 'var(--pigment)' }}>
-                            {it.rating > 0 ? `★ ${it.rating}.0` : '未评'}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-[var(--cv-ink-2)]">
-                            {likes ? (
-                              <span className="inline-flex items-center gap-1">
-                                <Heart className="w-3 h-3 opacity-70" />
-                                {likes}
-                              </span>
-                            ) : (
-                              '-'
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap text-[12px] text-[var(--cv-ink-2)]">
-                            {STATUS_LABELS[it.status] || it.status}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-[12px] text-[var(--cv-ink-muted)]">
-                            {it.collected_at}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            {url ? (
-                              <a
-                                href={url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => e.stopPropagation()}
-                                className="inline-flex items-center gap-0.5 text-[12px] text-[var(--cv-accent)] hover:underline"
-                              >
-                                <span>原片</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
-                            ) : (
-                              '-'
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            ) : view === 'timeline' ? (
-              <LayoutGroup>
-                <div data-tour="card-grid" className="space-y-6">
-                  {timelineGroups.map(([day, group]) => (
-                    <section key={day} className="space-y-3">
-                      <div className="flex items-center gap-3">
-                        <span className="font-editorial text-[15.5px] font-bold tabular-nums text-[var(--cv-ink)]">
-                          {day}
-                        </span>
-                        <span className="text-[11.5px] text-[var(--cv-ink-muted)]">{group.length} 条</span>
-                        <div className="flex-1 h-px bg-[var(--cv-border)]" />
-                      </div>
-                      <div className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
-                        {group.map((it, idx) => (
-                          <VideoCard
-                            key={it.id}
-                            index={idx}
-                            item={it}
-                            selected={it.id === selectedId}
-                            selectionMode={selectionMode}
-                            bulkSelected={bulkSelectedIds.includes(it.id)}
-                            onToggleBulkSelect={handleToggleBulkSelect}
-                            isFreshArrival={freshIds.has(it.id)}
-                            isPinned={focusResult.pinnedIds.has(it.id)}
-                            isDistilled={Boolean(stats?.distillery_stats?.distilled_video_keys?.includes(it.video_key) || stats?.distillery_stats?.distilled_video_ids?.includes(it.id))}
-                            onOpen={handleOpenVideoCard}
-                            onToggleStar={handleToggleStarCard}
-                            onQuickStatus={handleQuickStatusCard}
-                            onFilterAuthor={handleFilterAuthorCard}
-                            onSnoozeVideo={handleToggleSnoozeVideoItem}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                  ))}
-                </div>
-              </LayoutGroup>
-            ) : (
-              <div data-tour="card-grid" className="grid grid-cols-[repeat(auto-fill,minmax(336px,1fr))] gap-4">
-                {visibleItems.map((it, idx) => (
-                  <VideoCard
-                    key={it.id}
-                    index={idx}
-                    item={it}
-                    selected={it.id === selectedId}
-                    selectionMode={selectionMode}
-                    bulkSelected={bulkSelectedIds.includes(it.id)}
-                    onToggleBulkSelect={handleToggleBulkSelect}
-                    isFreshArrival={freshIds.has(it.id)}
-                    isPinned={focusResult.pinnedIds.has(it.id)}
-                    isDistilled={Boolean(stats?.distillery_stats?.distilled_video_keys?.includes(it.video_key) || stats?.distillery_stats?.distilled_video_ids?.includes(it.id))}
-                    onOpen={handleOpenVideoCard}
-                    onToggleStar={handleToggleStarCard}
-                    onQuickStatus={handleQuickStatusCard}
-                    onFilterAuthor={handleFilterAuthorCard}
-                    onSnoozeVideo={handleToggleSnoozeVideoItem}
-                  />
-                ))}
-              </div>
-            )}
+            <VaultViewport
+              view={view}
+              visibleItems={visibleItems}
+              timelineGroups={timelineGroups}
+              totalInDb={totalInDb}
+              hiddenCountInView={focusResult.hiddenCount}
+              focusPinnedOnly={viewingFocus.focusPinnedOnly}
+              hiddenByPinFocus={focusResult.hiddenByPinFocus}
+              scrollContainerRef={mainScrollRef}
+              renderCard={renderVaultCard}
+              onSelectItem={(it) => {
+                setDrawerFallbackItem(null);
+                setSelectedId(it.id);
+              }}
+              onOpenHub={() => setHubOpen(true)}
+              onLoadDemo={() => void handleLoadDemo(true)}
+              onRestoreFocus={() =>
+                updateViewingFocus((prev) => ({ ...restoreAllSnoozed(prev), focusPinnedOnly: false }))
+              }
+              onResetFilters={resetAllFilters}
+            />
           </div>
 
           {/* Gentle Q-Bounce Back-to-Top Floating Button when scrolling deep into the vault */}
@@ -2189,6 +1883,8 @@ export default function App() {
         <React.Suspense fallback={null}>
           <QuickDigestModal
             open={quickDigestOpen}
+            loading={quickDigestLoading}
+            fxMode={fxMode}
             onOpenChange={setQuickDigestOpen}
             inboxItems={quickDigestItems}
             onPatch={async (id, patch) => {

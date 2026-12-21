@@ -131,12 +131,13 @@ export const PrismAtmosphere = React.memo(
       if (!ctx) return;
 
       let rafId = 0;
+      const eggTimers: number[] = [];
       let width = 0;
       let height = 0;
       let cols = 0;
       let rows = 0;
-      let cellW = 26;
-      let cellH = 32;
+      let cellW = 32;
+      let cellH = 38;
       let grid: string[] = [];
       let starGrid: string[] = [];
       let lastActiveAt = performance.now();
@@ -174,8 +175,8 @@ export const PrismAtmosphere = React.memo(
         canvas.style.height = `${height}px`;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-        cellW = 26;
-        cellH = 32;
+        cellW = 32;
+        cellH = 38;
         cols = Math.ceil(width / cellW) + 1;
         rows = Math.ceil(height / cellH) + 1;
         grid = new Array(cols * rows);
@@ -423,7 +424,7 @@ export const PrismAtmosphere = React.memo(
           return;
         }
         const idleMs = now - lastActiveAt;
-        if (idleMs > 2600 && !hasActiveBurst) {
+        if (idleMs > 1600 && !hasActiveBurst) {
           rafId = 0;
           return;
         }
@@ -454,7 +455,7 @@ export const PrismAtmosphere = React.memo(
             { delay: 380, speed: 560, band: 150, life: 3.3 },
           ];
           baseWaves.forEach((w) => {
-            window.setTimeout(() => {
+            const tid = window.setTimeout(() => {
               wake({
                 x: normX,
                 y: normY,
@@ -466,6 +467,7 @@ export const PrismAtmosphere = React.memo(
                 rainbow: true,
               });
             }, w.delay);
+            eggTimers.push(tid);
           });
 
           // 28 prismatic stardust particles blossoming smoothly outward
@@ -503,6 +505,8 @@ export const PrismAtmosphere = React.memo(
         }
       };
       const onDown = (e: PointerEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest?.('button, a, input, select, article, header, [role="slider"]')) return;
         const nx = e.clientX / Math.max(1, width);
         const ny = e.clientY / Math.max(1, height);
         wake({
@@ -519,7 +523,14 @@ export const PrismAtmosphere = React.memo(
         pointer.active = false;
       };
       const onVis = () => {
-        if (!document.hidden && !pausedRef.current) wake();
+        if (document.hidden) {
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+        } else if (!pausedRef.current) {
+          wake();
+        }
       };
 
       resize();
@@ -534,6 +545,10 @@ export const PrismAtmosphere = React.memo(
 
       return () => {
         if (rafId) cancelAnimationFrame(rafId);
+        while (eggTimers.length) {
+          const tid = eggTimers.pop();
+          if (tid !== undefined) window.clearTimeout(tid);
+        }
         wakeRef.current = null;
         easterEggFnRef.current = null;
         mo.disconnect();

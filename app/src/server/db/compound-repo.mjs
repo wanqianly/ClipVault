@@ -1,0 +1,560 @@
+import { normalizeDeconstruct } from '../parser.mjs';
+
+export function createCompoundRepo({
+  db,
+  hydrateRow,
+  selectJoinedBase,
+  selectJoinedCompact,
+  syncCatalogIndex,
+  getItemById,
+  listItems,
+  getSetting,
+  setSetting,
+}) {
+  function listFollowedCreators(role = 'follow') {
+    const targetRole = String(role || 'follow').trim().toLowerCase();
+    const creators =
+      targetRole === 'all'
+        ? db.prepare('SELECT * FROM followed_creators ORDER BY id DESC').all()
+        : targetRole === 'benchmark'
+          ? db.prepare("SELECT * FROM followed_creators WHERE role = 'benchmark' ORDER BY id DESC").all()
+          : db.prepare("SELECT * FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow' ORDER BY id DESC").all();
+    const allVideos = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash' && !v.is_demo);
+    return creators.map((c) => {
+      const cRole = c.role === 'benchmark' ? 'benchmark' : 'follow';
+      const scopedVideos = allVideos.filter((v) =>
+        cRole === 'benchmark' ? v.workspace_scope === 'benchmark' : v.workspace_scope !== 'benchmark'
+      );
+      const matched = scopedVideos.filter((v) =>
+        (c.sec_uid && v.author_sec_uid && v.author_sec_uid === c.sec_uid) ||
+        (c.nickname && v.author && v.author.toLowerCase() === c.nickname.toLowerCase() && (!c.platform || v.platform === c.platform))
+      );
+      matched.sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
+      return {
+        ...c,
+        role: cRole,
+        niche: c.niche || '',
+        benchmark_schedule: c.benchmark_schedule === 'now' ? 'now' : 'next',
+        benchmark_note: c.benchmark_note || '',
+        history_days: Number(c.history_days || 365),
+        initial_completed: Boolean(c.initial_completed),
+        video_count: matched.length,
+        deconstructed_count: matched.filter((m) => m.deconstruct_status === 'done').length,
+        queued_count: matched.filter((m) => m.deconstruct_status === 'queued_now' || m.deconstruct_status === 'queued_next').length,
+        latest_published_at: matched[0]?.published_at || matched[0]?.collected_at || '',
+        sample_cover: matched[0]?.cover_url || '',
+        avatar_url: c.avatar_url || matched.find((m) => m.author_avatar)?.author_avatar || '',
+      };
+    });
+  }
+
+  function reconcileCreatorZoneFlags() {
+    const activeCreators = db.prepare("SELECT sec_uid, nickname FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow'").all();
+    const secSet = new Set(activeCreators.map((c) => String(c.sec_uid || '').trim()).filter(Boolean));
+    const nickSet = new Set(activeCreators.map((c) => String(c.nickname || '').trim().toLowerCase()).filter(Boolean));
+    // Benchmark videos NEVER belong in Creator Zone
+    db.prepare("UPDATE videos SET creator_zone = 0 WHERE workspace_scope = 'benchmark' AND creator_zone = 1").run();
+    const flagged = db.prepare("SELECT id, author, author_sec_uid FROM videos WHERE creator_zone = 1 AND workspace_scope != 'benchmark'").all();
+    const clearStmt = db.prepare('UPDATE videos SET creator_zone = 0 WHERE id = ?');
+    for (const row of flagged) {
+      const keep =
+        (row.author_sec_uid && secSet.has(String(row.author_sec_uid).trim())) ||
+        (row.author && nickSet.has(String(row.author).trim().toLowerCase()));
+      if (!keep) clearStmt.run(row.id);
+    }
+  }
+
+  function upsertFollowedCreator(input = {}) {
+    const platform = String(input.platform || 'douyin').trim().toLowerCase();
+    const secUid = String(input.sec_uid || input.author_sec_uid || '').trim();
+    const nickname = String(input.nickname || input.author || '').trim();
+    const role = input.role === 'benchmark' ? 'benchmark' : 'follow';
+    const niche = String(input.niche || '').trim().slice(0, 48);
+    const benchmarkSchedule = input.benchmark_schedule === 'now' ? 'now' : 'next';
+    const benchmarkNote = String(input.benchmark_note || '').trim().slice(0, 300);
+    const defaultProfile =
+      secUid && platform === 'douyin'
+        ? `https://www.douyin.com/user/${secUid}`
+        : secUid && platform === 'bilibili'
+          ? `https://space.bilibili.com/${secUid}`
+          : secUid && platform === 'xiaohongshu'
+            ? `https://www.xiaohongshu.com/user/profile/${secUid}`
+            : secUid && platform === 'kuaishou'
+              ? `https://www.kuaishou.com/profile/${secUid}`
+              : secUid && platform === 'youtube'
+                ? (secUid.startsWith('@') ? `https://www.youtube.com/${secUid}` : `https://www.youtube.com/channel/${secUid}`)
+                : '';
+    const profileUrl = String(input.profile_url || defaultProfile).trim();
+    if (!nickname && !secUid && !profileUrl) return null;
+
+    const now = new Date().toISOString();
+    let existing = null;
+    if (secUid) {
+      existing = db.prepare('SELECT * FROM followed_creators WHERE platform = ? AND sec_uid = ?').get(platform, secUid);
+    }
+    if (!existing && nickname) {
+      existing = db.prepare('SELECT * FROM followed_creators WHERE platform = ? AND lower(nickname) = lower(?)').get(platform, nickname);
+    }
+    if (!existing && profileUrl) {
+      existing = db.prepare('SELECT * FROM followed_creators WHERE platform = ? AND profile_url = ?').get(platform, profileUrl);
+    }
+
+    // Backfill sec_uid / avatar from existing videos if missing
+    let resolvedSec = secUid || existing?.sec_uid || '';
+    let resolvedAvatar = String(input.avatar_url || existing?.avatar_url || '').trim();
+    let resolvedNick = nickname || existing?.nickname || (resolvedSec ? `博主_${resolvedSec.slice(-6)}` : (role === 'benchmark' ? '对标博主' : '重点关注博主'));
+    if ((!resolvedSec || !resolvedAvatar) && resolvedNick) {
+      const sample = db.prepare("SELECT author_sec_uid, author_avatar FROM videos WHERE platform = ? AND lower(author) = lower(?) AND (author_sec_uid != '' OR author_avatar != '') LIMIT 1").get(platform, resolvedNick);
+      if (sample) {
+        if (!resolvedSec && sample.author_sec_uid) resolvedSec = sample.author_sec_uid;
+        if (!resolvedAvatar && sample.author_avatar) resolvedAvatar = sample.author_avatar;
+      }
+    }
+    const finalProfile = profileUrl || existing?.profile_url || defaultProfile;
+    const finalRole = input.role ? role : (existing?.role === 'benchmark' ? 'benchmark' : 'follow');
+    const migrateExisting = input.migrate_existing_videos !== undefined ? Boolean(input.migrate_existing_videos) : (finalRole === 'benchmark');
+    const defaultQueuedStatus = benchmarkSchedule === 'now' ? 'queued_now' : 'queued_next';
+
+    let targetId = 0;
+    if (existing) {
+      db.prepare(`
+        UPDATE followed_creators
+        SET sec_uid = ?, nickname = ?, avatar_url = ?, profile_url = ?, signature = ?, follower_count = ?,
+            initial_top_n = ?, history_days = ?, recent_hours = ?, role = ?, niche = ?, benchmark_schedule = ?, benchmark_note = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        resolvedSec,
+        resolvedNick,
+        resolvedAvatar,
+        finalProfile,
+        String(input.signature ?? existing.signature ?? '').slice(0, 200),
+        Math.max(Number(input.follower_count || 0), Number(existing.follower_count || 0)),
+        Math.max(1, Math.min(50, Number(input.initial_top_n ?? existing.initial_top_n) || 15)),
+        Math.max(30, Math.min(1825, Number(input.history_days ?? existing.history_days) || 365)),
+        Math.max(12, Math.min(336, Number(input.recent_hours ?? existing.recent_hours) || 48)),
+        finalRole,
+        niche || existing.niche || '',
+        input.benchmark_schedule ? benchmarkSchedule : (existing.benchmark_schedule || 'next'),
+        input.benchmark_note !== undefined ? benchmarkNote : (existing.benchmark_note || ''),
+        now,
+        existing.id
+      );
+      targetId = existing.id;
+    } else {
+      const info = db.prepare(`
+        INSERT INTO followed_creators (
+          platform, sec_uid, nickname, avatar_url, profile_url, signature, follower_count,
+          initial_top_n, history_days, recent_hours, role, niche, benchmark_schedule, benchmark_note,
+          initial_completed, last_sync_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
+      `).run(
+        platform,
+        resolvedSec,
+        resolvedNick,
+        resolvedAvatar,
+        finalProfile,
+        String(input.signature || '').slice(0, 200),
+        Number(input.follower_count || 0),
+        Math.max(1, Math.min(50, Number(input.initial_top_n) || 15)),
+        Math.max(30, Math.min(1825, Number(input.history_days) || 365)),
+        Math.max(12, Math.min(336, Number(input.recent_hours) || 48)),
+        finalRole,
+        niche,
+        benchmarkSchedule,
+        benchmarkNote,
+        now,
+        now
+      );
+      targetId = Number(info.lastInsertRowid);
+    }
+
+    // Enforce strict domain isolation when setting creator role!
+    if (finalRole === 'benchmark') {
+      if (migrateExisting) {
+        if (resolvedSec) {
+          db.prepare(`
+            UPDATE videos
+            SET workspace_scope = 'benchmark', creator_zone = 0,
+                benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
+                deconstruct_status = CASE WHEN deconstruct_status = 'none' THEN ? ELSE deconstruct_status END,
+                updated_at = ?
+            WHERE is_demo = 0 AND platform = ? AND author_sec_uid = ?
+          `).run(niche, niche, defaultQueuedStatus, now, platform, resolvedSec);
+        }
+        if (resolvedNick) {
+          db.prepare(`
+            UPDATE videos
+            SET workspace_scope = 'benchmark', creator_zone = 0,
+                benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
+                deconstruct_status = CASE WHEN deconstruct_status = 'none' THEN ? ELSE deconstruct_status END,
+                updated_at = ?
+            WHERE is_demo = 0 AND platform = ? AND lower(author) = lower(?)
+          `).run(niche, niche, defaultQueuedStatus, now, platform, resolvedNick);
+        }
+      }
+      reconcileCreatorZoneFlags();
+      syncCatalogIndex();
+    } else {
+      // Only mark vault videos for VIP Creator Zone
+      if (resolvedSec) {
+        db.prepare("UPDATE videos SET creator_zone = 1 WHERE workspace_scope != 'benchmark' AND platform = ? AND author_sec_uid = ?").run(platform, resolvedSec);
+      }
+      if (resolvedNick) {
+        db.prepare("UPDATE videos SET creator_zone = 1 WHERE workspace_scope != 'benchmark' AND platform = ? AND lower(author) = lower(?)").run(platform, resolvedNick);
+      }
+    }
+
+    return listFollowedCreators('all').find((c) => c.id === targetId) || null;
+  }
+
+  function removeFollowedCreator(id, opts = {}) {
+    const existing = db.prepare('SELECT * FROM followed_creators WHERE id = ?').get(Number(id));
+    if (!existing) return false;
+    const deleted = db.prepare('DELETE FROM followed_creators WHERE id = ?').run(Number(id)).changes > 0;
+    if (deleted) {
+      if (existing.role === 'benchmark' && opts.restoreVideosToVault) {
+        const now = new Date().toISOString();
+        if (existing.sec_uid) {
+          db.prepare("UPDATE videos SET workspace_scope = 'vault', updated_at = ? WHERE platform = ? AND author_sec_uid = ?")
+            .run(now, existing.platform, existing.sec_uid);
+        }
+        if (existing.nickname) {
+          db.prepare("UPDATE videos SET workspace_scope = 'vault', updated_at = ? WHERE platform = ? AND lower(author) = lower(?)")
+            .run(now, existing.platform, existing.nickname);
+        }
+      }
+      reconcileCreatorZoneFlags();
+      syncCatalogIndex();
+    }
+    return deleted;
+  }
+
+  function setVideoWorkspaceScope(ids, scope = 'benchmark', opts = {}) {
+    const idList = (Array.isArray(ids) ? ids : [ids]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!idList.length) return [];
+    const targetScope = scope === 'benchmark' ? 'benchmark' : 'vault';
+    const now = new Date().toISOString();
+    const niche = String(opts.benchmark_niche || '').trim().slice(0, 48);
+    const note = opts.benchmark_note !== undefined ? String(opts.benchmark_note).trim().slice(0, 400) : undefined;
+    const decStatus = ['none', 'queued_next', 'queued_now', 'running', 'done'].includes(String(opts.deconstruct_status || ''))
+      ? String(opts.deconstruct_status)
+      : targetScope === 'benchmark'
+        ? 'queued_next'
+        : 'none';
+
+    const updated = [];
+    for (const id of idList) {
+      const cur = getItemById(id);
+      if (!cur || cur.is_demo) continue;
+      const finalStatus =
+        targetScope === 'benchmark'
+          ? (cur.deconstruct_status === 'done' && !opts.force_requeue ? 'done' : decStatus)
+          : cur.deconstruct_status;
+      db.prepare(`
+        UPDATE videos
+        SET workspace_scope = ?,
+            creator_zone = CASE WHEN ? = 'benchmark' THEN 0 ELSE creator_zone END,
+            deconstruct_status = ?,
+            benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
+            benchmark_note = CASE WHEN ? IS NOT NULL THEN ? ELSE benchmark_note END,
+            updated_at = ?
+        WHERE id = ?
+      `).run(
+        targetScope,
+        targetScope,
+        finalStatus,
+        niche,
+        niche,
+        note !== undefined ? note : null,
+        note !== undefined ? note : '',
+        now,
+        id
+      );
+      const next = getItemById(id);
+      if (next) updated.push(next);
+    }
+    reconcileCreatorZoneFlags();
+    syncCatalogIndex();
+    return updated;
+  }
+
+  function saveVideoDeconstruct(id, deconstructInput, opts = {}) {
+    const cur = getItemById(id);
+    if (!cur) return null;
+    const clean = normalizeDeconstruct(deconstructInput);
+    const now = new Date().toISOString();
+    const status = ['none', 'queued_next', 'queued_now', 'running', 'done'].includes(String(opts.status || ''))
+      ? String(opts.status)
+      : clean
+        ? 'done'
+        : cur.deconstruct_status || 'queued_now';
+    const nextNiche = opts.benchmark_niche !== undefined ? String(opts.benchmark_niche).trim().slice(0, 48) : cur.benchmark_niche;
+    const nextNote = opts.benchmark_note !== undefined ? String(opts.benchmark_note).trim().slice(0, 500) : cur.benchmark_note;
+    db.prepare(`
+      UPDATE videos
+      SET workspace_scope = 'benchmark',
+          creator_zone = 0,
+          deconstruct_status = ?,
+          deconstruct_json = ?,
+          benchmark_niche = ?,
+          benchmark_note = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      status,
+      clean ? JSON.stringify(clean) : (cur.deconstruct ? JSON.stringify(cur.deconstruct) : '{}'),
+      nextNiche,
+      nextNote,
+      now,
+      Number(id)
+    );
+    if (status === 'done') {
+      db.prepare(`
+        UPDATE compound_tasks
+        SET status = 'done', progress_text = '深度爆款拆解完成', result_summary = ?, updated_at = ?
+        WHERE (target_id = ? AND target_type = 'video') OR (video_key != '' AND video_key = ?)
+      `).run(clean?.hook_type ? `${clean.hook_type} · ${clean.hook_line || ''}`.slice(0, 120) : '已完成爆款拆解', now, Number(id), cur.video_key);
+    }
+    syncCatalogIndex();
+    return getItemById(id);
+  }
+
+  function listCompoundTasks(filters = {}) {
+    let rows = db.prepare('SELECT * FROM compound_tasks ORDER BY id DESC LIMIT 120').all();
+    if (filters.status && filters.status !== 'all') {
+      rows = rows.filter((r) => r.status === filters.status);
+    }
+    if (filters.mode && filters.mode !== 'all') {
+      rows = rows.filter((r) => r.mode === filters.mode);
+    }
+    return rows;
+  }
+
+  function enqueueCompoundTask(input = {}) {
+    const now = new Date().toISOString();
+    const targetType = ['creator', 'video', 'url'].includes(String(input.target_type || '')) ? String(input.target_type) : 'video';
+    const mode = input.mode === 'now' ? 'now' : 'next';
+    const targetId = Number(input.target_id || 0);
+    const videoKey = String(input.video_key || '').trim();
+    const platform = String(input.platform || 'douyin').trim().toLowerCase();
+    const title = String(input.title || '').trim().slice(0, 140);
+    const url = String(input.url || '').trim().slice(0, 500);
+    const author = String(input.author || '').trim().slice(0, 64);
+
+    // Avoid duplicate pending/running task for the exact same target
+    let existing = null;
+    if (targetId > 0) {
+      existing = db
+        .prepare("SELECT * FROM compound_tasks WHERE target_type = ? AND target_id = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1")
+        .get(targetType, targetId);
+    } else if (url) {
+      existing = db
+        .prepare("SELECT * FROM compound_tasks WHERE target_type = ? AND url = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1")
+        .get(targetType, url);
+    }
+
+    if (existing) {
+      db.prepare('UPDATE compound_tasks SET mode = ?, progress_text = ?, updated_at = ? WHERE id = ?').run(
+        mode,
+        mode === 'now' ? '已提升为立即拆解优先任务' : '已排入下次穿透一起拆解',
+        now,
+        existing.id
+      );
+      return db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(existing.id);
+    }
+
+    const info = db
+      .prepare(`
+        INSERT INTO compound_tasks (
+          target_type, target_id, video_key, platform, title, url, author,
+          mode, status, progress_text, result_summary, error_detail, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?)
+      `)
+      .run(
+        targetType,
+        targetId,
+        videoKey,
+        platform,
+        title,
+        url,
+        author,
+        mode,
+        mode === 'now' ? '准备立即一键拆解...' : '已排入下次穿透顺便拆解',
+        now,
+        now
+      );
+    return db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(Number(info.lastInsertRowid));
+  }
+
+  function updateCompoundTask(id, patch = {}) {
+    const cur = db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(Number(id));
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    const status = ['pending', 'running', 'done', 'failed'].includes(String(patch.status || '')) ? String(patch.status) : cur.status;
+    const mode = ['now', 'next'].includes(String(patch.mode || '')) ? String(patch.mode) : cur.mode;
+    db.prepare(`
+      UPDATE compound_tasks
+      SET mode = ?, status = ?, progress_text = ?, result_summary = ?, error_detail = ?, target_id = ?, video_key = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      mode,
+      status,
+      patch.progress_text !== undefined ? String(patch.progress_text).slice(0, 200) : cur.progress_text,
+      patch.result_summary !== undefined ? String(patch.result_summary).slice(0, 280) : cur.result_summary,
+      patch.error_detail !== undefined ? String(patch.error_detail).slice(0, 320) : cur.error_detail,
+      patch.target_id !== undefined ? Number(patch.target_id) : cur.target_id,
+      patch.video_key !== undefined ? String(patch.video_key) : cur.video_key,
+      now,
+      Number(id)
+    );
+    return db.prepare('SELECT * FROM compound_tasks WHERE id = ?').get(Number(id));
+  }
+
+  function deleteCompoundTask(id) {
+    return db.prepare('DELETE FROM compound_tasks WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  function getCreatorPersona() {
+    const saved = getSetting('creator_persona', {}) || {};
+    return {
+      account_name: String(saved.account_name || ''),
+      niche: String(saved.niche || ''),
+      audience: String(saved.audience || ''),
+      tone: String(saved.tone || ''),
+      signature_cta: String(saved.signature_cta || ''),
+      custom_rules: String(saved.custom_rules || ''),
+    };
+  }
+
+  function saveCreatorPersona(input = {}) {
+    const clean = {
+      account_name: String(input.account_name || '').trim().slice(0, 60),
+      niche: String(input.niche || '').trim().slice(0, 80),
+      audience: String(input.audience || '').trim().slice(0, 120),
+      tone: String(input.tone || '').trim().slice(0, 120),
+      signature_cta: String(input.signature_cta || '').trim().slice(0, 160),
+      custom_rules: String(input.custom_rules || '').trim().slice(0, 500),
+    };
+    return setSetting('creator_persona', clean);
+  }
+
+  function getCompoundStudioOverview(filters = {}) {
+    const creators = listFollowedCreators('benchmark');
+    const items = listItems({ ...filters, workspace_scope: 'benchmark', status: 'all' });
+    const allBenchItems = listItems({ workspace_scope: 'benchmark', status: 'all' });
+    const tasks = listCompoundTasks();
+
+    const hooksLibrary = [];
+    const commentTopicsPool = [];
+    for (const it of allBenchItems) {
+      if (it.deconstruct?.hook_line || it.deconstruct?.hook_type) {
+        hooksLibrary.push({
+          video_id: it.id,
+          title: it.title,
+          author: it.author,
+          platform: it.platform,
+          hook_type: it.deconstruct.hook_type || '强钩子',
+          hook_line: it.deconstruct.hook_line || it.tldr || it.title,
+          hook_why: it.deconstruct.hook_why || '',
+          digg_count: it.digg_count,
+          cover_url: it.cover_url,
+        });
+      }
+      if (Array.isArray(it.deconstruct?.comment_topics)) {
+        for (const topic of it.deconstruct.comment_topics) {
+          commentTopicsPool.push({
+            video_id: it.id,
+            video_title: it.title,
+            author: it.author,
+            platform: it.platform,
+            topic,
+          });
+        }
+      }
+    }
+
+    const hookTypeCounts = {};
+    for (const h of hooksLibrary) {
+      hookTypeCounts[h.hook_type] = (hookTypeCounts[h.hook_type] || 0) + 1;
+    }
+
+    return {
+      creators,
+      items,
+      tasks,
+      hooks_library: hooksLibrary,
+      hook_type_counts: hookTypeCounts,
+      comment_topics_pool: commentTopicsPool,
+      persona: getCreatorPersona(),
+      stats: {
+        creators_count: creators.length,
+        videos_count: allBenchItems.length,
+        deconstructed_count: allBenchItems.filter((x) => x.deconstruct_status === 'done').length,
+        queued_now_count: allBenchItems.filter((x) => x.deconstruct_status === 'queued_now' || x.deconstruct_status === 'running').length,
+        queued_next_count: allBenchItems.filter((x) => x.deconstruct_status === 'queued_next').length,
+        pending_tasks_count: tasks.filter((t) => t.status === 'pending' || t.status === 'running').length,
+      },
+    };
+  }
+
+  function markCreatorSynced(id, initialCompleted = true) {
+    const now = new Date().toISOString();
+    db.prepare('UPDATE followed_creators SET initial_completed = CASE WHEN ? = 1 THEN 1 ELSE initial_completed END, last_sync_at = ?, updated_at = ? WHERE id = ?')
+      .run(initialCompleted ? 1 : 0, now, now, Number(id));
+  }
+
+  function listCreatorZoneItems(filters = {}) {
+    const isCompact = filters.compact === true || filters.compact === '1' || filters.compact === 'true';
+    const creators = listFollowedCreators('follow');
+    const creatorId = Number(filters.creator_id || 0);
+    const targetCreators = creatorId > 0 ? creators.filter((c) => c.id === creatorId) : creators;
+    if (targetCreators.length === 0) {
+      return { creators, items: [], total: 0 };
+    }
+    const secSet = new Set(targetCreators.map((c) => c.sec_uid).filter(Boolean));
+    const nickSet = new Set(targetCreators.map((c) => c.nickname.toLowerCase()).filter(Boolean));
+
+    const all = db
+      .prepare(isCompact ? selectJoinedCompact : selectJoinedBase)
+      .all()
+      .map(hydrateRow)
+      .filter((v) => v.status !== 'trash' && !v.is_demo && v.workspace_scope !== 'benchmark');
+    const items = all.filter((v) =>
+      (v.author_sec_uid && secSet.has(v.author_sec_uid)) ||
+      (v.author && nickSet.has(v.author.toLowerCase()))
+    );
+
+    // 严格按「左边最新 -> 右边最老」时间轴倒序（published_at DESC, collected_at DESC, id DESC）
+    items.sort((a, b) => {
+      const da = a.published_at || a.collected_at || '';
+      const dbStr = b.published_at || b.collected_at || '';
+      return dbStr.localeCompare(da) || b.id - a.id;
+    });
+    if (isCompact) {
+      for (const it of items) {
+        it.transcript = '';
+        it.raw_text = '';
+        it.related = [];
+      }
+    }
+    return { creators, items, total: items.length };
+  }
+
+  return {
+    listFollowedCreators,
+    upsertFollowedCreator,
+    reconcileCreatorZoneFlags,
+    removeFollowedCreator,
+    setVideoWorkspaceScope,
+    saveVideoDeconstruct,
+    listCompoundTasks,
+    enqueueCompoundTask,
+    updateCompoundTask,
+    deleteCompoundTask,
+    getCreatorPersona,
+    saveCreatorPersona,
+    getCompoundStudioOverview,
+    markCreatorSynced,
+    listCreatorZoneItems,
+  };
+}

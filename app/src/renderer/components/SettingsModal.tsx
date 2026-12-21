@@ -52,6 +52,7 @@ import { Button } from './ui/button';
 import { VaultBackupAndRepairPanel } from './VaultBackupAndRepairPanel';
 import { AgentHelpPromptsCard } from './AgentHelpPromptsCard';
 import { EnvSetupWizardCard } from './EnvSetupWizardCard';
+import { AdapterUrlProbeCard } from './AdapterUrlProbeCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import type { ParticleRect } from './CinemaParticleField';
 
@@ -188,7 +189,7 @@ export function SettingsModal({
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('3.2.0');
+  const [appVersion, setAppVersion] = React.useState('3.3.0');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
@@ -234,13 +235,9 @@ export function SettingsModal({
   React.useEffect(() => {
     if (!open) return;
     setTab(defaultTab);
-    if (config) setPlatformDraft(config);
     void loadStyleMemory();
     void loadAdapters();
     void onRefreshStorage();
-    if (config?.storage?.max_limit_gb) {
-      setCustomLimitInput(String(config.storage.max_limit_gb));
-    }
     if (desktop?.getAppInfo) {
       desktop.getAppInfo().then((info) => {
         if (info?.version) setAppVersion(info.version);
@@ -255,7 +252,16 @@ export function SettingsModal({
     if (desktop?.getAutoLaunch) {
       desktop.getAutoLaunch().then((v) => setAutoLaunch(Boolean(v))).catch(() => {});
     }
-  }, [open, defaultTab, config, loadStyleMemory, loadAdapters, onRefreshStorage, desktop]);
+  }, [open, defaultTab, loadStyleMemory, loadAdapters, onRefreshStorage, desktop]);
+
+  // Keep draft inputs in sync when config updates WITHOUT jumping the user back to defaultTab!
+  React.useEffect(() => {
+    if (!open || !config) return;
+    setPlatformDraft(config);
+    if (config.storage?.max_limit_gb) {
+      setCustomLimitInput(String(config.storage.max_limit_gb));
+    }
+  }, [open, config]);
 
   const toggleDraftPlatform = (id: string) => {
     if (!platformDraft) return;
@@ -446,6 +452,8 @@ export function SettingsModal({
     );
   }, [integration?.mcp_server]);
 
+  const isBasicFx = fxMode === 'basic';
+
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <AnimatePresence>
@@ -456,16 +464,20 @@ export function SettingsModal({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[5px]"
+                transition={{ duration: isBasicFx ? 0.08 : 0.16 }}
+                className={cn(
+                  'fixed inset-0 z-50',
+                  isBasicFx ? 'bg-black/48' : 'bg-black/40 backdrop-blur-[5px]'
+                )}
               />
             </Dialog.Overlay>
             <Dialog.Content asChild aria-describedby={undefined}>
               <motion.div
                 ref={modalShellRef}
-                initial={{ opacity: 0, scale: 0.94, y: 16 }}
+                initial={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 16 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: 10 }}
-                transition={{ type: 'spring', stiffness: 400, damping: 24, mass: 0.8 }}
+                exit={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 10 }}
+                transition={isBasicFx ? { duration: 0.09 } : { type: 'spring', stiffness: 400, damping: 24, mass: 0.8 }}
                 className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(760px,94vw)] max-h-[86dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">
@@ -894,6 +906,21 @@ export function SettingsModal({
                                 </div>
                               );
                             })}
+
+                            {/* Single-URL 6-Platform Adapter Probe Card */}
+                            <div className="sm:col-span-2">
+                              <AdapterUrlProbeCard
+                                adapters={adapters}
+                                onTriggerLogin={(ad) => {
+                                  void handleSettingsAdapterAuth(
+                                    { stopPropagation: () => {} } as React.MouseEvent,
+                                    ad,
+                                    'login'
+                                  );
+                                }}
+                                onOpenEnvGuide={() => setTab('guide')}
+                              />
+                            </div>
 
                             {/* Add Custom Platform Card */}
                             <div className="p-3.5 rounded-[12px] border border-dashed border-[var(--cv-border-strong)] bg-[var(--cv-inset)]/60 flex flex-col justify-between gap-2.5 sm:col-span-2">

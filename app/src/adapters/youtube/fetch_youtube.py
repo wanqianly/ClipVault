@@ -646,9 +646,71 @@ def action_download(args):
                 pass
 
 
+def action_probe_url(args):
+    yt_cmd = find_yt_dlp()
+    if not yt_cmd:
+        emit({"ok": False, "status": "dependency_missing", "reason": "本机未安装 yt-dlp，请前往设置页「环境自检」一键安装"})
+        return
+    url = str(args.url or "").strip()
+    vid = extract_video_id(url)
+    if not vid:
+        emit({"ok": False, "status": "invalid_url", "reason": f"无法识别 YouTube 视频 ID：{url}"})
+        return
+    tmp_cookie = None
+    cookies = load_cookies_json(args.auth_file)
+    if cookies:
+        tf = tempfile.NamedTemporaryFile(prefix="cv_yt_probe_", suffix=".txt", delete=False)
+        tf.close()
+        write_netscape_cookies(cookies, tf.name)
+        tmp_cookie = tf.name
+    try:
+        watch_url = f"https://www.youtube.com/watch?v={vid}"
+        cmd = list(yt_cmd) + ["--dump-single-json", "--skip-download", "--no-playlist", "--no-warnings"]
+        if tmp_cookie:
+            cmd += ["--cookies", tmp_cookie]
+        cmd.append(watch_url)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            err_txt = (proc.stderr or proc.stdout or "yt-dlp 探测失败").strip()[:260]
+            status = "auth_expired" if ("sign in" in err_txt.lower() or "cookies" in err_txt.lower()) else "video_unavailable"
+            emit({"ok": False, "status": status, "reason": err_txt})
+            return
+        info = json.loads(proc.stdout)
+        subs = info.get("subtitles") or {}
+        autos = info.get("automatic_captions") or {}
+        has_sub = any(k.startswith(("zh", "en")) for k in list(subs.keys()) + list(autos.keys()))
+        chapters = info.get("chapters") or []
+        formats = info.get("formats") or []
+        emit({
+            "ok": True,
+            "platform": "youtube",
+            "status": "ok",
+            "video_id": vid,
+            "title": str(info.get("title") or "")[:120],
+            "author": str(info.get("channel") or info.get("uploader") or ""),
+            "duration_sec": int(info.get("duration") or 0),
+            "cover_url": str(info.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+            "media_kind": "video",
+            "has_stream": len(formats) > 0,
+            "has_official_subtitle": has_sub,
+            "chapter_count": len(chapters),
+            "comments_available": True,
+        })
+    except subprocess.TimeoutExpired:
+        emit({"ok": False, "status": "timeout", "reason": "YouTube 元数据探测超时（请确认网络连通）"})
+    except Exception as e:
+        emit({"ok": False, "status": "probe_error", "reason": f"YouTube 探测异常: {e}"})
+    finally:
+        if tmp_cookie:
+            try:
+                os.unlink(tmp_cookie)
+            except Exception:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--action", required=True, choices=["check-auth", "login", "catalog", "creator-catalog", "resolve-creator", "download"])
+    parser.add_argument("--action", required=True, choices=["check-auth", "login", "catalog", "creator-catalog", "resolve-creator", "download", "probe-url"])
     parser.add_argument("--auth-file", default="")
     parser.add_argument("--scopes", default="favorite")
     parser.add_argument("--max-items", type=int, default=40)
@@ -671,6 +733,8 @@ def main():
         action_resolve_creator(args)
     elif args.action == "download":
         action_download(args)
+    elif args.action == "probe-url":
+        action_probe_url(args)
 
 
 if __name__ == "__main__":

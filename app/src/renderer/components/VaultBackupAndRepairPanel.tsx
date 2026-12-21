@@ -30,6 +30,7 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
   const [exporting, setExporting] = React.useState(false);
   const [restoringTarget, setRestoringTarget] = React.useState<string | null>(null);
   const [confirmRestoreFilename, setConfirmRestoreFilename] = React.useState<string | null>(null);
+  const [pendingUploadFile, setPendingUploadFile] = React.useState<File | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const [repair, setRepair] = React.useState<RepairSummary | null>(null);
@@ -92,7 +93,7 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
     }
   };
 
-  const handleRestoreUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleRestoreUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -100,6 +101,13 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
       toast.error('请选择 ClipVault 导出的 .zip 备份包');
       return;
     }
+    setPendingUploadFile(file);
+  };
+
+  const executeRestoreUploadFile = async () => {
+    const file = pendingUploadFile;
+    if (!file) return;
+    setPendingUploadFile(null);
     setRestoringTarget(file.name);
     try {
       await api.restoreVaultBackup({ file });
@@ -119,6 +127,7 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
       return;
     }
     const timer = window.setInterval(async () => {
+      if (document.hidden) return;
       try {
         const live = await api.getSyncLiveStatus();
         if (live.progress?.active && live.progress.stage) {
@@ -218,6 +227,22 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
           />
           <span>同时打包本地视频缓存（默认不勾选：核心知识与沉淀池仅几 MB 秒出包；勾选后体积较大）</span>
         </label>
+
+        {pendingUploadFile && (
+          <div className="px-3 py-2.5 rounded-[10px] border border-amber-500/45 bg-amber-500/10 flex items-center justify-between gap-2 flex-wrap text-[11.5px]">
+            <span className="text-[var(--cv-ink)] truncate">
+              确认使用 <strong>{pendingUploadFile.name}</strong> 覆盖还原？（还原前会自动保留回滚点）
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="sm" variant="primary" disabled={Boolean(restoringTarget)} onClick={() => void executeRestoreUploadFile()} className="h-7 px-2.5 text-[11px]">
+                确认覆盖还原
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setPendingUploadFile(null)} className="h-7 px-2 text-[11px]">
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
 
         {backups.length > 0 && (
           <div className="rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] divide-y divide-[var(--cv-border)] max-h-[150px] overflow-y-auto cv-scroller">

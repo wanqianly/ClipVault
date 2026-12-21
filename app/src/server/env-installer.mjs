@@ -7,6 +7,10 @@ export const ALLOWED_ENV_ACTIONS = ['pip_deps', 'whisper_model', 'playwright_bro
 const ALLOWED_WHISPER_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3-turbo'];
 
 const MAX_LOG_LINES = 150;
+const SUBPROCESS_TIMEOUT_MS = 12 * 60 * 1000;
+
+let activeChild = null;
+let cancelRequested = false;
 
 const ACTION_LABELS = {
   pip_deps: '安装 Python 穿透依赖与 yt-dlp',
@@ -59,7 +63,16 @@ export function getInstallStatus() {
 
 function runSubprocess(bin, args, envPatch = {}) {
   return new Promise((resolve) => {
+    let settled = false;
+    let timeoutId = null;
     let child;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (activeChild === child) activeChild = null;
+      resolve(res);
+    };
     try {
       child = spawn(bin, args, {
         windowsHide: true,
@@ -71,19 +84,38 @@ function runSubprocess(bin, args, envPatch = {}) {
           ...envPatch,
         },
       });
+      activeChild = child;
     } catch (err) {
       pushLog(`[错误] 启动失败: ${err?.message || err}`);
-      resolve({ code: -1, error: String(err?.message || err) });
+      finish({ code: -1, error: String(err?.message || err) });
       return;
     }
+    timeoutId = setTimeout(() => {
+      pushLog('[错误] 子进程执行超时（12 分钟），已自动中止');
+      try { child.kill(); } catch {}
+      finish({ code: -1, error: 'timeout' });
+    }, SUBPROCESS_TIMEOUT_MS);
+    timeoutId.unref?.();
     child.stdout?.on('data', (d) => pushLog(d.toString('utf8')));
     child.stderr?.on('data', (d) => pushLog(d.toString('utf8')));
     child.on('error', (err) => {
       pushLog(`[错误] 进程异常: ${err?.message || err}`);
-      resolve({ code: -1, error: String(err?.message || err) });
+      finish({ code: -1, error: String(err?.message || err) });
     });
-    child.on('close', (code) => resolve({ code: code ?? -1 }));
+    child.on('close', (code) => finish({ code: code ?? -1 }));
   });
+}
+
+export function cancelInstallJob() {
+  if (!state.running) {
+    return { ok: true, cancelled: false, ...getInstallStatus() };
+  }
+  cancelRequested = true;
+  pushLog('[ClipVault] 收到取消请求，正在中止当前安装任务...');
+  if (activeChild) {
+    try { activeChild.kill(); } catch {}
+  }
+  return { ok: true, cancelled: true, ...getInstallStatus() };
 }
 
 export function startInstallJob({
@@ -102,6 +134,7 @@ export function startInstallJob({
 
   const safeModel = ALLOWED_WHISPER_MODELS.includes(whisperModel) ? whisperModel : 'small';
   const mirrorOn = useMirror !== false;
+  cancelRequested = false;
 
   state = {
     running: true,
@@ -199,15 +232,19 @@ export function startInstallJob({
       finalCode = -1;
     } finally {
       clearInterval(timer);
+      const wasCancelled = cancelRequested;
+      cancelRequested = false;
+      activeChild = null;
+      const finalSummary = wasCancelled ? '任务已手动取消' : summaryText;
       state = {
         ...state,
         running: false,
-        job_ok: finalCode === 0,
+        job_ok: wasCancelled ? false : finalCode === 0,
         exit_code: finalCode,
-        progress_pct: finalCode === 0 ? 100 : state.progress_pct,
+        progress_pct: !wasCancelled && finalCode === 0 ? 100 : state.progress_pct,
         finished_at: new Date().toISOString(),
-        summary: summaryText,
-        logs: [...state.logs, `[ClipVault] 任务结束（exit=${finalCode}）：${summaryText}`].slice(-MAX_LOG_LINES),
+        summary: finalSummary,
+        logs: [...state.logs, `[ClipVault] 任务结束（exit=${finalCode}）：${finalSummary}`].slice(-MAX_LOG_LINES),
       };
       notify();
     }

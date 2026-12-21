@@ -587,6 +587,64 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
         emit({"ok": False, "status": "download_error", "reason": f"B站下载异常: {e}"})
 
 
+def action_probe_url(auth_file: str, url: str):
+    cookie = load_cookie_header(auth_file)
+    target = str(url or "").strip()
+    bvid = extract_bvid(target)
+    if not bvid and "b23.tv" in target.lower():
+        try:
+            req = urllib.request.Request(target, headers={"User-Agent": MODERN_UA}, method="GET")
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                bvid = extract_bvid(resp.geturl())
+        except Exception:
+            pass
+    if not bvid:
+        emit({"ok": False, "status": "invalid_url", "reason": "未能识别有效 B 站 BV 号（支持 bilibili.com/video/BV... 或 b23.tv 短链）"})
+        return
+    try:
+        nav = get_nav_and_wbi(cookie)
+        view_res = http_get_json(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", cookie)
+        vdata = view_res.get("data") or {}
+        if not vdata.get("cid"):
+            emit({"ok": False, "status": "video_unavailable", "reason": view_res.get("message") or "B站视频不可用或已下架"})
+            return
+        cid = int(vdata.get("cid"))
+        has_stream = False
+        has_sub = False
+        try:
+            qs = sign_wbi({"bvid": bvid, "cid": cid, "qn": 64, "fnval": 16, "fourk": 0}, nav["mixin_key"])
+            play_res = http_get_json(f"https://api.bilibili.com/x/player/wbi/playurl?{qs}", cookie)
+            pdata = play_res.get("data") or {}
+            dash = pdata.get("dash") or {}
+            has_stream = bool((dash.get("video") or []) or (pdata.get("durl") or []))
+        except Exception:
+            pass
+        try:
+            qs2 = sign_wbi({"bvid": bvid, "cid": cid}, nav["mixin_key"])
+            pinfo = http_get_json(f"https://api.bilibili.com/x/player/wbi/v2?{qs2}", cookie)
+            subs = ((pinfo.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+            has_sub = len(subs) > 0
+        except Exception:
+            pass
+        owner = vdata.get("owner") or {}
+        emit({
+            "ok": True,
+            "platform": "bilibili",
+            "status": "ok",
+            "video_id": bvid,
+            "title": str(vdata.get("title") or "")[:120],
+            "author": str(owner.get("name") or ""),
+            "duration_sec": int(vdata.get("duration") or 0),
+            "cover_url": str(vdata.get("pic") or ""),
+            "media_kind": "video",
+            "has_stream": has_stream,
+            "has_official_subtitle": has_sub,
+            "comments_available": True,
+        })
+    except Exception as e:
+        emit({"ok": False, "status": "probe_error", "reason": f"B站探测异常: {e}"})
+
+
 def main():
     ap = argparse.ArgumentParser(description="ClipVault Bilibili Specialized Adapter")
     ap.add_argument("--action", required=True)
@@ -615,6 +673,8 @@ def main():
         action_creator_catalog(args.auth_file, args.sec_uid, args.creator_url, args.max_items)
     elif args.action == "download":
         action_download(args.auth_file, args.video_id, args.url, args.out, args.out_meta, args.no_comments)
+    elif args.action == "probe-url":
+        action_probe_url(args.auth_file, args.url)
     else:
         emit({"ok": False, "error": f"不支持的 action: {args.action}"})
 

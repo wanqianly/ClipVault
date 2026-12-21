@@ -720,6 +720,8 @@ interface WebGLContextBundle {
   gl: WebGL2RenderingContext;
   program: WebGLProgram;
   vao: WebGLVertexArrayObject;
+  uvBuf: WebGLBuffer;
+  randBuf: WebGLBuffer;
   texture: WebGLTexture;
   vertexCount: number;
   cols: number;
@@ -818,6 +820,7 @@ function initWebGLBundle(canvas: HTMLCanvasElement): WebGLContextBundle | null {
 
   const uvLoc = gl.getAttribLocation(program, 'a_uv');
   const uvBuf = gl.createBuffer();
+  if (!uvBuf) return null;
   gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
   gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
   gl.enableVertexAttribArray(uvLoc);
@@ -825,6 +828,7 @@ function initWebGLBundle(canvas: HTMLCanvasElement): WebGLContextBundle | null {
 
   const randLoc = gl.getAttribLocation(program, 'a_rand');
   const randBuf = gl.createBuffer();
+  if (!randBuf) return null;
   gl.bindBuffer(gl.ARRAY_BUFFER, randBuf);
   gl.bufferData(gl.ARRAY_BUFFER, rands, gl.STATIC_DRAW);
   gl.enableVertexAttribArray(randLoc);
@@ -847,6 +851,8 @@ function initWebGLBundle(canvas: HTMLCanvasElement): WebGLContextBundle | null {
     gl,
     program,
     vao,
+    uvBuf,
+    randBuf,
     texture,
     vertexCount,
     cols,
@@ -931,6 +937,13 @@ export const CinemaParticleField = React.memo(
       const b = bundleRef.current;
       if (b) {
         try {
+          if (!b.gl.isContextLost()) {
+            b.gl.deleteBuffer(b.uvBuf);
+            b.gl.deleteBuffer(b.randBuf);
+            b.gl.deleteTexture(b.texture);
+            b.gl.deleteVertexArray(b.vao);
+            b.gl.deleteProgram(b.program);
+          }
           b.gl.getExtension('WEBGL_lose_context')?.loseContext();
         } catch {}
         bundleRef.current = null;
@@ -938,6 +951,14 @@ export const CinemaParticleField = React.memo(
     }, []);
 
     const parkCanvasIdle = React.useCallback(() => {
+      const b = bundleRef.current;
+      if (b && !b.gl.isContextLost()) {
+        try {
+          // Shrink large screenshot texture back to 1x1 to immediately release VRAM while idle
+          b.gl.bindTexture(b.gl.TEXTURE_2D, b.texture);
+          b.gl.texImage2D(b.gl.TEXTURE_2D, 0, b.gl.RGBA, 1, 1, 0, b.gl.RGBA, b.gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+        } catch {}
+      }
       const c = canvasRef.current;
       if (c) {
         c.dataset.cinemaParticles = 'idle';
@@ -1066,8 +1087,18 @@ export const CinemaParticleField = React.memo(
 
         let swapRB = false;
         const raw = opts.rawBitmap;
-        if (raw && raw.width > 0 && raw.height > 0 && raw.bgra && raw.bgra.byteLength === raw.width * raw.height * 4) {
+        const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+        if (
+          raw &&
+          raw.width > 0 &&
+          raw.height > 0 &&
+          raw.width <= maxTexSize &&
+          raw.height <= maxTexSize &&
+          raw.bgra &&
+          raw.bgra.byteLength === raw.width * raw.height * 4
+        ) {
           // Electron native compositor capture: direct BGRA upload with 0ms CPU copy!
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, raw.width, raw.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, raw.bgra);
           swapRB = true;
         } else {
@@ -1082,6 +1113,7 @@ export const CinemaParticleField = React.memo(
             img.crossOrigin = 'anonymous';
             img.onload = () => {
               if (token !== coverLoadTokenRef.current) return;
+              if (opts.domShell && !opts.domShell.isConnected) return;
               const b = bundleRef.current;
               const snap = snapCanvasRef.current;
               const sim = simRef.current;
@@ -1125,7 +1157,13 @@ export const CinemaParticleField = React.memo(
             return;
           }
 
-          const progress = (now - curSim.born) / curSim.duration;
+          if (document.hidden) {
+            if (curSim.revealEl) clearRevealMask(curSim.revealEl);
+            stopLoop(false);
+            return;
+          }
+
+          const progress = Math.max(0, (now - curSim.born) / curSim.duration);
           if (progress >= 1) {
             if (curSim.revealEl) clearRevealMask(curSim.revealEl);
             stopLoop(false);

@@ -1,0 +1,268 @@
+export const DEFAULT_CONFIG = {
+  platforms: ['douyin'],
+  scopes: ['favorite'], // favorite | like (默认仅收藏，避免随手赞广告污染，可在穿透策略或首次对话一键改为喜爱/都要)
+  scope_confirmed: false, // 首次接入前由 Agent 与主人确认平台与收藏/喜爱范围后置为 true
+  initial_top_n: 15,
+  incremental_only_after_init: true,
+  initial_completed: false,
+  schedule: {
+    enabled: true,
+    time: '23:00',
+    catch_up_on_boot: true,
+  },
+  penetration: {
+    max_keyframes: 0, // 0 = 按视频时长自动自适应（3~15帧）；也可设固定值 4/6/8/12/16
+    contact_sheet: true,
+    keep_raw_video: false,
+    prefer_keyframe_cover: true,
+    whisper_model: 'small',
+  },
+  storage: {
+    video_cache_enabled: true, // 默认开启：新穿透视频自动视觉无损精压缓存本地
+    video_codec_preset: 'h264_balanced', // h264_balanced (方案A默认) | hevc_compact | off
+    max_limit_gb: 10, // 总空间上限（软件+视频+知识库），默认 10G，可在设置中调整
+    warn_thresholds_gb: [1, 3, 5, 8], // 分级提醒阈值（GB）
+    auto_prune: true, // 达到上限时自动清理最久未看且非标星/非重点博主的旧视频缓存
+  },
+};
+
+export function initDatabaseSchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS videos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      video_key TEXT UNIQUE NOT NULL,
+      platform TEXT DEFAULT 'douyin',
+      title TEXT NOT NULL,
+      url TEXT DEFAULT '',
+      author TEXT DEFAULT '',
+      published_at TEXT DEFAULT '',
+      collected_at TEXT NOT NULL,
+      duration TEXT DEFAULT '',
+      cover_url TEXT DEFAULT '',
+      local_video_path TEXT DEFAULT '',
+      source_list TEXT DEFAULT '收藏',
+      digg_count INTEGER DEFAULT 0,
+      comment_count INTEGER DEFAULT 0,
+      category TEXT DEFAULT '未分类',
+      content_type TEXT DEFAULT '观点金句',
+      tags_json TEXT DEFAULT '[]',
+      rating INTEGER DEFAULT 0,
+      ad_flag TEXT DEFAULT '无',
+      penetration_level TEXT DEFAULT 'L1',
+      penetration_note TEXT DEFAULT '',
+      value_score INTEGER DEFAULT 0,
+      keyframes_json TEXT DEFAULT '[]',
+      contact_sheet_path TEXT DEFAULT '',
+      tldr TEXT DEFAULT '',
+      key_points_json TEXT DEFAULT '[]',
+      steps_json TEXT DEFAULT '[]',
+      resources_json TEXT DEFAULT '[]',
+      pitfalls TEXT DEFAULT '',
+      plain_explainer TEXT DEFAULT '',
+      extra_notes TEXT DEFAULT '',
+      transcript TEXT DEFAULT '',
+      raw_text TEXT DEFAULT '',
+      user_edited INTEGER DEFAULT 0,
+      is_demo INTEGER DEFAULT 0,
+      source TEXT DEFAULT 'agent',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_state (
+      video_key TEXT PRIMARY KEY,
+      status TEXT DEFAULT 'inbox',
+      starred INTEGER DEFAULT 0,
+      checklist_done_json TEXT DEFAULT '[]',
+      user_notes TEXT DEFAULT '',
+      custom_category TEXT DEFAULT '',
+      custom_tags_json TEXT DEFAULT '[]',
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (video_key) REFERENCES videos(video_key) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS import_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source TEXT NOT NULL,
+      platform TEXT DEFAULT 'douyin',
+      total_parsed INTEGER DEFAULT 0,
+      inserted_count INTEGER DEFAULT 0,
+      updated_count INTEGER DEFAULT 0,
+      skipped_count INTEGER DEFAULT 0,
+      summary TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS platform_accounts (
+      platform TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      connected INTEGER DEFAULT 0,
+      account_label TEXT DEFAULT '',
+      schedule_cron TEXT DEFAULT '0 23 * * *',
+      schedule_enabled INTEGER DEFAULT 0,
+      last_sync_at TEXT DEFAULT '',
+      last_sync_status TEXT DEFAULT 'idle',
+      last_sync_message TEXT DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS penetration_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mode TEXT NOT NULL,
+      platforms_json TEXT DEFAULT '["douyin"]',
+      scopes_json TEXT DEFAULT '["favorite","like"]',
+      status TEXT DEFAULT 'success',
+      scanned_count INTEGER DEFAULT 0,
+      target_count INTEGER DEFAULT 0,
+      success_count INTEGER DEFAULT 0,
+      failed_count INTEGER DEFAULT 0,
+      skipped_count INTEGER DEFAULT 0,
+      l4_count INTEGER DEFAULT 0,
+      l3_count INTEGER DEFAULT 0,
+      l2_count INTEGER DEFAULT 0,
+      l1_count INTEGER DEFAULT 0,
+      duration_sec INTEGER DEFAULT 0,
+      summary TEXT DEFAULT '',
+      error_detail TEXT DEFAULT '',
+      is_demo INTEGER DEFAULT 0,
+      started_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cold_archive (
+      video_key TEXT PRIMARY KEY,
+      platform TEXT NOT NULL,
+      video_id TEXT DEFAULT '',
+      title TEXT DEFAULT '',
+      author TEXT DEFAULT '',
+      url TEXT DEFAULT '',
+      source_list TEXT DEFAULT '收藏',
+      digg_count INTEGER DEFAULT 0,
+      comment_count INTEGER DEFAULT 0,
+      value_score INTEGER DEFAULT 0,
+      published_at TEXT DEFAULT '',
+      seen_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS followed_creators (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      platform TEXT NOT NULL DEFAULT 'douyin',
+      sec_uid TEXT DEFAULT '',
+      nickname TEXT NOT NULL,
+      avatar_url TEXT DEFAULT '',
+      profile_url TEXT DEFAULT '',
+      signature TEXT DEFAULT '',
+      follower_count INTEGER DEFAULT 0,
+      initial_top_n INTEGER DEFAULT 15,
+      history_days INTEGER DEFAULT 365,
+      recent_hours INTEGER DEFAULT 48,
+      initial_completed INTEGER DEFAULT 0,
+      last_sync_at TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS compound_tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      target_type TEXT NOT NULL,
+      target_id INTEGER DEFAULT 0,
+      video_key TEXT DEFAULT '',
+      platform TEXT DEFAULT 'douyin',
+      title TEXT DEFAULT '',
+      url TEXT DEFAULT '',
+      author TEXT DEFAULT '',
+      mode TEXT NOT NULL DEFAULT 'next',
+      status TEXT NOT NULL DEFAULT 'pending',
+      progress_text TEXT DEFAULT '',
+      result_summary TEXT DEFAULT '',
+      error_detail TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS distilled_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT DEFAULT '',
+      content_md TEXT DEFAULT '',
+      category TEXT DEFAULT '知识沉淀',
+      tags_json TEXT DEFAULT '[]',
+      maturity TEXT DEFAULT 'distilled',
+      pinned INTEGER DEFAULT 0,
+      source_videos_json TEXT DEFAULT '[]',
+      saved_frames_json TEXT DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_videos_platform ON videos(platform);
+    CREATE INDEX IF NOT EXISTS idx_videos_collected ON videos(collected_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category);
+    CREATE INDEX IF NOT EXISTS idx_user_state_status ON user_state(status);
+    CREATE INDEX IF NOT EXISTS idx_cold_archive_platform ON cold_archive(platform);
+    CREATE INDEX IF NOT EXISTS idx_creators_platform_nick ON followed_creators(platform, nickname);
+    CREATE INDEX IF NOT EXISTS idx_compound_tasks_status ON compound_tasks(status, mode);
+    CREATE INDEX IF NOT EXISTS idx_distilled_notes_updated ON distilled_notes(pinned DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_distilled_notes_category ON distilled_notes(category);
+  `);
+
+  // Safe migrations for existing ClipVault DBs
+  const cols = new Set(db.prepare('PRAGMA table_info(videos)').all().map((c) => c.name));
+  const migrations = [
+    ['penetration_level', "TEXT DEFAULT 'L1'"],
+    ['penetration_note', "TEXT DEFAULT ''"],
+    ['value_score', 'INTEGER DEFAULT 0'],
+    ['keyframes_json', "TEXT DEFAULT '[]'"],
+    ['contact_sheet_path', "TEXT DEFAULT ''"],
+    ['pitfalls', "TEXT DEFAULT ''"],
+    ['plain_explainer', "TEXT DEFAULT ''"],
+    ['user_edited', 'INTEGER DEFAULT 0'],
+    ['local_video_path', "TEXT DEFAULT ''"],
+    ['author_sec_uid', "TEXT DEFAULT ''"],
+    ['author_avatar', "TEXT DEFAULT ''"],
+    ['comments_json', "TEXT DEFAULT '[]'"],
+    ['comment_highlights', "TEXT DEFAULT ''"],
+    ['creator_zone', 'INTEGER DEFAULT 0'],
+    ['workspace_scope', "TEXT DEFAULT 'vault'"],
+    ['deconstruct_status', "TEXT DEFAULT 'none'"],
+    ['deconstruct_json', "TEXT DEFAULT '{}'"],
+    ['benchmark_note', "TEXT DEFAULT ''"],
+    ['benchmark_niche', "TEXT DEFAULT ''"],
+    ['comments_checked_at', "TEXT DEFAULT ''"],
+  ];
+  for (const [col, def] of migrations) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_videos_workspace_scope ON videos(workspace_scope);');
+
+  const creatorCols = new Set(db.prepare('PRAGMA table_info(followed_creators)').all().map((c) => c.name));
+  const creatorMigrations = [
+    ['history_days', 'INTEGER DEFAULT 365'],
+    ['role', "TEXT DEFAULT 'follow'"],
+    ['niche', "TEXT DEFAULT ''"],
+    ['benchmark_schedule', "TEXT DEFAULT 'next'"],
+    ['benchmark_note', "TEXT DEFAULT ''"],
+  ];
+  for (const [col, def] of creatorMigrations) {
+    if (!creatorCols.has(col)) db.exec(`ALTER TABLE followed_creators ADD COLUMN ${col} ${def};`);
+  }
+
+  const nowInit = new Date().toISOString();
+  const seedPlat = db.prepare(`
+    INSERT OR IGNORE INTO platform_accounts (platform, display_name, connected, account_label, schedule_cron, schedule_enabled, updated_at)
+    VALUES (?, ?, 0, '', '0 23 * * *', 0, ?)
+  `);
+  seedPlat.run('douyin', '抖音', nowInit);
+  seedPlat.run('channels', '微信视频号', nowInit);
+  seedPlat.run('bilibili', '哔哩哔哩 B站', nowInit);
+  seedPlat.run('xiaohongshu', '小红书', nowInit);
+  seedPlat.run('kuaishou', '快手', nowInit);
+  seedPlat.run('youtube', 'YouTube 油管', nowInit);
+}

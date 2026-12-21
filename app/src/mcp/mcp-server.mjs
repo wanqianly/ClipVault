@@ -27,9 +27,9 @@ const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json
 const APP_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '3.2.3');
+    return String(pkg.version || '3.3.0');
   } catch {
-    return '3.2.3';
+    return '3.3.0';
   }
 })();
 

@@ -118,7 +118,10 @@ export function DistilleryView({
 
   const detailPaneRef = React.useRef<HTMLDivElement | null>(null);
 
+  const fetchSeqRef = React.useRef(0);
+
   const fetchNotes = React.useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     try {
       const res = await api.listDistilledNotes({
@@ -126,6 +129,7 @@ export function DistilleryView({
         maturity: maturityFilter,
         category: categoryFilter,
       });
+      if (seq !== fetchSeqRef.current) return;
       setNotes(res.notes || []);
       setStats(res.stats || null);
       setSelectedId((cur) => {
@@ -134,15 +138,20 @@ export function DistilleryView({
         return res.notes[0]?.id ?? null;
       });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载个人沉淀池失败');
+      if (seq === fetchSeqRef.current) {
+        toast.error(err instanceof Error ? err.message : '加载个人沉淀池失败');
+      }
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) setLoading(false);
     }
   }, [query, maturityFilter, categoryFilter, initialNoteId]);
 
   React.useEffect(() => {
-    void fetchNotes();
-  }, [fetchNotes]);
+    const t = window.setTimeout(() => {
+      void fetchNotes();
+    }, query ? 180 : 0);
+    return () => window.clearTimeout(t);
+  }, [fetchNotes, query]);
 
   const selectedNote = React.useMemo(
     () => notes.find((n) => n.id === selectedId) || null,
@@ -256,12 +265,41 @@ export function DistilleryView({
     }
   };
 
+  const [confirmDiscardAction, setConfirmDiscardAction] = React.useState<null | { label: string; run: () => void }>(null);
+
+  const isDraftDirty = React.useMemo(() => {
+    if (!editing) return false;
+    if (creatingNew) {
+      return Boolean(draftTitle.trim() || draftSummary.trim() || draftContent.trim() || draftTags.length > 0);
+    }
+    if (!selectedNote) return false;
+    return (
+      draftTitle !== selectedNote.title ||
+      draftSummary !== selectedNote.summary ||
+      draftCategory !== (selectedNote.category || '知识沉淀') ||
+      draftMaturity !== (selectedNote.maturity || 'distilled') ||
+      draftContent !== (selectedNote.content_md || '') ||
+      draftTags.join('|') !== (selectedNote.tags || []).join('|')
+    );
+  }, [editing, creatingNew, selectedNote, draftTitle, draftSummary, draftCategory, draftMaturity, draftContent, draftTags]);
+
+  const guardUnsaved = (label: string, run: () => void) => {
+    if (isDraftDirty) {
+      setConfirmDiscardAction({ label, run });
+      return;
+    }
+    run();
+  };
+
   const handleTogglePin = async (note: DistilledNote) => {
     try {
       await api.updateDistilledNote(note.id, { pinned: !note.pinned });
       await fetchNotes();
+      await onNotesChanged();
       toast.success(note.pinned ? '已取消置顶' : '已置顶到沉淀池顶部');
-    } catch {}
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '置顶状态更新失败');
+    }
   };
 
   const handleOpenAiEditingHub = (note?: DistilledNote | null) => {
@@ -310,7 +348,7 @@ export function DistilleryView({
       {/* Top Bar */}
       <header className="h-[60px] px-5 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <Button size="sm" variant="subtle" onClick={onExit} className="shrink-0">
+          <Button size="sm" variant="subtle" onClick={() => guardUnsaved('返回主库', onExit)} className="shrink-0">
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>返回主库</span>
           </Button>
@@ -352,7 +390,7 @@ export function DistilleryView({
               <span className="hidden md:inline">本地 MD 目录</span>
             </Button>
           )}
-          <Button size="sm" variant="primary" onClick={startNewNote}>
+          <Button size="sm" variant="primary" onClick={() => guardUnsaved('新建独立沉淀', startNewNote)}>
             <Plus className="w-3.5 h-3.5" />
             <span>新建独立沉淀</span>
           </Button>
@@ -440,7 +478,7 @@ export function DistilleryView({
               <p className="m-0 text-[12px] text-[var(--cv-ink-2)] leading-relaxed">
                 在任意视频双栏播放页点顶栏 <strong>「✦ 沉淀笔记」</strong>，左侧会自动变成精密堆叠（看视频+口播两不误），右侧就能直接写下属于你的长期精华。
               </p>
-              <Button size="sm" variant="primary" onClick={startNewNote}>
+              <Button size="sm" variant="primary" onClick={() => guardUnsaved('新建独立沉淀', startNewNote)}>
                 <Plus className="w-3.5 h-3.5" />
                 <span>现在写第一篇沉淀</span>
               </Button>
@@ -453,11 +491,13 @@ export function DistilleryView({
                 <button
                   key={n.id}
                   type="button"
-                  onClick={() => {
-                    setCreatingNew(false);
-                    setEditing(false);
-                    setSelectedId(n.id);
-                  }}
+                  onClick={() =>
+                    guardUnsaved('切换沉淀笔记', () => {
+                      setCreatingNew(false);
+                      setEditing(false);
+                      setSelectedId(n.id);
+                    })
+                  }
                   className={cn(
                     'w-full text-left p-3 rounded-[13px] border transition-all cursor-pointer space-y-1.5',
                     active
@@ -888,6 +928,20 @@ export function DistilleryView({
       </div>
 
       {/* Confirmation Dialogs */}
+      <ConfirmDialog
+        open={Boolean(confirmDiscardAction)}
+        tone="warning"
+        title={`放弃未保存的改动并${confirmDiscardAction?.label || '离开'}？`}
+        description="当前个人沉淀笔记有尚未确认保存的修改，继续操作将会丢失本次未保存内容。"
+        confirmLabel="放弃并继续"
+        onCancel={() => setConfirmDiscardAction(null)}
+        onConfirm={() => {
+          const action = confirmDiscardAction;
+          setConfirmDiscardAction(null);
+          action?.run();
+        }}
+      />
+
       <ConfirmDialog
         open={confirmSaveOpen}
         tone="primary"

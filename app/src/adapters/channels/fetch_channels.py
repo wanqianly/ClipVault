@@ -309,6 +309,61 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
     )
 
 
+def action_probe_url(auth_file: str, url: str):
+    inbox = resolve_inbox_dir(auth_file)
+    has_ffprobe = bool(shutil.which("ffprobe"))
+    inbox_writable = False
+    video_count = 0
+    try:
+        inbox.mkdir(parents=True, exist_ok=True)
+        probe_tmp = inbox / ".probe_write_test"
+        probe_tmp.write_text("ok", encoding="utf-8")
+        probe_tmp.unlink()
+        inbox_writable = True
+        video_count = sum(1 for fp in inbox.iterdir() if fp.is_file() and fp.suffix.lower() in VIDEO_EXTS)
+    except Exception:
+        inbox_writable = False
+
+    target = str(url or "").strip()
+    if target and os.path.exists(target) and os.path.isfile(target):
+        p = Path(target)
+        dur = probe_duration_sec(p)
+        emit({
+            "ok": True,
+            "platform": "channels",
+            "status": "ok",
+            "video_id": sha1_file_short(p),
+            "title": p.stem[:100],
+            "author": "本地视频号 MP4",
+            "duration_sec": int(round(dur or 0)),
+            "media_kind": "video",
+            "has_stream": True,
+            "has_official_subtitle": False,
+            "comments_available": False,
+            "reason": f"本地文件就绪（ffprobe: {'可用' if has_ffprobe else '缺失'}，收件箱待处理 {video_count} 个）",
+        })
+        return
+
+    emit({
+        "ok": inbox_writable,
+        "platform": "channels",
+        "status": "ok" if inbox_writable else "inbox_unwritable",
+        "video_id": "channels_inbox",
+        "title": f"视频号本地直通收件箱（当前 {video_count} 个待处理）",
+        "author": "微信视频号零风控方案",
+        "duration_sec": 0,
+        "media_kind": "video",
+        "has_stream": inbox_writable,
+        "has_official_subtitle": False,
+        "comments_available": False,
+        "reason": (
+            f"收件箱可读写 · 待处理 {video_count} 个 MP4 · ffprobe {'可用' if has_ffprobe else '未检测到（建议补齐以校验时长）'}"
+            if inbox_writable
+            else "无法写入 data/channels_inbox/ 目录，请检查磁盘权限"
+        ),
+    })
+
+
 def main():
     ap = argparse.ArgumentParser(description="ClipVault WeChat Channels Adapter")
     ap.add_argument("--action", required=True)
@@ -331,6 +386,8 @@ def main():
         action_catalog(args.auth_file, args.max_items)
     elif args.action == "download":
         action_download(args.auth_file, args.video_id, args.url, args.out, args.out_meta)
+    elif args.action == "probe-url":
+        action_probe_url(args.auth_file, args.url)
     elif args.action in ("creator-catalog", "resolve-creator"):
         emit(
             {

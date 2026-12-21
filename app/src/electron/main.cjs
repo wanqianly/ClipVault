@@ -56,6 +56,8 @@ let mainWindow = null;
 let tray = null;
 let serverProc = null;
 let sseReq = null;
+let sseReconnectTimer = null;
+let serverLogRing = [];
 let scheduleTimer = null;
 let isQuitting = false;
 let shownTrayHint = false;
@@ -214,6 +216,15 @@ async function ensureBackendRunning() {
   });
 
   serverProc = child;
+  const drainChildLog = (prefix, chunk) => {
+    const lines = String(chunk || '').split(/\r?\n/).filter(Boolean);
+    for (const ln of lines) {
+      serverLogRing.push(`[${prefix}] ${ln.slice(0, 240)}`);
+      if (serverLogRing.length > 80) serverLogRing.shift();
+    }
+  };
+  child.stdout?.on('data', (c) => drainChildLog('out', c));
+  child.stderr?.on('data', (c) => drainChildLog('err', c));
   child.on('exit', () => {
     if (serverProc === child) serverProc = null;
   });
@@ -238,7 +249,19 @@ function sendDesktopNotification(title, body) {
   } catch {}
 }
 
+function scheduleSseReconnect(delayMs = 5000) {
+  if (isQuitting || sseReconnectTimer) return;
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    if (!isQuitting) connectServerEvents();
+  }, delayMs);
+}
+
 function connectServerEvents() {
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
   if (sseReq) {
     try { sseReq.destroy(); } catch {}
     sseReq = null;
@@ -248,6 +271,10 @@ function connectServerEvents() {
     res.setEncoding('utf8');
     res.on('data', (chunk) => {
       buf += chunk;
+      if (buf.length > 512 * 1024) {
+        buf = '';
+        return;
+      }
       let idx;
       while ((idx = buf.indexOf('\n\n')) !== -1) {
         const rawEvent = buf.slice(0, idx);
@@ -274,13 +301,10 @@ function connectServerEvents() {
         }
       }
     });
-    res.on('end', () => {
-      if (!isQuitting) setTimeout(connectServerEvents, 5000);
-    });
+    res.on('end', () => scheduleSseReconnect(5000));
+    res.on('close', () => scheduleSseReconnect(5000));
   });
-  req.on('error', () => {
-    if (!isQuitting) setTimeout(connectServerEvents, 8000);
-  });
+  req.on('error', () => scheduleSseReconnect(8000));
   sseReq = req;
 }
 
@@ -768,7 +792,12 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
           if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
             res.resume();
             if (redirectsLeft <= 0) return reject(new Error('下载重定向次数过多'));
-            const nextUrl = new URL(res.headers.location, currentUrl).toString();
+            let nextUrl;
+            try {
+              nextUrl = new URL(res.headers.location, currentUrl).toString();
+            } catch {
+              return reject(new Error('非法重定向地址'));
+            }
             downloadWithRedirects(nextUrl, redirectsLeft - 1).then(resolve, reject);
             return;
           }
@@ -790,7 +819,13 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
               return;
             }
             state.receivedBytes += chunk.length;
-            ws.write(chunk);
+            const okWrite = ws.write(chunk);
+            if (!okWrite && !state.cancelled) {
+              res.pause();
+              ws.once('drain', () => {
+                if (!state.cancelled) res.resume();
+              });
+            }
             const now = Date.now();
             if (now - state.lastEmitAt >= 180) {
               state.lastEmitAt = now;
@@ -1091,11 +1126,21 @@ if (!gotLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     if (scheduleTimer) clearInterval(scheduleTimer);
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
     if (sseReq) {
       try { sseReq.destroy(); } catch {}
     }
     if (serverProc && !serverProc.killed) {
-      try { serverProc.kill(); } catch {}
+      const childRef = serverProc;
+      void httpPostJson('/api/shutdown', {}, 400);
+      setTimeout(() => {
+        if (childRef && !childRef.killed) {
+          try { childRef.kill(); } catch {}
+        }
+      }, 350).unref?.();
     }
   });
 

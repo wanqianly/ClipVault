@@ -426,6 +426,89 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
     )
 
 
+def action_probe_url(auth_file: str, url: str):
+    cookies = load_cookies(auth_file)
+    target_url = str(url or "").strip()
+    if not target_url:
+        emit({"ok": False, "status": "invalid_url", "reason": "缺少小红书笔记链接"})
+        return
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        emit({"ok": False, "status": "dependency_missing", "reason": "缺少 playwright 依赖"})
+        return
+
+    feed_note = {}
+    captcha_hit = False
+    try:
+        with sync_playwright() as p:
+            browser = launch_browser(p, headless=True)
+            ctx = browser.new_context(user_agent=MODERN_UA, viewport={"width": 1280, "height": 860})
+            if cookies:
+                ctx.add_cookies(cookies)
+            page = ctx.new_page()
+
+            def on_resp(resp):
+                nonlocal feed_note, captcha_hit
+                u = resp.url
+                if "captcha" in u or resp.status == 461:
+                    captcha_hit = True
+                    return
+                try:
+                    if "/api/sns/web/v1/feed" in u:
+                        j = resp.json()
+                        items = ((j.get("data") or {}).get("items")) or []
+                        if items and items[0].get("note_card"):
+                            feed_note = items[0]["note_card"]
+                except Exception:
+                    pass
+
+            page.on("response", on_resp)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=22000)
+            page.wait_for_timeout(2600)
+            if not feed_note:
+                try:
+                    st = page.evaluate("() => window.__INITIAL_STATE__?.note?.noteDetailMap || null")
+                    if isinstance(st, dict):
+                        for v in st.values():
+                            if isinstance(v, dict) and v.get("note"):
+                                feed_note = v["note"]
+                                break
+                except Exception:
+                    pass
+            browser.close()
+    except Exception as e:
+        emit({"ok": False, "status": "probe_error", "reason": f"小红书探测异常: {e}"})
+        return
+
+    if captcha_hit and not feed_note:
+        emit({"ok": False, "status": "captcha_blocked", "reason": "触发小红书安全验证，请先扫码登录并手动验证"})
+        return
+    if not feed_note:
+        emit({"ok": False, "status": "auth_expired" if not cookies else "video_unavailable", "reason": "未能读取小红书笔记详情（请确认登录态或链接含完整 xsec_token）"})
+        return
+
+    note_type = str(feed_note.get("type") or "normal")
+    title = str(feed_note.get("title") or feed_note.get("desc") or "")[:100]
+    user = feed_note.get("user") or {}
+    imgs = feed_note.get("image_list") or []
+    streams = ((((feed_note.get("video") or {}).get("media") or {}).get("stream")) or {}).get("h264") or []
+    cover = str(imgs[0].get("url_default") or imgs[0].get("url_pre") or "") if imgs else ""
+    emit({
+        "ok": True,
+        "platform": "xiaohongshu",
+        "status": "ok",
+        "video_id": str(feed_note.get("note_id") or ""),
+        "title": title,
+        "author": str(user.get("nickname") or ""),
+        "media_kind": "video" if note_type == "video" else "image_note",
+        "slide_count": len(imgs),
+        "has_stream": bool(streams) if note_type == "video" else len(imgs) > 0,
+        "cover_url": cover,
+        "comments_available": True,
+    })
+
+
 def main():
     ap = argparse.ArgumentParser(description="ClipVault Xiaohongshu Specialized Adapter")
     ap.add_argument("--action", required=True)
@@ -447,6 +530,8 @@ def main():
         action_catalog(args.auth_file, args.scopes, args.max_items)
     elif args.action == "download":
         action_download(args.auth_file, args.video_id, args.url, args.out, args.out_meta, args.no_comments)
+    elif args.action == "probe-url":
+        action_probe_url(args.auth_file, args.url)
     elif args.action in ("creator-catalog", "resolve-creator"):
         emit({"ok": True, "resolved": False, "platform": "xiaohongshu", "items": [], "reason": "请在小红书登录后粘贴博主主页链接或单条带 xsec_token 笔记链接进行精准抓取"})
     else:

@@ -10,7 +10,7 @@ import { parseClipInput, getBeijingDateString, detectPlatform, computeVideoKey, 
 import { listAdapters, getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { evaluateScheduleStatus } from './schedule.mjs';
 import { resolvePythonBin, resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
-import { compressVideoForCache, computeStorageStatus, enforceStorageGuard } from './video-cache.mjs';
+import { compressVideoForCache, computeStorageStatus, enforceStorageGuard, invalidateStorageCache } from './video-cache.mjs';
 import { resolveDemoAssetsDir } from './demo-showcase.mjs';
 import {
   buildBaselineDeconstruct,
@@ -25,7 +25,12 @@ import { backfillMissingComments, scanRepairQueue } from './repair-engine.mjs';
 import { parseSha256SumsText } from './updater-utils.mjs';
 import { isAllowedLocalRequest } from './request-guard.mjs';
 import { runDoctorCheck } from './doctor.mjs';
-import { ALLOWED_ENV_ACTIONS, getInstallStatus, startInstallJob } from './env-installer.mjs';
+import { ALLOWED_ENV_ACTIONS, cancelInstallJob, getInstallStatus, startInstallJob } from './env-installer.mjs';
+import { createAdaptersRoutes } from './routes/adapters-routes.mjs';
+import { createCompoundRoutes } from './routes/compound-routes.mjs';
+import { createDistilleryRoutes } from './routes/distillery-routes.mjs';
+import { createBackupRepairRoutes } from './routes/backup-repair-routes.mjs';
+import { probeAdapterUrl } from './adapter-probe.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,7 +59,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.2.3';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.3.0';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -400,34 +405,51 @@ function streamRequestToFile(req, destAbs, maxBytes) {
     fs.mkdirSync(path.dirname(destAbs), { recursive: true });
     const ws = fs.createWriteStream(destAbs);
     let total = 0;
-    let aborted = false;
+    let settled = false;
+    let finished = false;
+    const cleanup = () => {
+      ws.destroy();
+      try { if (fs.existsSync(destAbs)) fs.unlinkSync(destAbs); } catch {}
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
     req.on('data', (chunk) => {
-      if (aborted) return;
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        aborted = true;
-        ws.destroy();
-        try { if (fs.existsSync(destAbs)) fs.unlinkSync(destAbs); } catch {}
-        reject(new Error(`上传文件超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MB）`));
+        fail(new Error(`上传文件超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MB）`));
         req.destroy();
         return;
       }
-      ws.write(chunk);
+      const okWrite = ws.write(chunk);
+      if (!okWrite) {
+        req.pause();
+        ws.once('drain', () => {
+          if (!settled) req.resume();
+        });
+      }
     });
     req.on('end', () => {
-      if (aborted) return;
-      ws.end(() => resolve(total));
+      if (settled) return;
+      finished = true;
+      ws.end(() => {
+        if (!settled) {
+          settled = true;
+          resolve(total);
+        }
+      });
     });
-    req.on('error', (err) => {
-      aborted = true;
-      ws.destroy();
-      try { if (fs.existsSync(destAbs)) fs.unlinkSync(destAbs); } catch {}
-      reject(err);
+    req.on('close', () => {
+      if (!finished && !settled) fail(new Error('上传连接已中断'));
     });
+    req.on('error', (err) => fail(err));
     ws.on('error', (err) => {
-      aborted = true;
+      fail(err);
       req.destroy();
-      reject(err);
     });
   });
 }
@@ -474,6 +496,7 @@ function formatMarkdownExport(items) {
 }
 
 const processing = new Set();
+const inboxRetryMap = new Map();
 const VALID_EXTS = new Set(['.json', '.md', '.txt']);
 
 function scanInbox() {
@@ -491,21 +514,34 @@ function scanInbox() {
       const { items } = parseClipInput(content);
       const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
       if (items.length > 0) {
+        inboxRetryMap.delete(fp);
         const res = store.importItems(items, 'inbox', `自动接收：${ent.name}`);
         fs.renameSync(fp, path.join(PROCESSED_DIR, `${stamp}_${ent.name}`));
         broadcast('vault_updated', { reason: 'inbox', filename: ent.name, ...res });
       } else {
-        const dest = path.join(FAILED_DIR, `${stamp}_${ent.name}`);
-        fs.renameSync(fp, dest);
-        fs.writeFileSync(`${dest}.error.txt`, '未能解析出有效视频条目', 'utf8');
+        const tries = (inboxRetryMap.get(fp) || 0) + 1;
+        if (tries < 2) {
+          inboxRetryMap.set(fp, tries);
+        } else {
+          inboxRetryMap.delete(fp);
+          const dest = path.join(FAILED_DIR, `${stamp}_${ent.name}`);
+          fs.renameSync(fp, dest);
+          fs.writeFileSync(`${dest}.error.txt`, '未能解析出有效视频条目', 'utf8');
+        }
       }
     } catch (err) {
-      try {
-        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-        const dest = path.join(FAILED_DIR, `${stamp}_${ent.name}`);
-        if (fs.existsSync(fp)) fs.renameSync(fp, dest);
-        fs.writeFileSync(`${dest}.error.txt`, String(err?.message || err), 'utf8');
-      } catch {}
+      const tries = (inboxRetryMap.get(fp) || 0) + 1;
+      if (tries < 2) {
+        inboxRetryMap.set(fp, tries);
+      } else {
+        inboxRetryMap.delete(fp);
+        try {
+          const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+          const dest = path.join(FAILED_DIR, `${stamp}_${ent.name}`);
+          if (fs.existsSync(fp)) fs.renameSync(fp, dest);
+          fs.writeFileSync(`${dest}.error.txt`, String(err?.message || err), 'utf8');
+        } catch {}
+      }
     } finally {
       processing.delete(fp);
     }
@@ -515,25 +551,104 @@ function scanInbox() {
 const inboxTimer = setInterval(scanInbox, 2500);
 inboxTimer.unref?.();
 
+const sseHeartbeatTimer = setInterval(() => {
+  for (const r of sseClients) {
+    try { r.write(': ping\n\n'); } catch { sseClients.delete(r); }
+  }
+}, 25_000);
+sseHeartbeatTimer.unref?.();
+
+let inboxWatchTimer = null;
 let watcher = null;
-try { watcher = fs.watch(INBOX_DIR, () => setTimeout(scanInbox, 350)); } catch {}
+try {
+  watcher = fs.watch(INBOX_DIR, () => {
+    if (inboxWatchTimer) clearTimeout(inboxWatchTimer);
+    inboxWatchTimer = setTimeout(() => {
+      inboxWatchTimer = null;
+      scanInbox();
+    }, 350);
+  });
+} catch {}
+
+const handleAdaptersRoutes = createAdaptersRoutes({
+  AUTH_DIR,
+  CHANNELS_INBOX_DIR,
+  ADAPTER_SPEC_PATH: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
+  probeUrlHandler: async ({ req, res, sendJson, readBody }) => {
+    const body = JSON.parse((await readBody(req)) || '{}');
+    const rawInput = String(body.url ?? body.input ?? "").trim();
+    const explicitPlatform = String(body.platform || "").trim().toLowerCase();
+    const result = await probeAdapterUrl({
+      rawInput,
+      explicitPlatform,
+      authDir: AUTH_DIR,
+      channelsInboxDir: CHANNELS_INBOX_DIR,
+      runAdapterFn: runAdapter,
+    });
+    const status = Number(result.httpStatus) || 200;
+    const payload = { ...result };
+    delete payload.httpStatus;
+    sendJson(res, status, payload);
+  },
+});
+
+const handleCompoundRoutes = createCompoundRoutes({
+  APP_ROOT,
+  SERVER_DIR: __dirname,
+  MEDIA_DIR,
+  DISTILLERY_DIR,
+  AUTH_DIR,
+  WORK_DIR,
+  CHANNELS_INBOX_DIR,
+  PENETRATE_PY,
+  isInsideDir,
+});
+
+const handleDistilleryRoutes = createDistilleryRoutes({
+  APP_ROOT,
+  SERVER_DIR: __dirname,
+  MEDIA_DIR,
+  DISTILLERY_DIR,
+  DISTILLERY_ASSETS_DIR,
+  DEMO_ASSETS_DIR,
+  isInsideDir,
+});
+
+const handleBackupRepairRoutes = createBackupRepairRoutes({
+  APP_ROOT,
+  DATA_DIR,
+  DB_PATH,
+  CONFIG_MIRROR_PATH,
+  MEDIA_DIR,
+  AUTH_DIR,
+  WORK_DIR,
+  CHANNELS_INBOX_DIR,
+  getAppVersion: () => APP_VERSION,
+  isInsideDir,
+  safeDecodeUri,
+  setLiveProgress: (next) => { liveProgress = next; },
+});
 
 let cachedDoctorReport = null;
 let cachedDoctorAt = 0;
 
 const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
-  const pathname = urlObj.pathname;
-  const method = req.method || 'GET';
-
-  if (pathname.startsWith('/api/')) {
-    const guard = isAllowedLocalRequest(req);
-    if (!guard.ok) {
-      return sendJson(res, 403, { ok: false, error: guard.reason });
-    }
-  }
-
   try {
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: '无效的请求地址' });
+    }
+    const pathname = urlObj.pathname;
+    const method = req.method || 'GET';
+
+    if (pathname.startsWith('/api/')) {
+      const guard = isAllowedLocalRequest(req);
+      if (!guard.ok) {
+        return sendJson(res, 403, { ok: false, error: guard.reason });
+      }
+    }
     if (method === 'GET' && pathname === '/api/health') {
       return sendJson(res, 200, {
         ok: true,
@@ -575,6 +690,10 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && pathname === '/api/doctor/install-status') {
       return sendJson(res, 200, { ok: true, ...getInstallStatus() });
+    }
+
+    if (method === 'POST' && pathname === '/api/doctor/install-cancel') {
+      return sendJson(res, 200, cancelInstallJob());
     }
 
     if (method === 'POST' && pathname === '/api/doctor/install') {
@@ -678,6 +797,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/events') {
+      req.setTimeout?.(0);
+      res.setTimeout?.(0);
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
       res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
       if (liveProgress.active) {
@@ -698,6 +819,14 @@ const server = http.createServer(async (req, res) => {
       }
       const stat = fs.statSync(resolved);
       const mime = MIME[path.extname(resolved).toLowerCase()] || 'application/octet-stream';
+      const pipeSafe = (stream) => {
+        res.on('close', () => stream.destroy());
+        stream.on('error', () => {
+          if (!res.headersSent) sendJson(res, 404, { error: '媒体读取失败' });
+          else try { res.end(); } catch {}
+        });
+        stream.pipe(res);
+      };
       const range = req.headers.range;
       if (range && stat.size > 0) {
         const match = range.match(/bytes=(\d+)-(\d*)/);
@@ -718,7 +847,7 @@ const server = http.createServer(async (req, res) => {
             'Content-Type': mime,
             'Cache-Control': 'public, max-age=3600',
           });
-          fs.createReadStream(resolved, { start, end }).pipe(res);
+          pipeSafe(fs.createReadStream(resolved, { start, end }));
           return;
         }
       }
@@ -728,7 +857,7 @@ const server = http.createServer(async (req, res) => {
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'public, max-age=3600',
       });
-      fs.createReadStream(resolved).pipe(res);
+      pipeSafe(fs.createReadStream(resolved));
     };
 
     // Serve local keyframe images & optional saved MP4 videos safely (with HTTP Range for instant seeking!)
@@ -773,91 +902,20 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, id });
     }
 
-    if (method === 'GET' && pathname === '/api/adapters') {
-      const accounts = new Map(store.getPlatforms().map((p) => [p.platform, p]));
-      const adapters = listAdapters().map((ad) => {
-        const authFile = path.join(AUTH_DIR, `${ad.id}_cookies.json`);
-        const hasAuthFile = fs.existsSync(authFile) && fs.statSync(authFile).size > 20;
-        const acc = accounts.get(ad.id);
-        let extraMeta = {};
-        if (ad.id === 'channels') {
-          let inboxMp4Count = 0;
-          try {
-            inboxMp4Count = fs.readdirSync(CHANNELS_INBOX_DIR).filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f)).length;
-          } catch {}
-          extraMeta = {
-            channels_inbox_dir: CHANNELS_INBOX_DIR,
-            channels_inbox_count: inboxMp4Count,
-          };
-        }
-        return {
-          id: ad.id,
-          name: ad.name || ad.id,
-          short: ad.short || ad.name || ad.id,
-          description: ad.description || '',
-          specialty_tags: Array.isArray(ad.specialty_tags) ? ad.specialty_tags : [],
-          auth_mode: ad.auth_mode || 'cookie_window',
-          capabilities: ad.capabilities || {},
-          scopes: ad.scopes || ['favorite', 'like'],
-          login_url: ad.login_url || '',
-          auth_file_exists: hasAuthFile,
-          connected: Boolean(acc?.connected || hasAuthFile || (ad.id === 'channels' && true)),
-          account_label:
-            acc?.account_label ||
-            (hasAuthFile
-              ? '已保存登录态'
-              : ad.id === 'channels'
-                ? '本地直通就绪（可选扫码视频号助手）'
-                : ''),
-          last_sync_at: acc?.last_sync_at || '',
-          last_sync_status: acc?.last_sync_status || 'idle',
-          last_sync_message: acc?.last_sync_message || '',
-          ...extraMeta,
-        };
-      });
-      return sendJson(res, 200, {
-        adapters,
-        channels_inbox_dir: CHANNELS_INBOX_DIR,
-        adapter_spec_path: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
-      });
-    }
-
-    const markConnMatch = pathname.match(/^\/api\/adapters\/([a-z0-9_-]{2,24})\/mark-connected$/);
-    if (method === 'POST' && markConnMatch) {
-      const platformId = markConnMatch[1];
-      const ad = getAdapter(platformId);
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const connected = body.connected !== false;
-      store.updatePlatformAccount(platformId, {
-        display_name: ad?.name || platformId,
-        connected,
-        account_label: String(body.account_label || (connected ? `${ad?.short || platformId}已登录` : '')),
-        last_sync_status: connected ? 'connected' : 'auth_expired',
-        last_sync_message: String(body.message || (connected ? '已保存登录态' : '未登录')),
-      });
-      broadcast('vault_updated', { reason: 'adapter_login', platform: platformId, connected });
-      return sendJson(res, 200, { ok: true, platform: platformId, connected });
-    }
-
-    const adapterActionMatch = pathname.match(/^\/api\/adapters\/([a-z0-9_-]{2,24})\/(check-auth|login)$/);
-    if (method === 'POST' && adapterActionMatch) {
-      const [, platformId, action] = adapterActionMatch;
-      const ad = getAdapter(platformId);
-      if (!ad) return sendJson(res, 404, { ok: false, error: `未找到平台 "${platformId}" 的适配器` });
-      const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
-      const timeoutMs = action === 'login' ? 210_000 : 45_000;
-      const result = await runAdapter(platformId, ['--action', action, '--auth-file', authFile], timeoutMs);
-      const connected = Boolean(result.ok && result.connected !== false);
-      store.updatePlatformAccount(platformId, {
-        display_name: ad.name || platformId,
-        connected,
-        account_label: result.account_label || (connected ? `${ad.short || ad.name}已登录` : ''),
-        last_sync_status: connected ? 'connected' : (result.status || 'auth_expired'),
-        last_sync_message: result.reason || (connected ? '登录态验证通过' : '登录态失效'),
-      });
-      broadcast('vault_updated', { reason: `adapter_${action}`, platform: platformId, connected });
-      return sendJson(res, 200, { ...result, platform: platformId, connected });
-    }
+    const routeCtx = {
+      req,
+      res,
+      method,
+      pathname,
+      urlObj,
+      getStore: () => store,
+      setStore: (nextStore) => { store = nextStore; },
+      sendJson,
+      readBody,
+      streamRequestToFile,
+      broadcast,
+    };
+    if (await handleAdaptersRoutes(routeCtx)) return;
 
     if (method === 'GET' && pathname === '/api/integration') {
       const cfg = store.getConfig();
@@ -961,733 +1019,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, store.listCreatorZoneItems(filters));
     }
 
-    // ==================== v3.0 COMPOUND VIDEO STUDIO (复利视频工作站 · 严格域隔离) ====================
-    const runLocalDeconstructJob = async (itemId, taskId = 0) => {
-      const target = store.getItemById(itemId);
-      if (!target) return null;
-      const safeFolder = String(target.video_key || `bench_${itemId}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-      const itemMediaDir = path.join(MEDIA_DIR, safeFolder);
-      fs.mkdirSync(itemMediaDir, { recursive: true });
-
-      const setTaskProgress = (text, status = 'running') => {
-        if (taskId > 0) store.updateCompoundTask(taskId, { status, progress_text: text });
-      };
-
-      try {
-        store.saveVideoDeconstruct(itemId, null, { status: 'running' });
-        broadcast('vault_updated', { reason: 'compound_running', id: itemId });
-
-        let working = store.getItemById(itemId);
-        let localVideoAbs = '';
-        if (working?.local_video_path?.startsWith('/api/media/')) {
-          const rel = working.local_video_path.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-          const candidate = path.resolve(MEDIA_DIR, rel);
-          if (isInsideDir(candidate, MEDIA_DIR) && fs.existsSync(candidate) && fs.statSync(candidate).size > 10_000) {
-            localVideoAbs = candidate;
-          }
-        }
-
-        // Step 1: If missing local video and URL exists, fetch via platform-specialized adapter!
-        if (!localVideoAbs && working?.url) {
-          const plat = String(working.platform || 'douyin').toLowerCase();
-          const ad = getAdapter(plat);
-          if (ad) {
-            setTaskProgress(`正在通过 ${ad.name} 专精接口拉取原视频与热评...`);
-            const authFile = path.join(AUTH_DIR, `${plat}_cookies.json`);
-            const tmpDir = path.join(WORK_DIR, 'tmp_videos');
-            fs.mkdirSync(tmpDir, { recursive: true });
-            const tmpMp4 = path.join(tmpDir, `bench_${itemId}_${Date.now()}.mp4`);
-            const tmpMeta = path.join(tmpDir, `bench_${itemId}_${Date.now()}_meta.json`);
-            const vidPart = String(working.video_key || '').includes(':') ? String(working.video_key).split(':').slice(1).join(':') : '';
-            try {
-              const dlRes = await runAdapter(
-                plat,
-                ['--action', 'download', '--auth-file', authFile, '--video-id', vidPart, '--url', working.url, '--out', tmpMp4, '--out-meta', tmpMeta],
-                150_000
-              );
-              let extraTranscript = '';
-              let extraComments = [];
-              let extraTitle = '';
-              let extraAuthor = '';
-              if (fs.existsSync(tmpMeta)) {
-                try {
-                  const metaJson = JSON.parse(fs.readFileSync(tmpMeta, 'utf8'));
-                  if (metaJson.subtitle_transcript) extraTranscript = String(metaJson.subtitle_transcript);
-                  if (Array.isArray(metaJson.top_comments)) extraComments = metaJson.top_comments;
-                  if (metaJson.title && (!working.title || working.title.startsWith('待拆解'))) extraTitle = String(metaJson.title);
-                  if (metaJson.author && !working.author) extraAuthor = String(metaJson.author);
-                } catch {}
-              }
-              if (dlRes.ok && fs.existsSync(tmpMp4) && fs.statSync(tmpMp4).size > 10_000) {
-                const destAbs = path.join(itemMediaDir, 'video.mp4');
-                const cfg = store.getConfig();
-                const preset = cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off' ? cfg.storage.video_codec_preset : 'h264_balanced';
-                const comp = await compressVideoForCache(tmpMp4, destAbs, preset);
-                if (comp.ok && fs.existsSync(destAbs)) {
-                  localVideoAbs = destAbs;
-                  const metaPatch = {
-                    local_video_path: `/api/media/${safeFolder}/video.mp4`,
-                    ...(Number(dlRes.actual_duration_sec) > 0 ? { duration: normalizeDuration(Number(dlRes.actual_duration_sec)) } : {}),
-                  };
-                  store.updateVideoMediaMeta(itemId, metaPatch);
-                }
-              }
-              if (extraTranscript || extraComments.length || extraTitle || extraAuthor) {
-                const curItem = store.getItemById(itemId);
-                store.importItems(
-                  [
-                    {
-                      ...curItem,
-                      title: extraTitle || curItem.title,
-                      author: extraAuthor || curItem.author,
-                      transcript: extraTranscript || curItem.transcript,
-                      comments: extraComments.length ? extraComments : curItem.comments,
-                      workspace_scope: 'benchmark',
-                    },
-                  ],
-                  'compound',
-                  '对标视频元数据与字幕补全'
-                );
-              }
-            } finally {
-              try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
-              try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
-            }
-          }
-        }
-
-        working = store.getItemById(itemId);
-        // Step 2: If we have local MP4 and lack keyframes or transcript, run local Whisper + PySceneDetect!
-        const needLocalPenetrate =
-          localVideoAbs &&
-          fs.existsSync(PENETRATE_PY) &&
-          ((!working.transcript || working.transcript.length < 25) || !Array.isArray(working.keyframes) || working.keyframes.length === 0);
-        if (needLocalPenetrate) {
-          setTaskProgress('正在执行本地语音转写与多信号关键帧抽取...');
-          const py = resolvePythonBin();
-          const cfg = store.getConfig();
-          const penArgs = [
-            ...py.prefixArgs,
-            PENETRATE_PY,
-            '--video', localVideoAbs,
-            '--out-dir', itemMediaDir,
-            '--max-frames', String(cfg.penetration?.max_keyframes || 0),
-            '--whisper-model', String(cfg.penetration?.whisper_model || 'small'),
-          ];
-          if (working.transcript && working.transcript.length >= 25) penArgs.push('--skip-whisper');
-          const penRes = await new Promise((resolve) => {
-            execFile(
-              py.bin,
-              penArgs,
-              { encoding: 'utf8', maxBuffer: 15 * 1024 * 1024, timeout: 240_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } },
-              (_err, stdout) => {
-                const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
-                for (let i = lines.length - 1; i >= 0; i--) {
-                  try { resolve(JSON.parse(lines[i])); return; } catch {}
-                }
-                resolve(null);
-              }
-            );
-          });
-          if (penRes && penRes.ok) {
-            const relFrames = (Array.isArray(penRes.keyframes) ? penRes.keyframes : [])
-              .map((kf) => {
-                const fname = path.basename(String(kf.path || kf.src || ''));
-                if (!fname) return null;
-                return { timestamp: kf.timestamp || '', src: `/api/media/${safeFolder}/${fname}`, caption: kf.caption || '' };
-              })
-              .filter(Boolean);
-            const coverRel = relFrames[0]?.src || working.cover_url;
-            const sheetRel = penRes.contact_sheet ? `/api/media/${safeFolder}/${path.basename(penRes.contact_sheet)}` : working.contact_sheet_path;
-            store.updateVideoMediaMeta(itemId, {
-              ...(relFrames.length ? { keyframes: relFrames } : {}),
-              ...(coverRel ? { cover_url: coverRel } : {}),
-              ...(sheetRel ? { contact_sheet_path: sheetRel } : {}),
-              ...(Number(penRes.duration_sec) > 0 ? { duration: normalizeDuration(Number(penRes.duration_sec)) } : {}),
-              penetration_level: penRes.transcript && relFrames.length ? 'L4' : penRes.transcript ? 'L3' : relFrames.length ? 'L2' : working.penetration_level,
-            });
-            if (penRes.transcript && (!working.transcript || working.transcript.length < 25)) {
-              const curItem = store.getItemById(itemId);
-              store.importItems([{ ...curItem, transcript: String(penRes.transcript), workspace_scope: 'benchmark' }], 'compound', '本地转写补全');
-            }
-          }
-        }
-
-        // Step 3: Build deterministic viral breakdown from REAL transcript/key_points/comments!
-        setTaskProgress('正在生成黄金钩子、叙事节奏与二创骨架...');
-        working = store.getItemById(itemId);
-        const deconstruct = buildBaselineDeconstruct(working);
-        const finalItem = store.saveVideoDeconstruct(itemId, deconstruct, { status: 'done' });
-        broadcast('vault_updated', { reason: 'compound_deconstructed', id: itemId, touched_ids: [itemId] });
-        return finalItem;
-      } catch (err) {
-        if (taskId > 0) {
-          store.updateCompoundTask(taskId, {
-            status: 'failed',
-            progress_text: '本地拆解遇到阻塞，已保留在工作台供 Agent 继续接管',
-            error_detail: String(err?.message || err),
-          });
-        }
-        store.saveVideoDeconstruct(itemId, null, { status: 'queued_now' });
-        broadcast('vault_updated', { reason: 'compound_failed', id: itemId });
-        return store.getItemById(itemId);
-      }
-    };
-
-    if (method === 'GET' && pathname === '/api/compound/overview') {
-      const filters = Object.fromEntries(urlObj.searchParams.entries());
-      return sendJson(res, 200, store.getCompoundStudioOverview(filters));
-    }
-
-    if (method === 'GET' && pathname === '/api/compound/candidates') {
-      const vaultVideos = store
-        .listItems({ workspace_scope: 'vault', status: 'all', sort: 'collected_desc' })
-        .filter((v) => !v.is_demo)
-        .map((v) => ({
-          id: v.id,
-          video_key: v.video_key,
-          platform: v.platform,
-          title: v.title,
-          author: v.author,
-          cover_url: v.cover_url,
-          duration: v.duration,
-          digg_count: v.digg_count,
-          penetration_level: v.penetration_level,
-          collected_at: v.collected_at,
-          local_video_path: v.local_video_path,
-        }));
-      const vaultCreators = store.listFollowedCreators('follow');
-      const authorCounts = new Map();
-      for (const v of vaultVideos) {
-        if (!v.author) continue;
-        const key = `${v.platform}:${v.author.toLowerCase()}`;
-        const prev = authorCounts.get(key) || { platform: v.platform, nickname: v.author, video_count: 0, sample_cover: v.cover_url };
-        prev.video_count += 1;
-        if (!prev.sample_cover && v.cover_url) prev.sample_cover = v.cover_url;
-        authorCounts.set(key, prev);
-      }
-      return sendJson(res, 200, {
-        vault_creators: vaultCreators,
-        vault_authors: [...authorCounts.values()].sort((a, b) => b.video_count - a.video_count).slice(0, 40),
-        vault_videos: vaultVideos.slice(0, 120),
-      });
-    }
-
-    if (method === 'POST' && pathname === '/api/compound/creators') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const platformId = String(body.platform || detectPlatform('', body.profile_url || '') || 'douyin').trim().toLowerCase();
-      const mode = body.benchmark_schedule === 'now' || body.mode === 'now' ? 'now' : 'next';
-      const created = store.upsertFollowedCreator({
-        ...body,
-        platform: platformId,
-        role: 'benchmark',
-        benchmark_schedule: mode,
-        migrate_existing_videos: body.migrate_existing_videos !== false,
-      });
-      if (!created) return sendJson(res, 400, { ok: false, error: '请提供对标博主名称或主页链接' });
-
-      const task = store.enqueueCompoundTask({
-        target_type: 'creator',
-        target_id: created.id,
-        platform: created.platform,
-        title: `对标博主 @${created.nickname}`,
-        url: created.profile_url || '',
-        author: created.nickname,
-        mode,
-      });
-
-      // If mode === 'now' and migrated videos already exist in benchmark scope, kick off immediate baseline deconstruct for top 3!
-      if (mode === 'now') {
-        const benchItems = store
-          .listItems({ workspace_scope: 'benchmark', status: 'all' })
-          .filter(
-            (v) =>
-              v.deconstruct_status !== 'done' &&
-              ((created.sec_uid && v.author_sec_uid === created.sec_uid) ||
-                (created.nickname && v.author.toLowerCase() === created.nickname.toLowerCase()))
-          )
-          .slice(0, 3);
-        if (benchItems.length > 0) {
-          void (async () => {
-            for (const bi of benchItems) {
-              await runLocalDeconstructJob(bi.id, 0);
-            }
-            store.updateCompoundTask(task.id, {
-              status: 'done',
-              progress_text: `已完成 @${created.nickname} 现有 ${benchItems.length} 条视频首版拆解`,
-              result_summary: `已隔离迁移并拆解 ${benchItems.length} 条`,
-            });
-            broadcast('vault_updated', { reason: 'compound_creator_ready', creator_id: created.id });
-          })();
-        }
-      }
-
-      broadcast('vault_updated', { reason: 'compound_creator_added', creator_id: created.id });
-      return sendJson(res, 200, { ok: true, creator: created, task });
-    }
-
-    const benchCreatorDelMatch = pathname.match(/^\/api\/compound\/creators\/(\d+)$/);
-    if (method === 'DELETE' && benchCreatorDelMatch) {
-      const restore = urlObj.searchParams.get('restore') === '1' || urlObj.searchParams.get('restore') === 'true';
-      const ok = store.removeFollowedCreator(Number(benchCreatorDelMatch[1]), { restoreVideosToVault: restore });
-      if (ok) broadcast('vault_updated', { reason: 'compound_creator_removed' });
-      return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '对标博主不存在' });
-    }
-
-    if (method === 'POST' && pathname === '/api/compound/videos/move') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const ids = Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : [];
-      const scope = body.scope === 'vault' ? 'vault' : 'benchmark';
-      const mode = body.mode === 'now' ? 'now' : 'next';
-      if (!ids.length) return sendJson(res, 400, { ok: false, error: '请至少选择 1 条视频' });
-
-      const moved = store.setVideoWorkspaceScope(ids, scope, {
-        deconstruct_status: scope === 'benchmark' ? (mode === 'now' ? 'queued_now' : 'queued_next') : 'none',
-        benchmark_niche: body.benchmark_niche || '',
-        benchmark_note: body.benchmark_note,
-        force_requeue: Boolean(body.force_requeue),
-      });
-
-      const tasks = [];
-      if (scope === 'benchmark') {
-        for (const it of moved) {
-          if (it.deconstruct_status === 'done' && !body.force_requeue) continue;
-          const t = store.enqueueCompoundTask({
-            target_type: 'video',
-            target_id: it.id,
-            video_key: it.video_key,
-            platform: it.platform,
-            title: it.title,
-            url: it.url,
-            author: it.author,
-            mode,
-          });
-          tasks.push(t);
-          if (mode === 'now') {
-            // If item already has rich transcript/key_points, run synchronously so UI gets instant breakdown!
-            if ((it.transcript && it.transcript.length >= 25) || (Array.isArray(it.key_points) && it.key_points.length >= 2)) {
-              const dec = buildBaselineDeconstruct(it);
-              store.saveVideoDeconstruct(it.id, dec, { status: 'done' });
-            } else {
-              void runLocalDeconstructJob(it.id, t.id);
-            }
-          }
-        }
-      }
-
-      broadcast('vault_updated', { reason: 'compound_videos_moved', scope, count: moved.length });
-      return sendJson(res, 200, {
-        ok: true,
-        scope,
-        mode,
-        moved_count: moved.length,
-        items: moved.map((m) => store.getItemById(m.id)),
-        tasks,
-      });
-    }
-
-    if (method === 'POST' && pathname === '/api/compound/videos/add-url') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const rawUrl = String(body.url || '').trim();
-      const platform = String(body.platform || detectPlatform('', rawUrl) || 'douyin').trim().toLowerCase();
-      const mode = body.mode === 'now' ? 'now' : 'next';
-      const title = String(body.title || '').trim() || `待拆解对标视频（${platform}）`;
-      const author = String(body.author || '').trim();
-      if (!rawUrl && !body.title) return sendJson(res, 400, { ok: false, error: '请粘贴视频链接或填写标题' });
-
-      const vKey = computeVideoKey(platform, rawUrl, author, title);
-      const importRes = store.importItems(
-        [
-          {
-            video_key: vKey,
-            platform,
-            title,
-            url: rawUrl,
-            author,
-            source_list: '对标',
-            penetration_level: 'L0',
-            workspace_scope: 'benchmark',
-            deconstruct_status: mode === 'now' ? 'queued_now' : 'queued_next',
-            benchmark_niche: String(body.benchmark_niche || '').trim(),
-            benchmark_note: String(body.benchmark_note || '').trim(),
-            collected_at: getBeijingDateString(),
-          },
-        ],
-        'compound',
-        '添加对标拆解链接'
-      );
-      const itemId = importRes.touched_ids?.[0];
-      const item = itemId ? store.getItemById(itemId) : store.listItems({ workspace_scope: 'benchmark', status: 'all' }).find((x) => x.video_key === vKey);
-      const task = store.enqueueCompoundTask({
-        target_type: 'video',
-        target_id: item?.id || 0,
-        video_key: vKey,
-        platform,
-        title: item?.title || title,
-        url: rawUrl,
-        author: item?.author || author,
-        mode,
-      });
-
-      if (mode === 'now' && item?.id) {
-        void runLocalDeconstructJob(item.id, task.id);
-      }
-
-      broadcast('vault_updated', { reason: 'compound_url_added', id: item?.id });
-      return sendJson(res, 200, { ok: true, item, task });
-    }
-
-    const deconstructMatch = pathname.match(/^\/api\/compound\/videos\/(\d+)\/deconstruct$/);
-    if (method === 'POST' && deconstructMatch) {
-      const id = Number(deconstructMatch[1]);
-      const item = store.getItemById(id);
-      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
-      const body = JSON.parse((await readBody(req)) || '{}');
-
-      // Direct commit of AI/manual structured deconstruction JSON
-      if (body.deconstruct && typeof body.deconstruct === 'object') {
-        const saved = store.saveVideoDeconstruct(id, body.deconstruct, {
-          status: 'done',
-          benchmark_niche: body.benchmark_niche,
-          benchmark_note: body.benchmark_note,
-        });
-        broadcast('vault_updated', { reason: 'compound_deconstructed', id, touched_ids: [id] });
-        return sendJson(res, 200, { ok: true, item: saved });
-      }
-
-      const mode = body.mode === 'next' ? 'next' : 'now';
-      store.setVideoWorkspaceScope([id], 'benchmark', {
-        deconstruct_status: mode === 'now' ? 'queued_now' : 'queued_next',
-        force_requeue: true,
-      });
-      const task = store.enqueueCompoundTask({
-        target_type: 'video',
-        target_id: id,
-        video_key: item.video_key,
-        platform: item.platform,
-        title: item.title,
-        url: item.url,
-        author: item.author,
-        mode,
-      });
-
-      if (mode === 'next') {
-        broadcast('vault_updated', { reason: 'compound_queued_next', id });
-        return sendJson(res, 200, { ok: true, mode: 'next', item: store.getItemById(id), task });
-      }
-
-      // mode === 'now': if already has transcript/key_points, run fast synchronously; else run full background media pipeline!
-      if ((item.transcript && item.transcript.length >= 25) || (Array.isArray(item.key_points) && item.key_points.length >= 2)) {
-        const dec = buildBaselineDeconstruct(item);
-        const saved = store.saveVideoDeconstruct(id, dec, { status: 'done' });
-        broadcast('vault_updated', { reason: 'compound_deconstructed', id, touched_ids: [id] });
-        return sendJson(res, 200, { ok: true, mode: 'now', instant: true, item: saved, task });
-      }
-
-      void runLocalDeconstructJob(id, task.id);
-      broadcast('vault_updated', { reason: 'compound_running', id });
-      return sendJson(res, 200, { ok: true, mode: 'now', instant: false, item: store.getItemById(id), task });
-    }
-
-    const remixPackMatch = pathname.match(/^\/api\/compound\/videos\/(\d+)\/remix-pack$/);
-    if (method === 'GET' && remixPackMatch) {
-      const item = store.getItemById(Number(remixPackMatch[1]));
-      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
-      const pack = buildRemixAssetPack(item, store.getCreatorPersona(), MEDIA_DIR);
-      return sendJson(res, 200, { ok: true, ...pack });
-    }
-
-    const editCompoundMatch = pathname.match(/^\/api\/compound\/videos\/(\d+)\/(?:editing-handoff|adudir-handoff)$/);
-    if (method === 'GET' && editCompoundMatch) {
-      const item = store.getItemById(Number(editCompoundMatch[1]));
-      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
-      const defaultTool = pathname.endsWith('/adudir-handoff') ? 'adudir' : 'doubao_codex';
-      const toolId = String(urlObj.searchParams.get('tool') || defaultTool).trim();
-      const handoff = buildAiEditingHandoff({
-        kind: 'compound',
-        toolId,
-        item,
-        persona: store.getCreatorPersona(),
-        mediaDirAbs: MEDIA_DIR,
-        distilleryDirAbs: DISTILLERY_DIR,
-        mcpServerPath: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
-        pipelineCliPath: path.join(__dirname, 'pipeline.mjs'),
-      });
-      return sendJson(res, 200, handoff);
-    }
-
-    if (method === 'GET' && pathname === '/api/ecosystem/ai-editing') {
-      const toolId = String(urlObj.searchParams.get('tool') || AI_EDITING_ECOSYSTEM.default_tool_id).trim();
-      const handoff = buildAiEditingHandoff({
-        kind: 'setup',
-        toolId,
-        persona: store.getCreatorPersona(),
-        mediaDirAbs: MEDIA_DIR,
-        distilleryDirAbs: DISTILLERY_DIR,
-        mcpServerPath: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
-        pipelineCliPath: path.join(__dirname, 'pipeline.mjs'),
-      });
-      return sendJson(res, 200, handoff);
-    }
-
-    if (method === 'GET' && pathname === '/api/ecosystem/adudir') {
-      return sendJson(res, 200, { ok: true, ecosystem: ADU_DIRECTOR_ECOSYSTEM, ai_editing: AI_EDITING_ECOSYSTEM });
-    }
-
-    // ==================== PERSONAL KNOWLEDGE DISTILLERY (独立永久沉淀池) ====================
-    if (method === 'GET' && pathname === '/api/distillery/notes') {
-      const filters = Object.fromEntries(urlObj.searchParams.entries());
-      const notes = store.listDistilledNotes(filters);
-      const stats = store.getDistilleryStats();
-      return sendJson(res, 200, { ok: true, notes, total: notes.length, stats });
-    }
-    if (method === 'POST' && pathname === '/api/distillery/notes') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const created = store.createDistilledNote(body);
-      broadcast('vault_updated', { reason: 'distillery_updated', note_id: created?.id });
-      return sendJson(res, 200, { ok: true, note: created, stats: store.getDistilleryStats() });
-    }
-    if (method === 'POST' && pathname === '/api/distillery/copy-frame') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const rawSrc = String(body.src || '').trim();
-      let sourceAbs = '';
-      if (rawSrc.startsWith('/api/distillery-assets/')) {
-        const rel = rawSrc.replace(/^\/api\/distillery-assets\//, '').replace(/^\/+/, '');
-        const abs = path.resolve(DISTILLERY_ASSETS_DIR, rel);
-        if (isInsideDir(abs, DISTILLERY_ASSETS_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-          return sendJson(res, 200, {
-            ok: true,
-            frame: {
-              id: `fr_${Date.now().toString(36)}`,
-              src: rawSrc,
-              abs_path: abs,
-              timestamp: String(body.timestamp || '').trim().slice(0, 16),
-              caption: String(body.caption || '').trim().slice(0, 160),
-              video_key: String(body.video_key || '').trim(),
-              video_title: String(body.video_title || '').trim().slice(0, 140),
-            },
-          });
-        }
-      } else if (rawSrc.startsWith('/api/media/')) {
-        const rel = rawSrc.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-        const abs = path.resolve(MEDIA_DIR, rel);
-        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) sourceAbs = abs;
-      } else if (rawSrc.startsWith('/api/demo-assets/')) {
-        const rel = rawSrc.replace(/^\/api\/demo-assets\//, '').replace(/^\/+/, '');
-        const abs = path.resolve(DEMO_ASSETS_DIR, rel);
-        if (isInsideDir(abs, DEMO_ASSETS_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) sourceAbs = abs;
-      }
-      if (!sourceAbs) {
-        return sendJson(res, 404, { ok: false, error: '未找到可拷贝的本地关键帧文件' });
-      }
-      const ext = ['.jpg', '.jpeg', '.png', '.webp'].includes(path.extname(sourceAbs).toLowerCase())
-        ? path.extname(sourceAbs).toLowerCase()
-        : '.jpg';
-      const buf = fs.readFileSync(sourceAbs);
-      const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
-      const fileName = `frame_${hash}${ext}`;
-      const destAbs = path.join(DISTILLERY_ASSETS_DIR, fileName);
-      fs.mkdirSync(DISTILLERY_ASSETS_DIR, { recursive: true });
-      if (!fs.existsSync(destAbs)) fs.writeFileSync(destAbs, buf);
-      return sendJson(res, 200, {
-        ok: true,
-        frame: {
-          id: `fr_${hash.slice(0, 8)}`,
-          src: `/api/distillery-assets/${fileName}`,
-          abs_path: destAbs,
-          timestamp: String(body.timestamp || '').trim().slice(0, 16),
-          caption: String(body.caption || '').trim().slice(0, 160),
-          video_key: String(body.video_key || '').trim(),
-          video_title: String(body.video_title || '').trim().slice(0, 140),
-        },
-      });
-    }
-
-    const distNoteExportMatch = pathname.match(/^\/api\/distillery\/notes\/(\d+)\/export-md$/);
-    if (method === 'GET' && distNoteExportMatch) {
-      const note = store.getDistilledNoteById(Number(distNoteExportMatch[1]));
-      if (!note) return sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
-      const md = note.markdown_path && fs.existsSync(note.markdown_path)
-        ? fs.readFileSync(note.markdown_path, 'utf8')
-        : `# ${note.title}\n\n${note.content_md || ''}`;
-      res.writeHead(200, {
-        'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Disposition': `attachment; filename="distilled-note-${note.id}.md"`,
-      });
-      res.end(md);
-      return;
-    }
-
-    const distNoteEditMatch = pathname.match(/^\/api\/distillery\/notes\/(\d+)\/(?:editing-handoff|adudir-handoff)$/);
-    if (method === 'GET' && distNoteEditMatch) {
-      const note = store.getDistilledNoteById(Number(distNoteEditMatch[1]));
-      if (!note) return sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
-      const defaultTool = pathname.endsWith('/adudir-handoff') ? 'adudir' : 'doubao_codex';
-      const toolId = String(urlObj.searchParams.get('tool') || defaultTool).trim();
-      const handoff = buildAiEditingHandoff({
-        kind: 'distillery',
-        toolId,
-        note,
-        persona: store.getCreatorPersona(),
-        mediaDirAbs: MEDIA_DIR,
-        distilleryDirAbs: DISTILLERY_DIR,
-        mcpServerPath: path.resolve(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs'),
-        pipelineCliPath: path.join(__dirname, 'pipeline.mjs'),
-      });
-      return sendJson(res, 200, handoff);
-    }
-
-    const distNoteMatch = pathname.match(/^\/api\/distillery\/notes\/(\d+)$/);
-    if (distNoteMatch) {
-      const noteId = Number(distNoteMatch[1]);
-      if (method === 'GET') {
-        const note = store.getDistilledNoteById(noteId);
-        return note ? sendJson(res, 200, { ok: true, note }) : sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
-      }
-      if (method === 'PATCH') {
-        const body = JSON.parse((await readBody(req)) || '{}');
-        const updated = store.updateDistilledNote(noteId, body);
-        if (updated) broadcast('vault_updated', { reason: 'distillery_updated', note_id: noteId });
-        return updated
-          ? sendJson(res, 200, { ok: true, note: updated, stats: store.getDistilleryStats() })
-          : sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
-      }
-      if (method === 'DELETE') {
-        const ok = store.deleteDistilledNote(noteId);
-        if (ok) broadcast('vault_updated', { reason: 'distillery_deleted', note_id: noteId });
-        return ok
-          ? sendJson(res, 200, { ok: true, stats: store.getDistilleryStats() })
-          : sendJson(res, 404, { ok: false, error: '沉淀笔记不存在' });
-      }
-    }
-
-    if (method === 'GET' && pathname === '/api/compound/persona') {
-      return sendJson(res, 200, store.getCreatorPersona());
-    }
-    if (method === 'PUT' && pathname === '/api/compound/persona') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const saved = store.saveCreatorPersona(body);
-      return sendJson(res, 200, { ok: true, persona: saved });
-    }
-
-    const taskDelMatch = pathname.match(/^\/api\/compound\/tasks\/(\d+)$/);
-    if (method === 'DELETE' && taskDelMatch) {
-      const ok = store.deleteCompoundTask(Number(taskDelMatch[1]));
-      if (ok) broadcast('vault_updated', { reason: 'compound_task_removed' });
-      return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: '任务不存在' });
-    }
-
-    // Native WeChat Channels & Local MP4 Streaming Upload (0-risk direct ingest into Vault or Compound Studio!)
-    if (method === 'POST' && pathname === '/api/channels/upload') {
-      const rawTitle = String(urlObj.searchParams.get('title') || '').trim();
-      const rawAuthor = String(urlObj.searchParams.get('author') || '').trim();
-      const platform = String(urlObj.searchParams.get('platform') || 'channels').trim().toLowerCase();
-      const workspaceScope =
-        (urlObj.searchParams.get('workspace_scope') || urlObj.searchParams.get('scope')) === 'benchmark'
-          ? 'benchmark'
-          : 'vault';
-      const mode = urlObj.searchParams.get('mode') === 'now' ? 'now' : 'next';
-      const niche = String(urlObj.searchParams.get('niche') || '').trim();
-      const origName = String(urlObj.searchParams.get('filename') || 'video.mp4').trim();
-      const ext = ['.mp4', '.mov', '.mkv', '.webm'].includes(path.extname(origName).toLowerCase())
-        ? path.extname(origName).toLowerCase()
-        : '.mp4';
-
-      const maxUploadBytes = 260 * 1024 * 1024;
-      const hash = crypto.createHash('sha1');
-      const tmpUpload = path.join(CHANNELS_INBOX_DIR, `upload_${Date.now()}_${Math.random().toString(16).slice(2, 8)}${ext}`);
-      fs.mkdirSync(CHANNELS_INBOX_DIR, { recursive: true });
-
-      let receivedBytes = 0;
-      try {
-        await new Promise((resolve, reject) => {
-          const ws = fs.createWriteStream(tmpUpload);
-          req.on('data', (chunk) => {
-            receivedBytes += chunk.length;
-            if (receivedBytes > maxUploadBytes) {
-              ws.destroy();
-              reject(new Error('单个视频文件超过 260MB 上限'));
-              return;
-            }
-            hash.update(chunk);
-            ws.write(chunk);
-          });
-          req.on('end', () => ws.end(() => resolve()));
-          req.on('error', (e) => {
-            ws.destroy();
-            reject(e);
-          });
-          ws.on('error', reject);
-        });
-      } catch (upErr) {
-        try { if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload); } catch {}
-        return sendJson(res, 400, { ok: false, error: String(upErr?.message || '上传失败') });
-      }
-
-      if (receivedBytes < 4096) {
-        try { if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload); } catch {}
-        return sendJson(res, 400, { ok: false, error: '上传的视频文件为空或损坏' });
-      }
-
-      const fileId = hash.digest('hex').slice(0, 16);
-      const videoKey = `${platform}:${fileId}`;
-      const safeFolder = videoKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-      const destAbs = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
-      fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-
-      const cfg = store.getConfig();
-      const preset = cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off' ? cfg.storage.video_codec_preset : 'h264_balanced';
-      const comp = await compressVideoForCache(tmpUpload, destAbs, preset);
-      if (!comp.ok) {
-        // Fallback: copy original MP4 directly if ffmpeg unavailable
-        fs.copyFileSync(tmpUpload, destAbs);
-      }
-      try { if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload); } catch {}
-
-      const fallbackTitle = path.basename(origName, path.extname(origName)).replace(/[_-]+/g, ' ').trim() || '视频号本地导入视频';
-      const finalTitle = (rawTitle || fallbackTitle).slice(0, 120);
-      const importRes = store.importItems(
-        [
-          {
-            video_key: videoKey,
-            platform,
-            title: finalTitle,
-            author: rawAuthor || (platform === 'channels' ? '视频号创作者' : ''),
-            local_video_path: `/api/media/${safeFolder}/video.mp4`,
-            source_list: workspaceScope === 'benchmark' ? '对标' : '收藏',
-            penetration_level: 'L1',
-            penetration_note: '微信视频号本地 MP4 零风控直通导入',
-            workspace_scope: workspaceScope,
-            deconstruct_status: workspaceScope === 'benchmark' ? (mode === 'now' ? 'queued_now' : 'queued_next') : 'none',
-            benchmark_niche: niche,
-            collected_at: getBeijingDateString(),
-          },
-        ],
-        'channels-upload',
-        `本地直通导入 ${finalTitle}`
-      );
-      const itemId = importRes.touched_ids?.[0];
-      const item = itemId ? store.getItemById(itemId) : store.listItems({ workspace_scope: 'all', status: 'all' }).find((x) => x.video_key === videoKey);
-
-      let task = null;
-      if (workspaceScope === 'benchmark' && item) {
-        task = store.enqueueCompoundTask({
-          target_type: 'video',
-          target_id: item.id,
-          video_key: videoKey,
-          platform,
-          title: item.title,
-          author: item.author,
-          mode,
-        });
-        if (mode === 'now') {
-          void runLocalDeconstructJob(item.id, task.id);
-        }
-      }
-
-      broadcast('vault_updated', { reason: 'channels_uploaded', id: item?.id, workspace_scope: workspaceScope });
-      return sendJson(res, 200, { ok: true, item, task, compression: comp.ok ? comp : null });
-    }
+    if (await handleCompoundRoutes(routeCtx)) return;
+    if (await handleDistilleryRoutes(routeCtx)) return;
 
     if (method === 'GET' && pathname === '/api/stats') {
       return sendJson(res, 200, store.getStats());
@@ -1713,7 +1046,7 @@ const server = http.createServer(async (req, res) => {
           filters.hide_ads === '1' ||
           filters.hide_ads === 'true';
         if (hasExtraFilter) {
-          globalMatchCount = store.listItems({ status: 'all', workspace_scope: filters.workspace_scope || 'vault', q: filters.q }).length;
+          globalMatchCount = store.listItems({ status: 'all', workspace_scope: filters.workspace_scope || 'vault', q: filters.q, compact: true }).length;
         }
       }
       return sendJson(res, 200, { items, total: items.length, global_match_count: globalMatchCount });
@@ -1853,375 +1186,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getFeedbackStatus());
     }
 
-    // Storage footprint (App + Cached Videos + Knowledge DB) & Threshold Guard APIs
-    if (method === 'GET' && pathname === '/api/storage') {
-      return sendJson(res, 200, computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }));
-    }
-    if (method === 'POST' && pathname === '/api/storage/ack-alert') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const threshold = Number(body.threshold_gb || 0);
-      if (threshold > 0) store.setSetting('storage_last_notified_gb', String(threshold));
-      return sendJson(res, 200, computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }));
-    }
-    if (method === 'POST' && pathname === '/api/storage/prune') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const clearAll = Boolean(body.clear_all_videos);
-      const resPrune = enforceStorageGuard({
-        appRoot: APP_ROOT,
-        dataDir: DATA_DIR,
-        mediaDir: MEDIA_DIR,
-        store,
-        clearAll,
-      });
-      if (resPrune.pruned_count > 0) {
-        broadcast('vault_updated', { reason: 'storage_pruned', pruned_count: resPrune.pruned_count });
-      }
-      return sendJson(res, 200, { ok: true, ...resPrune });
-    }
-
-    const cacheVidMatch = pathname.match(/^\/api\/items\/(\d+)\/cache-video$/);
-    if (method === 'POST' && cacheVidMatch) {
-      const id = Number(cacheVidMatch[1]);
-      const item = store.getItemById(id);
-      if (!item) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
-
-      if (item.local_video_path) {
-        const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-        const abs = path.resolve(MEDIA_DIR, rel);
-        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).size > 10_000) {
-          return sendJson(res, 200, {
-            ok: true,
-            already_cached: true,
-            item,
-            storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
-          });
-        }
-      }
-
-      const platformId = String(item.platform || 'douyin').toLowerCase();
-      const ad = getAdapter(platformId);
-      if (!ad) return sendJson(res, 400, { ok: false, error: `未找到平台「${platformId}」的视频适配器` });
-
-      const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
-      const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
-      const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
-      const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
-      if (!videoId && !item.url) {
-        return sendJson(res, 400, { ok: false, error: '该条目缺少原视频链接或编号，无法拉取' });
-      }
-
-      const safeFolder = String(item.video_key || `item_${id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-      const tmpDir = path.join(WORK_DIR, 'tmp_videos');
-      fs.mkdirSync(tmpDir, { recursive: true });
-      const tmpMp4 = path.join(tmpDir, `cache_${id}_${Date.now()}.mp4`);
-      const tmpMeta = path.join(tmpDir, `cache_${id}_${Date.now()}_meta.json`);
-      const durParts = String(item.duration || '').split(':').map(Number).filter((n) => Number.isFinite(n));
-      const expectedDurSec =
-        durParts.length === 2 ? durParts[0] * 60 + durParts[1]
-          : durParts.length === 3 ? durParts[0] * 3600 + durParts[1] * 60 + durParts[2]
-            : 0;
-      const dlArgs = [
-        '--action', 'download',
-        '--auth-file', authFile,
-        '--video-id', videoId,
-        '--url', item.url || '',
-        '--out', tmpMp4,
-        '--out-meta', tmpMeta,
-        '--no-comments',
-      ];
-      if (expectedDurSec > 0) dlArgs.push('--expected-duration', String(expectedDurSec));
-
-      try {
-        const dlRes = await runAdapter(platformId, dlArgs, 150_000);
-        if (!dlRes.ok) {
-          return sendJson(res, 502, { ok: false, error: dlRes.reason || dlRes.error || '拉取原视频失败（可能已删除、私密或时长校验未通过）' });
-        }
-        if (dlRes.media_kind === 'article' || dlRes.media_kind === 'image_note' || !fs.existsSync(tmpMp4)) {
-          return sendJson(res, 422, { ok: false, error: '该条目为图文/长文笔记，没有独立视频流，可直接在左侧翻看高清图文帧' });
-        }
-
-        const cfg = store.getConfig();
-        const preset = cfg.storage?.video_codec_preset && cfg.storage.video_codec_preset !== 'off'
-          ? cfg.storage.video_codec_preset
-          : 'h264_balanced';
-        const destAbs = path.join(MEDIA_DIR, safeFolder, 'video.mp4');
-        const comp = await compressVideoForCache(tmpMp4, destAbs, preset);
-        if (!comp.ok) {
-          return sendJson(res, 500, { ok: false, error: comp.error || '视频视觉无损压制失败' });
-        }
-
-        const relUrl = `/api/media/${safeFolder}/video.mp4`;
-        let syncedDuration;
-        if (Number(dlRes.actual_duration_sec) > 0) {
-          const secs = Math.round(Number(dlRes.actual_duration_sec));
-          const h = Math.floor(secs / 3600);
-          const m = Math.floor((secs % 3600) / 60);
-          const s = secs % 60;
-          syncedDuration = h > 0
-            ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-            : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-        }
-        const updatedItem = store.updateVideoMediaMeta(id, {
-          local_video_path: relUrl,
-          ...(syncedDuration ? { duration: syncedDuration } : {}),
-        });
-        const guard = enforceStorageGuard({
-          appRoot: APP_ROOT,
-          dataDir: DATA_DIR,
-          mediaDir: MEDIA_DIR,
-          store,
-          protectVideoKeys: [item.video_key],
-        });
-        broadcast('vault_updated', { reason: 'video_cached', id, touched_ids: [id] });
-        return sendJson(res, 200, {
-          ok: true,
-          already_cached: false,
-          item: updatedItem,
-          compression: comp,
-          pruned_count: guard.pruned_count,
-          storage: guard.storage,
-        });
-      } finally {
-        try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
-        try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
-      }
-    }
-
-    const releaseMediaMatch = pathname.match(/^\/api\/items\/(\d+)\/release-media$/);
-    if (method === 'POST' && releaseMediaMatch) {
-      const id = Number(releaseMediaMatch[1]);
-      const existing = store.getItemById(id);
-      if (!existing) return sendJson(res, 404, { ok: false, error: '视频条目不存在' });
-      let freedBytes = 0;
-      if (existing.local_video_path) {
-        const rel = String(existing.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-        const abs = path.resolve(MEDIA_DIR, rel);
-        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-          try {
-            freedBytes = fs.statSync(abs).size || 0;
-            fs.unlinkSync(abs);
-          } catch {}
-        }
-      }
-      const updated = store.setLocalVideoPath(id, '');
-      broadcast('vault_updated', { reason: 'storage_pruned', id });
-      return sendJson(res, 200, {
-        ok: true,
-        freed_bytes: freedBytes,
-        item: updated,
-        storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
-      });
-    }
-
-    // Batch operations on multiple selected video cards (never harms Personal Distillery notes!)
-    if (method === 'POST' && pathname === '/api/videos/batch') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const action = String(body.action || '').trim();
-      const ids = Array.isArray(body.ids) ? body.ids : [];
-      if (!['status', 'category', 'release_media', 'to_benchmark', 'delete'].includes(action)) {
-        return sendJson(res, 400, { ok: false, error: '不支持的批量操作类型' });
-      }
-      if (!ids.length) {
-        return sendJson(res, 400, { ok: false, error: '请至少选择 1 条视频卡片' });
-      }
-      const result = store.batchUpdateItems({
-        ids,
-        action,
-        status: String(body.status || ''),
-        category: String(body.category || ''),
-        mediaDir: MEDIA_DIR,
-      });
-      broadcast('vault_updated', { reason: `batch_${action}`, ...result });
-      return sendJson(res, 200, {
-        ...result,
-        storage: computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store }),
-      });
-    }
-
-    // Repair queue summary & lightweight comment-only backfill
-    if (method === 'GET' && pathname === '/api/repair/summary') {
-      const probeMp4 = urlObj.searchParams.get('probe') === '1';
-      const scan = scanRepairQueue(store, MEDIA_DIR, { probeMp4 });
-      return sendJson(res, 200, {
-        ok: true,
-        counts: scan.counts,
-        missing_comments_sample: scan.missing_comments.slice(0, 20),
-        missing_video_sample: scan.missing_video.slice(0, 20),
-        l1_degraded_sample: scan.l1_degraded.slice(0, 20),
-      });
-    }
-
-    if (method === 'POST' && pathname === '/api/repair/comments') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const ids = Array.isArray(body.ids) ? body.ids : [];
-      const platform = String(body.platform || '').trim().toLowerCase();
-      const limit = Math.max(1, Math.min(20, Number(body.limit) || 8));
-      const resBackfill = await backfillMissingComments({
-        store,
-        mediaDir: MEDIA_DIR,
-        authDir: AUTH_DIR,
-        workDir: WORK_DIR,
-        runAdapter,
-        getAdapter,
-        ids,
-        platform,
-        limit,
-        onProgress: async (p) => {
-          liveProgress = { ...p, updated_at: new Date().toISOString() };
-          broadcast('penetration_progress', liveProgress);
-        },
-      });
-      if (resBackfill.updated > 0) {
-        broadcast('vault_updated', {
-          reason: 'comments_backfilled',
-          updated: resBackfill.updated,
-          touched_ids: resBackfill.results.filter((r) => r.ok && r.comments_added > 0).map((r) => r.id),
-        });
-      }
-      return sendJson(res, 200, resBackfill);
-    }
-
-    // Drag-and-drop WeChat Channels / Local MP4 direct inbox upload
-    if (method === 'POST' && pathname === '/api/channels/inbox-upload') {
-      const rawNameHeader = String(req.headers['x-file-name'] || urlObj.searchParams.get('filename') || 'channels_video.mp4');
-      const decodedName = safeDecodeUri(rawNameHeader) || rawNameHeader;
-      const ext = path.extname(decodedName).toLowerCase();
-      if (!['.mp4', '.mov', '.mkv', '.webm'].includes(ext)) {
-        return sendJson(res, 400, { ok: false, error: '仅支持拖入 MP4 / MOV / MKV / WEBM 视频文件' });
-      }
-      const rawTitle = safeDecodeUri(String(req.headers['x-video-title'] || '')) || path.basename(decodedName, ext);
-      const rawAuthor = safeDecodeUri(String(req.headers['x-video-author'] || '')) || '';
-      const safeStem = rawTitle.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 64) || `channels_${Date.now()}`;
-      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-      const finalFileName = `${stamp}_${safeStem}${ext}`;
-      const destAbs = path.join(CHANNELS_INBOX_DIR, finalFileName);
-      const totalBytes = await streamRequestToFile(req, destAbs, 500 * 1024 * 1024);
-      if (totalBytes < 4096) {
-        try { fs.unlinkSync(destAbs); } catch {}
-        return sendJson(res, 400, { ok: false, error: '上传的视频文件过小或为空' });
-      }
-      const sidecar = {
-        title: rawTitle.trim().slice(0, 120),
-        author: rawAuthor.trim().slice(0, 60),
-        platform: 'channels',
-        uploaded_at: new Date().toISOString(),
-        original_filename: decodedName,
-      };
-      fs.writeFileSync(destAbs.replace(/\.[^.]+$/, '.json'), JSON.stringify(sidecar, null, 2), 'utf8');
-      let inboxCount = 0;
-      try {
-        inboxCount = fs.readdirSync(CHANNELS_INBOX_DIR).filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f)).length;
-      } catch {}
-      broadcast('vault_updated', { reason: 'channels_inbox_upload', filename: finalFileName, inbox_count: inboxCount });
-      return sendJson(res, 200, {
-        ok: true,
-        filename: finalFileName,
-        path: destAbs,
-        size_bytes: totalBytes,
-        size_mb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
-        inbox_dir: CHANNELS_INBOX_DIR,
-        inbox_count: inboxCount,
-        sidecar,
-      });
-    }
-
-    // Full-Vault Backup Export, List, Download & Safe Restore (excludes auth/ cookies!)
-    if (method === 'GET' && pathname === '/api/backup/list') {
-      return sendJson(res, 200, {
-        ok: true,
-        backup_dir: path.join(DATA_DIR, 'backups'),
-        backups: listBackups(DATA_DIR),
-      });
-    }
-
-    if (method === 'POST' && pathname === '/api/backup/export') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const includeMedia = Boolean(body.include_media);
-      const result = createVaultBackup({
-        dataDir: DATA_DIR,
-        dbPath: DB_PATH,
-        db: store.db,
-        appVersion: APP_VERSION,
-        includeMedia,
-      });
-      return sendJson(res, 200, {
-        ...result,
-        download_url: `/api/backup/download/${encodeURIComponent(result.filename)}`,
-        backups: listBackups(DATA_DIR),
-      });
-    }
-
-    const dlBackupMatch = pathname.match(/^\/api\/backup\/download\/([^/]+)$/);
-    if (method === 'GET' && dlBackupMatch) {
-      const decoded = safeDecodeUri(dlBackupMatch[1]);
-      if (!decoded || !/^[a-zA-Z0-9._-]+\.zip$/i.test(decoded)) {
-        return sendJson(res, 400, { ok: false, error: '非法备份文件名' });
-      }
-      const backupDir = path.join(DATA_DIR, 'backups');
-      const abs = path.resolve(backupDir, decoded);
-      if (!isInsideDir(abs, backupDir) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-        return sendJson(res, 404, { ok: false, error: '备份文件不存在' });
-      }
-      const stat = fs.statSync(abs);
-      res.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Content-Length': stat.size,
-        'Content-Disposition': `attachment; filename="${decoded}"`,
-      });
-      fs.createReadStream(abs).pipe(res);
-      return;
-    }
-
-    if (method === 'POST' && pathname === '/api/backup/restore') {
-      const ct = String(req.headers['content-type'] || '').toLowerCase();
-      let zipPath = '';
-      let tempUploadedZip = '';
-      try {
-        if (ct.includes('application/json')) {
-          const body = JSON.parse((await readBody(req)) || '{}');
-          const fn = path.basename(String(body.filename || '').trim());
-          if (!fn || !/^[a-zA-Z0-9._-]+\.zip$/i.test(fn)) {
-            return sendJson(res, 400, { ok: false, error: '请指定有效的备份文件名' });
-          }
-          const backupDir = path.join(DATA_DIR, 'backups');
-          const abs = path.resolve(backupDir, fn);
-          if (!isInsideDir(abs, backupDir) || !fs.existsSync(abs)) {
-            return sendJson(res, 404, { ok: false, error: '本地备份目录中未找到该备份文件' });
-          }
-          zipPath = abs;
-        } else {
-          tempUploadedZip = path.join(WORK_DIR, `restore_upload_${Date.now()}.zip`);
-          await streamRequestToFile(req, tempUploadedZip, 1024 * 1024 * 1024);
-          zipPath = tempUploadedZip;
-        }
-
-        const resRestore = restoreVaultBackup({
-          zipPath,
-          dataDir: DATA_DIR,
-          dbPath: DB_PATH,
-          db: store.db,
-          appVersion: APP_VERSION,
-          onBeforeReplace: () => {
-            try { store.close(); } catch {}
-          },
-          onAfterReplace: () => {
-            store = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
-          },
-        });
-        broadcast('vault_updated', { reason: 'backup_restored' });
-        return sendJson(res, 200, { ...resRestore, backups: listBackups(DATA_DIR) });
-      } finally {
-        if (tempUploadedZip) {
-          try { if (fs.existsSync(tempUploadedZip)) fs.unlinkSync(tempUploadedZip); } catch {}
-        }
-      }
-    }
+    if (await handleBackupRepairRoutes(routeCtx)) return;
 
     const itemMatch = pathname.match(/^\/api\/items\/(\d+)$/);
     if (itemMatch) {
       const id = Number(itemMatch[1]);
       if (method === 'GET') {
-        const it = store.getItemById(id);
+        const it = store.getItemById(id, { includeRelated: true });
         return it ? sendJson(res, 200, it) : sendJson(res, 404, { error: '条目不存在' });
       }
       if (method === 'PATCH') {
@@ -2247,6 +1218,7 @@ const server = http.createServer(async (req, res) => {
         }
         const deleted = store.deleteItem(id);
         if (deleted) {
+          invalidateStorageCache();
           broadcast('vault_updated', { reason: 'storage_pruned', id });
         }
         return deleted
@@ -2270,20 +1242,36 @@ const server = http.createServer(async (req, res) => {
         ? resolved
         : path.join(DIST_RENDERER, 'index.html');
       if (fs.existsSync(target)) {
-        res.writeHead(200, { 'Content-Type': MIME[path.extname(target).toLowerCase()] || 'application/octet-stream' });
-        fs.createReadStream(target).pipe(res);
+        const isAsset = rel.startsWith('assets/');
+        res.writeHead(200, {
+          'Content-Type': MIME[path.extname(target).toLowerCase()] || 'application/octet-stream',
+          'Cache-Control': isAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+        });
+        const stream = fs.createReadStream(target);
+        res.on('close', () => stream.destroy());
+        stream.on('error', () => {
+          if (!res.headersSent) sendJson(res, 404, { error: 'Not Found' });
+          else try { res.end(); } catch {}
+        });
+        stream.pipe(res);
         return;
       }
     }
 
     sendJson(res, 404, { error: 'Not Found' });
   } catch (err) {
-    sendJson(res, 500, { error: String(err?.message || err) });
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: String(err?.message || err) });
+    } else {
+      try { res.end(); } catch {}
+    }
   }
 });
 
 function shutdown() {
   clearInterval(inboxTimer);
+  clearInterval(sseHeartbeatTimer);
+  if (inboxWatchTimer) clearTimeout(inboxWatchTimer);
   try { watcher?.close(); } catch {}
   for (const res of sseClients) { try { res.end(); } catch {} }
   server.close(() => { try { store.close(); } catch {} process.exit(0); });
