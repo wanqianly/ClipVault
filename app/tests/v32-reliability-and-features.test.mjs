@@ -247,16 +247,20 @@ describe('v3.2 Reliability, FTS5 Search, Bulk Ops, Backup Privacy & Updater Secu
     const rawUrl = 'https://github.com/wanqianly/ClipVault/releases/download/v3.2.0/ClipVault-Setup-3.2.0.exe';
     assert.equal(isAllowedReleaseUrl(rawUrl), true);
     assert.equal(isAllowedReleaseUrl('https://evil.example.com/ClipVault-Setup-3.2.0.exe'), false);
+    assert.equal(isAllowedReleaseUrl(`https://ghfast.top/${rawUrl}`), false);
 
     const mirrorFirst = buildDownloadCandidates(rawUrl, true);
-    assert.equal(mirrorFirst.length, 3);
-    assert.equal(mirrorFirst[0].id, 'ghfast');
-    assert.equal(mirrorFirst[1].id, 'ghproxy');
-    assert.equal(mirrorFirst[2].id, 'direct');
+    assert.equal(mirrorFirst.length, 5);
+    assert.equal(mirrorFirst[0].id, 'ghproxy_org');
+    assert.equal(mirrorFirst[1].id, 'ghproxy_hk');
+    assert.equal(mirrorFirst[2].id, 'wget_la');
+    assert.equal(mirrorFirst[3].id, 'ghproxy_com');
+    assert.equal(mirrorFirst[4].id, 'direct');
 
     const directFirst = buildDownloadCandidates(rawUrl, false);
+    assert.equal(directFirst.length, 5);
     assert.equal(directFirst[0].id, 'direct');
-    assert.equal(directFirst[1].id, 'ghfast');
+    assert.equal(directFirst[1].id, 'ghproxy_org');
 
     const sums = parseSha256SumsText(
       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ClipVault-Setup-3.2.0.exe\n' +

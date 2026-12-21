@@ -7,6 +7,7 @@ import { initFtsEngine, scoreSearchMatch } from './fts-search.mjs';
 import { DEFAULT_CONFIG, initDatabaseSchema } from './db/schema.mjs';
 import { createCompoundRepo } from './db/compound-repo.mjs';
 import { createDistilleryRepo } from './db/distillery-repo.mjs';
+import { getPlatformEffectiveScopes } from './sync-policy.mjs';
 
 export { DEFAULT_CONFIG };
 
@@ -141,17 +142,118 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     } catch {}
   }
 
+  function normalizeInitializedScopes(list) {
+    if (!Array.isArray(list)) return [];
+    const out = new Set();
+    for (const raw of list) {
+      const s = String(raw || '').trim().toLowerCase();
+      if (/^[a-z0-9_-]{2,24}:(favorite|like)$/.test(s)) out.add(s);
+    }
+    return [...out].sort();
+  }
+
+  function normalizePlatformScopes(rawMap, fallbackScopes = ['favorite'], platforms = ['douyin']) {
+    const out = {};
+    const keys = new Set();
+    if (rawMap && typeof rawMap === 'object') {
+      for (const k of Object.keys(rawMap)) {
+        const pn = String(k || '').trim().toLowerCase();
+        if (/^[a-z0-9_-]{2,24}$/.test(pn)) keys.add(pn);
+      }
+    }
+    for (const p of (Array.isArray(platforms) ? platforms : ['douyin'])) {
+      const pn = String(p || '').trim().toLowerCase();
+      if (/^[a-z0-9_-]{2,24}$/.test(pn)) keys.add(pn);
+    }
+    for (const p of keys) {
+      out[p] = getPlatformEffectiveScopes(p, fallbackScopes, rawMap);
+    }
+    return out;
+  }
+
+  function inferInitializedScopesFromHistory(platforms = ['douyin'], scopes = ['favorite'], forceCurrentWhenCompleted = false, platformScopes = null) {
+    const out = new Set();
+    const addFromSource = (plat, src) => {
+      const p = String(plat || 'douyin').trim().toLowerCase();
+      if (!/^[a-z0-9_-]{2,24}$/.test(p)) return;
+      const s = String(src || '');
+      if (s === '收藏' || s === '赞+藏') out.add(`${p}:favorite`);
+      if (s === '喜爱' || s === '赞+藏') out.add(`${p}:like`);
+    };
+    try {
+      const vRows = db.prepare('SELECT DISTINCT platform, source_list FROM videos WHERE is_demo = 0').all();
+      for (const r of vRows) addFromSource(r.platform, r.source_list);
+    } catch {}
+    try {
+      const cRows = db.prepare('SELECT DISTINCT platform, source_list FROM cold_archive').all();
+      for (const r of cRows) addFromSource(r.platform, r.source_list);
+    } catch {}
+    if (forceCurrentWhenCompleted) {
+      for (const p of (Array.isArray(platforms) ? platforms : ['douyin'])) {
+        const pn = String(p || '').trim().toLowerCase();
+        if (!/^[a-z0-9_-]{2,24}$/.test(pn)) continue;
+        for (const sc of getPlatformEffectiveScopes(pn, scopes, platformScopes)) {
+          if (sc === 'favorite' || sc === 'like') out.add(`${pn}:${sc}`);
+        }
+      }
+    }
+    return [...out].sort();
+  }
+
+  function hasAnyHistoryData() {
+    try {
+      const v = db.prepare('SELECT 1 FROM videos WHERE is_demo = 0 LIMIT 1').get();
+      if (v) return true;
+      const c = db.prepare('SELECT 1 FROM cold_archive LIMIT 1').get();
+      if (c) return true;
+    } catch {}
+    return false;
+  }
+
   function getConfig() {
     const row = db.prepare("SELECT value_json FROM app_settings WHERE key = 'main_config'").get();
     const saved = row ? safeJsonParse(row.value_json, {}) : {};
+    const savedSched = saved.schedule || {};
+    const freq = ['daily', 'every_3_days', 'weekly', 'manual'].includes(savedSched.frequency)
+      ? savedSched.frequency
+      : (savedSched.enabled === false ? 'manual' : 'daily');
+    const normalizedPlatforms = Array.isArray(saved.platforms) && saved.platforms.length > 0
+      ? [...new Set(saved.platforms.map((p) => String(p || '').trim().toLowerCase()).filter((p) => /^[a-z0-9_-]{2,24}$/.test(p)))]
+      : [...DEFAULT_CONFIG.platforms];
+    const safePlatforms = normalizedPlatforms.length > 0 ? normalizedPlatforms : ['douyin'];
+    const normalizedFallbackScopes = Array.isArray(saved.scopes) && saved.scopes.length > 0
+      ? [...new Set(saved.scopes.filter((s) => ['favorite', 'like'].includes(s)))]
+      : [...DEFAULT_CONFIG.scopes];
+    const safeFallbackScopes = normalizedFallbackScopes.length > 0 ? normalizedFallbackScopes : ['favorite'];
     const merged = {
       ...DEFAULT_CONFIG,
       ...saved,
-      schedule: { ...DEFAULT_CONFIG.schedule, ...(saved.schedule || {}) },
+      platforms: safePlatforms,
+      scopes: safeFallbackScopes,
+      platform_scopes: normalizePlatformScopes(saved.platform_scopes, safeFallbackScopes, safePlatforms),
+      initialized_scopes: normalizeInitializedScopes(saved.initialized_scopes),
+      schedule: {
+        ...DEFAULT_CONFIG.schedule,
+        ...savedSched,
+        frequency: freq,
+        enabled: freq === 'manual' ? false : (savedSched.enabled !== undefined ? Boolean(savedSched.enabled) : true),
+        inbox_backlog_ask_threshold: Math.max(0, Math.min(500, Number(savedSched.inbox_backlog_ask_threshold ?? DEFAULT_CONFIG.schedule.inbox_backlog_ask_threshold))),
+        large_batch_ask_threshold: Math.max(0, Math.min(200, Number(savedSched.large_batch_ask_threshold ?? DEFAULT_CONFIG.schedule.large_batch_ask_threshold))),
+      },
       penetration: { ...DEFAULT_CONFIG.penetration, ...(saved.penetration || {}) },
       storage: { ...DEFAULT_CONFIG.storage, ...(saved.storage || {}) },
     };
-    if (!row) {
+    let dirty = false;
+    // Upgrade safety net: never re-trigger Top 15 cold start on existing libraries that already have real data or initial_completed=true
+    if (merged.initialized_scopes.length === 0 && (Boolean(merged.initial_completed) || hasAnyHistoryData())) {
+      const inferred = inferInitializedScopesFromHistory(merged.platforms, merged.scopes, Boolean(merged.initial_completed), merged.platform_scopes);
+      if (inferred.length > 0) {
+        merged.initialized_scopes = inferred;
+        merged.initial_completed = true;
+        dirty = true;
+      }
+    }
+    if (!row || dirty) {
       db.prepare("INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('main_config', ?, ?)")
         .run(JSON.stringify(merged), new Date().toISOString());
       writeConfigMirror(merged);
@@ -166,29 +268,88 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const validPlatforms = Array.isArray(patch.platforms)
       ? [...new Set(patch.platforms.map((p) => String(p || '').trim().toLowerCase()).filter((p) => /^[a-z0-9_-]{2,24}$/.test(p)))]
       : cur.platforms;
-    const validScopes = Array.isArray(patch.scopes)
-      ? patch.scopes.filter((s) => ['favorite', 'like'].includes(s))
+    const hasPatchPlatformScopes = Boolean(patch.platform_scopes && typeof patch.platform_scopes === 'object' && !Array.isArray(patch.platform_scopes));
+    const hasPatchScopes = Array.isArray(patch.scopes);
+    const validScopes = hasPatchScopes
+      ? [...new Set(patch.scopes.filter((s) => ['favorite', 'like'].includes(s)))]
       : cur.scopes;
+    const nextPlatforms = validPlatforms.length ? validPlatforms : ['douyin'];
+    const fallbackScopes = validScopes.length ? validScopes : ['favorite'];
+    let nextPlatformScopes;
+    let nextScopes;
+    if (hasPatchPlatformScopes) {
+      const mergedRaw = { ...(cur.platform_scopes || {}), ...patch.platform_scopes };
+      nextPlatformScopes = normalizePlatformScopes(mergedRaw, fallbackScopes, nextPlatforms);
+      if (hasPatchScopes) {
+        nextScopes = fallbackScopes;
+      } else {
+        const union = ['favorite', 'like'].filter((s) => nextPlatforms.some((p) => (nextPlatformScopes[p] || []).includes(s)));
+        nextScopes = union.length > 0 ? union : ['favorite'];
+      }
+    } else if (hasPatchScopes) {
+      nextScopes = fallbackScopes;
+      const overrideRaw = {};
+      for (const p of nextPlatforms) overrideRaw[p] = fallbackScopes;
+      nextPlatformScopes = normalizePlatformScopes({ ...(cur.platform_scopes || {}), ...overrideRaw }, fallbackScopes, nextPlatforms);
+    } else {
+      nextScopes = fallbackScopes;
+      nextPlatformScopes = normalizePlatformScopes(cur.platform_scopes, fallbackScopes, nextPlatforms);
+    }
+    let nextInitScopes;
+    if (Array.isArray(patch.initialized_scopes)) {
+      nextInitScopes = normalizeInitializedScopes(patch.initialized_scopes);
+    } else if (patch.initial_completed === true && (!cur.initialized_scopes || cur.initialized_scopes.length === 0)) {
+      // Backward compatibility for legacy callers that only set initial_completed=true
+      const seed = new Set(inferInitializedScopesFromHistory(nextPlatforms, nextScopes, true, nextPlatformScopes));
+      nextInitScopes = [...seed].sort();
+    } else {
+      // Keep existing initialized_scopes untouched so newly enabled platforms/scopes still run Top N cold start
+      nextInitScopes = normalizeInitializedScopes(cur.initialized_scopes);
+    }
+    const patchSched = patch.schedule || {};
+    const validFreqs = ['daily', 'every_3_days', 'weekly', 'manual'];
+    let nextFreq = validFreqs.includes(patchSched.frequency)
+      ? patchSched.frequency
+      : (cur.schedule.frequency || (cur.schedule.enabled ? 'daily' : 'manual'));
+    let nextEnabled = patchSched.enabled !== undefined ? Boolean(patchSched.enabled) : cur.schedule.enabled;
+    if (patchSched.frequency === 'manual') {
+      nextEnabled = false;
+    } else if (patchSched.frequency && patchSched.enabled === undefined) {
+      nextEnabled = true;
+    } else if (patchSched.enabled === true && nextFreq === 'manual' && !patchSched.frequency) {
+      nextFreq = 'daily';
+    }
+    const nextBacklogThr = patchSched.inbox_backlog_ask_threshold !== undefined
+      ? Math.max(0, Math.min(500, Math.round(Number(patchSched.inbox_backlog_ask_threshold) || 0)))
+      : Math.max(0, Math.min(500, Number(cur.schedule.inbox_backlog_ask_threshold ?? 40)));
+    const nextBatchThr = patchSched.large_batch_ask_threshold !== undefined
+      ? Math.max(0, Math.min(200, Math.round(Number(patchSched.large_batch_ask_threshold) || 0)))
+      : Math.max(0, Math.min(200, Number(cur.schedule.large_batch_ask_threshold ?? 25)));
     const next = {
-      platforms: validPlatforms.length ? validPlatforms : ['douyin'],
-      scopes: validScopes.length ? validScopes : ['favorite'],
+      platforms: nextPlatforms,
+      scopes: nextScopes,
+      platform_scopes: nextPlatformScopes,
       scope_confirmed:
         patch.scope_confirmed !== undefined
           ? Boolean(patch.scope_confirmed)
-          : (Array.isArray(patch.scopes) || Array.isArray(patch.platforms) ? true : Boolean(cur.scope_confirmed)),
+          : (hasPatchPlatformScopes || hasPatchScopes || Array.isArray(patch.platforms) ? true : Boolean(cur.scope_confirmed)),
       initial_top_n: Math.max(1, Math.min(100, Number(patch.initial_top_n ?? cur.initial_top_n) || 15)),
       incremental_only_after_init: patch.incremental_only_after_init !== undefined
         ? Boolean(patch.incremental_only_after_init)
         : cur.incremental_only_after_init,
       initial_completed: patch.initial_completed !== undefined
         ? Boolean(patch.initial_completed)
-        : cur.initial_completed,
+        : (cur.initial_completed || nextInitScopes.length > 0),
+      initialized_scopes: nextInitScopes,
       schedule: {
-        enabled: patch.schedule?.enabled !== undefined ? Boolean(patch.schedule.enabled) : cur.schedule.enabled,
-        time: /^\d{2}:\d{2}$/.test(patch.schedule?.time || '') ? patch.schedule.time : cur.schedule.time,
-        catch_up_on_boot: patch.schedule?.catch_up_on_boot !== undefined
-          ? Boolean(patch.schedule.catch_up_on_boot)
+        enabled: nextEnabled,
+        frequency: nextFreq,
+        time: /^\d{2}:\d{2}$/.test(patchSched.time || '') ? patchSched.time : cur.schedule.time,
+        catch_up_on_boot: patchSched.catch_up_on_boot !== undefined
+          ? Boolean(patchSched.catch_up_on_boot)
           : cur.schedule.catch_up_on_boot,
+        inbox_backlog_ask_threshold: nextBacklogThr,
+        large_batch_ask_threshold: nextBatchThr,
       },
       penetration: {
         max_keyframes:
@@ -299,6 +460,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       duration: row.duration || '',
       cover_url: row.cover_url || '',
       local_video_path: row.local_video_path || '',
+      media_released: Boolean(row.media_released),
       source_list: row.source_list || '收藏',
       digg_count: Number(row.digg_count || 0),
       comment_count: Number(row.comment_count || 0),
@@ -364,7 +526,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   const selectJoinedCompact = `
     SELECT
       v.id, v.video_key, v.platform, v.title, v.url, v.author, v.author_sec_uid, v.author_avatar,
-      v.published_at, v.collected_at, v.duration, v.cover_url, v.local_video_path, v.source_list,
+      v.published_at, v.collected_at, v.duration, v.cover_url, v.local_video_path, v.media_released, v.source_list,
       v.digg_count, v.comment_count, v.category, v.content_type, v.tags_json, v.rating,
       v.ad_flag, v.penetration_level, v.penetration_note, v.value_score, v.keyframes_json,
       v.contact_sheet_path, v.tldr, v.key_points_json, v.steps_json, v.resources_json,
@@ -502,7 +664,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     `);
     const updStmt = db.prepare(`
       UPDATE videos SET
-        platform = ?, title = ?, url = ?, author = ?, author_sec_uid = ?, author_avatar = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?,
+        platform = ?, title = ?, url = ?, author = ?, author_sec_uid = ?, author_avatar = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?, media_released = ?,
         source_list = ?, digg_count = ?, comment_count = ?, category = ?, content_type = ?, tags_json = ?, rating = ?, ad_flag = ?,
         penetration_level = ?, penetration_note = ?, value_score = ?, keyframes_json = ?, contact_sheet_path = ?,
         tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?,
@@ -586,6 +748,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             : (item.deconstruct_status && item.deconstruct_status !== 'none'
                 ? item.deconstruct_status
                 : (ex.deconstruct_status || 'none'));
+          const incomingLocalPath = String(item.local_video_path || '').trim();
+          const nextMediaReleased = incomingLocalPath ? 0 : Number(ex.media_released || 0);
           const next = {
             platform: plat || ex.platform || 'douyin',
             title: keepEdits ? ex.title : (item.title || ex.title),
@@ -598,6 +762,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             duration: item.duration || ex.duration,
             cover_url: keepEdits && ex.cover_url?.startsWith('/api/media/') ? ex.cover_url : (item.cover_url || ex.cover_url),
             local_video_path: item.local_video_path || ex.local_video_path || '',
+            media_released: nextMediaReleased,
             source_list: mergeSourceList(ex.source_list, item.source_list),
             digg_count: Math.max(Number(item.digg_count || 0), Number(ex.digg_count || 0)),
             comment_count: Math.max(Number(item.comment_count || 0), Number(ex.comment_count || 0)),
@@ -636,6 +801,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             next.author_sec_uid === (ex.author_sec_uid || '') &&
             next.cover_url === ex.cover_url &&
             next.local_video_path === (ex.local_video_path || '') &&
+            next.media_released === Number(ex.media_released || 0) &&
             next.source_list === ex.source_list &&
             next.tldr === ex.tldr &&
             next.pitfalls === (ex.pitfalls || '') &&
@@ -657,7 +823,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             skipped += 1;
           } else {
             updStmt.run(
-              next.platform, next.title, next.url, next.author, next.author_sec_uid, next.author_avatar, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path,
+              next.platform, next.title, next.url, next.author, next.author_sec_uid, next.author_avatar, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path, next.media_released,
               next.source_list, next.digg_count, next.comment_count, next.category, next.content_type, next.tags_json, next.rating, next.ad_flag,
               next.penetration_level, next.penetration_note, next.value_score, next.keyframes_json, next.contact_sheet_path,
               next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.comment_highlights, next.comments_json, next.creator_zone,
@@ -1059,12 +1225,98 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     return updated;
   }
 
+  function cleanupVideoMediaAssets(videoRow, mediaDir) {
+    if (!videoRow || videoRow.is_demo || !mediaDir) return 0;
+    const baseMedia = path.resolve(mediaDir);
+    const candidateRels = new Set();
+    const pushRel = (src) => {
+      const s = String(src || '').trim();
+      if (!s.startsWith('/api/media/')) return;
+      const rel = s.replace(/^\/api\/media\//, '').replace(/^\/+/, '').split('?')[0].split('#')[0];
+      if (rel) candidateRels.add(rel);
+    };
+    pushRel(videoRow.local_video_path);
+    pushRel(videoRow.cover_url);
+    pushRel(videoRow.contact_sheet_path);
+    const kfs = safeJsonParse(videoRow.keyframes_json, []);
+    if (Array.isArray(kfs)) {
+      for (const kf of kfs) {
+        if (kf && typeof kf === 'object') pushRel(kf.src);
+      }
+    }
+    if (!candidateRels.size) return 0;
+
+    // Collect references from all remaining videos so shared media assets are never unlinked
+    const remainingRows = db
+      .prepare('SELECT local_video_path, cover_url, contact_sheet_path, keyframes_json FROM videos')
+      .all();
+    const stillUsedRels = new Set();
+    const recordRef = (src) => {
+      const s = String(src || '').trim();
+      if (!s.startsWith('/api/media/')) return;
+      const rel = s.replace(/^\/api\/media\//, '').replace(/^\/+/, '').split('?')[0].split('#')[0];
+      if (rel) stillUsedRels.add(rel);
+    };
+    for (const r of remainingRows) {
+      recordRef(r.local_video_path);
+      recordRef(r.cover_url);
+      recordRef(r.contact_sheet_path);
+      const rkfs = safeJsonParse(r.keyframes_json, []);
+      if (Array.isArray(rkfs)) {
+        for (const kf of rkfs) {
+          if (kf && typeof kf === 'object') recordRef(kf.src);
+        }
+      }
+    }
+
+    let freedBytes = 0;
+    const touchedDirs = new Set();
+    for (const rel of candidateRels) {
+      if (stillUsedRels.has(rel)) continue;
+      const abs = path.resolve(baseMedia, rel);
+      const checkRel = path.relative(baseMedia, abs);
+      if (!checkRel || checkRel.startsWith('..') || path.isAbsolute(checkRel)) continue;
+      if (fs.existsSync(abs)) {
+        try {
+          const st = fs.statSync(abs);
+          if (st.isFile()) {
+            freedBytes += st.size || 0;
+            fs.unlinkSync(abs);
+            let curDir = path.dirname(abs);
+            while (curDir && path.resolve(curDir) !== baseMedia) {
+              const dirRel = path.relative(baseMedia, curDir);
+              if (!dirRel || dirRel.startsWith('..') || path.isAbsolute(dirRel)) break;
+              touchedDirs.add(curDir);
+              curDir = path.dirname(curDir);
+            }
+          }
+        } catch {}
+      }
+    }
+
+    // Remove empty media subdirectories deepest-first (never removes mediaDir itself or distillery/)
+    const sortedDirs = [...touchedDirs].sort((a, b) => b.length - a.length);
+    for (const dir of sortedDirs) {
+      try {
+        if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) {
+          fs.rmdirSync(dir);
+        }
+      } catch {}
+    }
+    return freedBytes;
+  }
+
   function deleteItem(id) {
     const existing = db.prepare('SELECT * FROM videos WHERE id = ?').get(Number(id));
     if (!existing) return false;
     const ok = db.prepare('DELETE FROM videos WHERE id = ?').run(Number(id)).changes > 0;
     if (ok) {
       fts.deleteVideoRow(Number(id));
+      // Purge any orphan compound_tasks targeting this deleted video
+      try {
+        db.prepare("DELETE FROM compound_tasks WHERE (target_type = 'video' AND target_id = ?) OR (video_key != '' AND video_key = ?)")
+          .run(Number(id), existing.video_key || '');
+      } catch {}
       // NEVER cascade-delete user's personal distilled notes! Mark their source video entry as released.
       try {
         markSourceVideoReleasedInNotes(Number(id), existing.video_key || '');
@@ -1088,6 +1340,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
               comment_count: Number(existing.comment_count || 0),
               value_score: Number(existing.value_score || 0),
               published_at: existing.published_at || '',
+              user_deleted: 1,
             },
           ]);
         } catch {}
@@ -1097,10 +1350,27 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     return ok;
   }
 
-  function setLocalVideoPath(id, relPath) {
+  function deleteItemWithCleanup(id, mediaDir = '') {
+    const existing = db.prepare('SELECT * FROM videos WHERE id = ?').get(Number(id));
+    if (!existing) return { deleted: false, freed_bytes: 0 };
+    const deleted = deleteItem(id);
+    if (!deleted) return { deleted: false, freed_bytes: 0 };
+    const freedBytes = cleanupVideoMediaAssets(existing, mediaDir);
+    return { deleted: true, freed_bytes: freedBytes };
+  }
+
+  function setLocalVideoPath(id, relPath, opts = {}) {
+    const existing = db.prepare('SELECT id, video_key FROM videos WHERE id = ?').get(Number(id));
+    const cleanPath = String(relPath || '').trim();
+    const markReleased = cleanPath ? 0 : (opts.markReleased === false ? 0 : 1);
     const now = new Date().toISOString();
-    db.prepare('UPDATE videos SET local_video_path = ?, updated_at = ? WHERE id = ?')
-      .run(String(relPath || ''), now, Number(id));
+    db.prepare('UPDATE videos SET local_video_path = ?, media_released = ?, updated_at = ? WHERE id = ?')
+      .run(cleanPath, markReleased, now, Number(id));
+    if (markReleased === 1 && existing) {
+      try {
+        markSourceMediaReleasedInNotes(Number(id), existing.video_key || '');
+      } catch {}
+    }
     return getItemById(id);
   }
 
@@ -1111,8 +1381,19 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const sets = ['updated_at = ?'];
     const vals = [now];
     if (patch.local_video_path !== undefined) {
+      const cleanLocal = String(patch.local_video_path || '').trim();
       sets.push('local_video_path = ?');
-      vals.push(String(patch.local_video_path || ''));
+      vals.push(cleanLocal);
+      if (cleanLocal) {
+        sets.push('media_released = ?');
+        vals.push(0);
+      } else if (patch.media_released !== undefined) {
+        sets.push('media_released = ?');
+        vals.push(patch.media_released ? 1 : 0);
+      }
+    } else if (patch.media_released !== undefined) {
+      sets.push('media_released = ?');
+      vals.push(patch.media_released ? 1 : 0);
     }
     if (patch.duration !== undefined && String(patch.duration).trim()) {
       sets.push('duration = ?');
@@ -1215,7 +1496,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             } catch {}
           }
         }
-        setLocalVideoPath(id, '');
+        setLocalVideoPath(id, '', { markReleased: true });
         affected += 1;
         touched.push(id);
       }
@@ -1226,20 +1507,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     } else if (action === 'delete') {
       const baseMedia = mediaDir ? path.resolve(mediaDir) : '';
       for (const id of uniqueIds) {
-        const cur = getItemById(id);
-        if (!cur) continue;
-        if (!cur.is_demo && baseMedia && cur.local_video_path) {
-          const rel = String(cur.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-          const abs = path.resolve(baseMedia, rel);
-          const checkRel = path.relative(baseMedia, abs);
-          if (checkRel && !checkRel.startsWith('..') && !path.isAbsolute(checkRel) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-            try {
-              freedBytes += fs.statSync(abs).size || 0;
-              fs.unlinkSync(abs);
-            } catch {}
-          }
-        }
-        if (deleteItem(id)) {
+        const delRes = deleteItemWithCleanup(id, baseMedia);
+        if (delRes.deleted) {
+          freedBytes += delRes.freed_bytes || 0;
           affected += 1;
           touched.push(id);
         }
@@ -1266,17 +1536,20 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       ? db.prepare('SELECT video_key, penetration_level FROM videos WHERE is_demo = 0 AND platform = ?').all(p)
       : db.prepare('SELECT video_key, penetration_level FROM videos WHERE is_demo = 0').all();
     const coldRows = p
-      ? db.prepare('SELECT video_key, source_list FROM cold_archive WHERE platform = ?').all(p)
-      : db.prepare('SELECT video_key, source_list FROM cold_archive').all();
+      ? db.prepare('SELECT video_key, source_list, user_deleted FROM cold_archive WHERE platform = ?').all(p)
+      : db.prepare('SELECT video_key, source_list, user_deleted FROM cold_archive').all();
     const coldSources = new Map();
+    const userDeleted = new Set();
     for (const r of coldRows) {
       coldSources.set(r.video_key, r.source_list || '收藏');
+      if (Number(r.user_deleted || 0) === 1) userDeleted.add(r.video_key);
     }
     return {
       penetrated: new Set(penetratedRows.map((r) => r.video_key)),
       l1Failed: new Set(penetratedRows.filter((r) => r.penetration_level === 'L1').map((r) => r.video_key)),
       cold: new Set(coldRows.map((r) => r.video_key)),
       coldSources,
+      userDeleted,
     };
   }
 
@@ -1331,17 +1604,20 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   function archiveColdItems(items = []) {
     if (!Array.isArray(items) || !items.length) return 0;
     const now = new Date().toISOString();
+    const checkDelStmt = db.prepare('SELECT user_deleted FROM cold_archive WHERE video_key = ?');
     const stmt = db.prepare(`
       INSERT OR REPLACE INTO cold_archive (
         video_key, platform, video_id, title, author, url, source_list,
-        digg_count, comment_count, value_score, published_at, seen_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        digg_count, comment_count, value_score, published_at, seen_at, user_deleted
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let count = 0;
     db.exec('BEGIN');
     try {
       for (const it of items) {
         if (!it?.video_key) continue;
+        const prev = checkDelStmt.get(it.video_key);
+        const stickyDeleted = (prev && Number(prev.user_deleted || 0) === 1) || Number(it.user_deleted || 0) === 1 ? 1 : 0;
         stmt.run(
           it.video_key,
           it.platform || 'douyin',
@@ -1354,7 +1630,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
           Number(it.comment_count || 0),
           Number(it.value_score || 0),
           String(it.published_at || ''),
-          now
+          now,
+          stickyDeleted
         );
         count += 1;
       }
@@ -1420,6 +1697,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   });
   const {
     markSourceVideoReleasedInNotes,
+    markSourceMediaReleasedInNotes,
+    reconcileDistilleryMirrors,
     getDistilledNoteById,
     listDistilledNotes,
     createDistilledNote,
@@ -1461,8 +1740,16 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     // Lightweight SQL projection: skips raw_text, transcript, keyframes_json, comments_json, steps_json, deconstruct_json
     const allRows = db.prepare(selectStatsProjection).all();
     const followedCreators = listFollowedCreators('follow');
-    const followSecSet = new Set(followedCreators.map((c) => c.sec_uid).filter(Boolean));
-    const followNickSet = new Set(followedCreators.map((c) => c.nickname.toLowerCase()).filter(Boolean));
+    const followSecSet = new Set(
+      followedCreators
+        .filter((c) => c.sec_uid)
+        .map((c) => `${String(c.platform || 'douyin').trim().toLowerCase()}:${String(c.sec_uid).trim()}`)
+    );
+    const followNickSet = new Set(
+      followedCreators
+        .filter((c) => c.nickname)
+        .map((c) => `${String(c.platform || 'douyin').trim().toLowerCase()}:${String(c.nickname).trim().toLowerCase()}`)
+    );
     const benchCreators = listFollowedCreators('benchmark');
     const pendingBenchTasks = db.prepare("SELECT COUNT(*) AS cnt FROM compound_tasks WHERE status IN ('pending', 'running')").get();
 
@@ -1510,7 +1797,12 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       if (rating >= 4) counts.high_rating += 1;
 
       const author = row.author || '';
-      if (!isDemo && ((row.author_sec_uid && followSecSet.has(row.author_sec_uid)) || (author && followNickSet.has(author.toLowerCase())))) {
+      const rowPlat = String(row.platform || 'douyin').trim().toLowerCase();
+      if (
+        !isDemo &&
+        ((row.author_sec_uid && followSecSet.has(`${rowPlat}:${String(row.author_sec_uid).trim()}`)) ||
+          (author && followNickSet.has(`${rowPlat}:${author.toLowerCase()}`)))
+      ) {
         creatorZoneCount += 1;
       }
 
@@ -1523,10 +1815,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       const cat = row.custom_category ? row.custom_category : (row.category || '未分类');
       catMap.set(cat, (catMap.get(cat) || 0) + 1);
       if (author) {
-        const a = authorMap.get(author) || { name: author, platform: plat, count: 0, sum: 0, rated: 0 };
+        const authorKey = `${plat}:${author.toLowerCase()}`;
+        const a = authorMap.get(authorKey) || { name: author, platform: plat, count: 0, sum: 0, rated: 0 };
         a.count += 1;
         if (rating > 0) { a.sum += rating; a.rated += 1; }
-        authorMap.set(author, a);
+        authorMap.set(authorKey, a);
       }
       const customTags = safeJsonParse(row.custom_tags_json, []);
       const tags = Array.isArray(customTags) && customTags.length > 0 ? customTags : safeJsonParse(row.tags_json, []);
@@ -1625,11 +1918,13 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     syncPlatformAccountsWithConfig,
     batchUpdateItems,
     deleteItem,
+    deleteItemWithCleanup,
     ftsEnabled: fts.enabled,
     rebuildFtsIndex: () => fts.rebuildIfNeeded(true),
     getPlatforms,
     listFollowedCreators,
     upsertFollowedCreator,
+    reconcileCreatorZoneFlags,
     removeFollowedCreator,
     markCreatorSynced,
     listCreatorZoneItems,
@@ -1644,6 +1939,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     getCompoundStudioOverview,
     distilleryDir,
     distilleryAssetsDir,
+    reconcileDistilleryMirrors,
     listDistilledNotes,
     getDistilledNoteById,
     createDistilledNote,

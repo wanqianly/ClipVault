@@ -108,10 +108,10 @@ export function ChannelsDropOverlay({ onUploaded }: ChannelsDropOverlayProps) {
               <div className="mx-auto mb-3 h-14 w-14 rounded-2xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center">
                 <Upload className="h-7 w-7" />
               </div>
-              <h3 className="text-[17px] font-semibold text-[var(--cv-text-primary)]">
+              <h3 className="text-[17px] font-semibold text-[var(--cv-ink)]">
                 松手即可直投微信视频号 / 本地收件箱
               </h3>
-              <p className="mt-1.5 text-[12.5px] text-[var(--cv-text-secondary)] leading-relaxed">
+              <p className="mt-1.5 text-[12.5px] text-[var(--cv-ink-2)] leading-relaxed">
                 支持 MP4 / MOV / MKV / WEBM，零风控直通 ClipVault 穿透流水线，交由你的 AI Agent 自动提取字幕、关键帧与干货卡片。
               </p>
             </div>
@@ -140,10 +140,10 @@ export function ChannelsDropOverlay({ onUploaded }: ChannelsDropOverlayProps) {
                     <Film className="h-4.5 w-4.5" />
                   </div>
                   <div>
-                    <h3 className="text-[14.5px] font-semibold text-[var(--cv-text-primary)]">
+                    <h3 className="text-[14.5px] font-semibold text-[var(--cv-ink)]">
                       直投本地视频到视频号收件箱（{pendingFiles.length} 个文件）
                     </h3>
-                    <p className="text-[11.5px] text-[var(--cv-text-secondary)]">
+                    <p className="text-[11.5px] text-[var(--cv-ink-2)]">
                       存入 data/channels_inbox 后由 Agent 自动转写与总结
                     </p>
                   </div>
@@ -152,17 +152,17 @@ export function ChannelsDropOverlay({ onUploaded }: ChannelsDropOverlayProps) {
                   type="button"
                   disabled={uploading}
                   onClick={() => setPendingFiles([])}
-                  className="h-7 w-7 rounded-lg flex items-center justify-center text-[var(--cv-text-tertiary)] hover:bg-[var(--cv-surface-hover)] cursor-pointer"
+                  className="h-7 w-7 rounded-lg flex items-center justify-center text-[var(--cv-ink-muted)] hover:bg-[var(--cv-hover)] cursor-pointer"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
 
-              <div className="max-h-28 overflow-y-auto rounded-xl border border-[var(--cv-border)] bg-[var(--cv-surface-subtle)] p-2.5 space-y-1 text-[11.5px]">
+              <div className="max-h-28 overflow-y-auto rounded-xl border border-[var(--cv-border)] bg-[var(--cv-inset)] p-2.5 space-y-1 text-[11.5px]">
                 {pendingFiles.map((f) => (
                   <div key={f.name} className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[var(--cv-text-primary)]">{f.name}</span>
-                    <span className="shrink-0 font-mono text-[var(--cv-text-tertiary)]">
+                    <span className="truncate text-[var(--cv-ink)]">{f.name}</span>
+                    <span className="shrink-0 font-mono text-[var(--cv-ink-muted)]">
                       {(f.size / (1024 * 1024)).toFixed(1)} MB
                     </span>
                   </div>
@@ -172,7 +172,7 @@ export function ChannelsDropOverlay({ onUploaded }: ChannelsDropOverlayProps) {
               <div className="space-y-2.5">
                 {pendingFiles.length === 1 && (
                   <div>
-                    <label className="block text-[11.5px] text-[var(--cv-text-secondary)] mb-1">视频标题（可选）</label>
+                    <label className="block text-[11.5px] text-[var(--cv-ink-2)] mb-1">视频标题（可选）</label>
                     <input
                       value={titleOverride}
                       onChange={(e) => setTitleOverride(e.target.value)}
@@ -182,7 +182,7 @@ export function ChannelsDropOverlay({ onUploaded }: ChannelsDropOverlayProps) {
                   </div>
                 )}
                 <div>
-                  <label className="block text-[11.5px] text-[var(--cv-text-secondary)] mb-1">博主 / 来源备注（可选）</label>
+                  <label className="block text-[11.5px] text-[var(--cv-ink-2)] mb-1">博主 / 来源备注（可选）</label>
                   <input
                     value={authorOverride}
                     onChange={(e) => setAuthorOverride(e.target.value)}

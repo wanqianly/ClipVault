@@ -51,6 +51,7 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
   const weakKeyframes = [];
   const missingComments = [];
   let checkedEmptySkipped = 0;
+  let releasedMediaSkipped = 0;
   const sevenDaysMs = 7 * 86400 * 1000;
   const nowMs = Date.now();
 
@@ -89,7 +90,11 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
 
     if (!isNote && it.url) {
       if (!it.local_video_path) {
-        missingVideo.push({ id: it.id, video_key: it.video_key, platform: it.platform, title: it.title, duration: it.duration });
+        if (it.media_released) {
+          releasedMediaSkipped += 1;
+        } else {
+          missingVideo.push({ id: it.id, video_key: it.video_key, platform: it.platform, title: it.title, duration: it.duration });
+        }
       } else {
         const rel = String(it.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
         const abs = path.resolve(mediaDir, rel);
@@ -147,6 +152,7 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
       weak_keyframes: weakKeyframes.length,
       missing_comments: missingComments.length,
       checked_empty_skipped: checkedEmptySkipped,
+      released_media_skipped: releasedMediaSkipped,
     },
   };
 }
@@ -154,19 +160,19 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
 export function extractVideoIdForBackfill(item) {
   const vk = String(item?.video_key || '');
   const fromKey = vk.includes(':') ? vk.split(':').slice(1).join(':') : '';
-  if (fromKey && !/^demo/i.test(fromKey)) return fromKey;
   const url = String(item?.url || '');
   const mDy = url.match(/\/(?:video|note|slides)\/(\d+)/);
-  if (mDy) return mDy[1];
   const mBv = url.match(/(BV[0-9A-Za-z]{10})/);
-  if (mBv) return mBv[1];
   const mYt = url.match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/);
-  if (mYt) return mYt[1];
-  const mXhs = url.match(/\/explore\/([a-f0-9]{16,})/i);
-  if (mXhs) return mXhs[1];
+  const mXhs = url.match(/\/(?:explore|discovery\/item)\/([a-f0-9]{16,})/i);
   const mKs = url.match(/\/short-video\/([A-Za-z0-9_-]+)/);
-  if (mKs) return mKs[1];
-  return '';
+  const fromUrl = mDy?.[1] || mBv?.[1] || mYt?.[1] || mXhs?.[1] || mKs?.[1] || '';
+
+  if (fromKey && !/^demo/i.test(fromKey)) {
+    const isSyntheticHash = /^(?:h_[a-f0-9]+|url_)/i.test(fromKey);
+    if (!isSyntheticHash || !fromUrl) return fromKey;
+  }
+  return fromUrl;
 }
 
 export async function backfillMissingComments({

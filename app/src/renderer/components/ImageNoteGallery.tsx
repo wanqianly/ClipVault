@@ -51,9 +51,9 @@ export function ImageNoteGallery({
 
   if (!current) {
     return (
-      <div className="flex flex-col items-center justify-center rounded-2xl border border-[var(--cv-border)] bg-[var(--cv-surface-subtle)] py-16 text-center">
-        <ImageIcon className="h-9 w-9 text-[var(--cv-text-tertiary)] mb-2" />
-        <p className="text-[13px] font-medium text-[var(--cv-text-secondary)]">暂无图文画廊图片</p>
+      <div className="flex flex-col items-center justify-center rounded-2xl border border-[var(--cv-border)] bg-[var(--cv-inset)] py-16 text-center">
+        <ImageIcon className="h-9 w-9 text-[var(--cv-ink-muted)] mb-2" />
+        <p className="text-[13px] font-medium text-[var(--cv-ink-2)]">暂无图文画廊图片</p>
       </div>
     );
   }

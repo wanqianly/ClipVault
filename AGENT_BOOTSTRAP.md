@@ -1,9 +1,9 @@
-# ClipVault 3.2 Agent 执行手册（AGENT_BOOTSTRAP.md）
+# ClipVault 3.5 Agent 执行手册（AGENT_BOOTSTRAP.md）
 
 > 专供外部 AI Agent（豆包、腾讯 WorkBuddy、Codex、Antigravity、Claude、DeepSeek、OpenClaw、Cursor 等）直接执行。
 > **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、依赖安装、6 大平台登录提醒、全量穿透、视频本地可播、历史热评补齐、整库 ZIP 备份、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
 
-## 3.2 原生 6 大平台专精、三域强隔离与 AI 剪辑生态铁律
+## 3.5 原生 6 大平台专精、三域强隔离与 AI 剪辑生态铁律
 
 1. **6 大原生平台专精**：
    - `douyin`（抖音）：收藏/喜爱/重点博主、高赞热评、防错片时长校验、3 级自动寻人；
@@ -50,9 +50,9 @@
    - 缺 Python 依赖 → 静默执行 `pip install -r "<app_root>/requirements.txt"`；
    - `browser.ok === false` → 执行 `python -m playwright install chromium`（Windows 默认优先复用系统 Edge）；
    - `auth.douyin.connected === false` → 请主人在桌面端「穿透策略与战报 → 扫码登录」或通过 `node "<pipeline_cli>" login --platform douyin` 扫码一次。
-4. **首次接入确认范围（若 `config.scope_confirmed === false` 且尚未完成冷启动）**：用 1 句大白话跟主人确认「收哪个平台（默认抖音）、只收收藏 / 只收喜爱 / 都要（推荐仅收藏）、每晚几点定时（默认 23:00）」，拿到回复后立即执行：
+4. **首次接入确认范围（若 `config.scope_confirmed === false` 且尚未完成冷启动）**：用 1 句大白话跟主人确认「收哪些平台（默认抖音）、**各平台分别**只收收藏 / 只收喜爱点赞 / 都要（推荐默认仅收藏；视频号仅支持本地 MP4 / 收件箱）、每晚几点定时（默认 23:00）」，拿到回复后立即写入按平台独立的 `platform_scopes`：
    ```bash
-   node "<pipeline_cli>" config --set-json '{"platforms":["douyin"],"scopes":["favorite"],"scope_confirmed":true,"schedule":{"time":"23:00"}}'
+   node "<pipeline_cli>" config --set-json '{"platforms":["douyin"],"platform_scopes":{"douyin":["favorite"]},"scope_confirmed":true,"schedule":{"time":"23:00"}}'
    ```
 
 **完成标准**：`doctor --json` 报告依赖、浏览器与目标平台登录态均为就绪，且抓取范围已与主人确认。
@@ -66,9 +66,10 @@ node "<pipeline_cli>" plan
 
 逐项检查 `data/work/plan_latest.json` 的 4 个分支：
 1. 若 `plan` 返回 `ok: false`（如 `partial_catalog_failure` / `catalog_timeout`），说明某列表在显式窗重试后仍未抓到，**严禁当作 0 新增跳过**，先排查登录/网络后重试 `plan`。
-2. `creators_needing_agent_action` 非空 → 仅在自动寻人遇到多个重名候选时，把候选（昵称 + 粉丝数 + 简介）发给主人确认哪一位，再运行 `node "<pipeline_cli>" follow --nickname "<昵称>" --url "<候选链接>"` 并重跑 `plan`。
-3. `creator_selection_pools` 非空 → 最近 48 小时新作全收 + 结合主人记忆从近 1 年（365 天内）候选中挑出最值钱的 15 条精品；已初始化博主增量仅抓上次同步后新作，不再误穿老片。
-4. **常规范围与复利工作站拆解**：常规范围按主人配置收录（首次 Top 15，之后全量增量）；同时检查 `plan_latest.json` 中的 `compound_benchmark_summary`，对「复利视频工作站」排期（`next`）或立即（`now`）的对标博主/视频完成深度爆款拆解（黄金 3 秒钩子、5 段式节奏切片、爆款成因、评论区痛点选题、一键复刻脚本骨架与分镜表），通过 `node "<pipeline_cli>" compound-commit <file.json>` 或 MCP `clipvault_compound_commit` 提交（保持 `workspace_scope='benchmark'` 隔离）。顺手检查 `repair_queue_summary` 必要时跑 `node "<pipeline_cli>" repair` 自愈。
+2. **拿不准就多问主人（必查 `requires_user_confirmation` / `agent_questions_for_user`）**：每次跑完 `plan` 后，只要 `agent_questions_for_user` 非空（涵盖：未看积压超过阈值、单次新增条数过多、新开了未初始化平台/范围、重点博主重名/精选方向拿不准、本地空间 ≥80%），请把问题合并成自然大白话并附首推方案先问主人一句，等主人拍板后再跑 `prepare`。
+3. `creators_needing_agent_action` 非空 → 仅在自动寻人遇到多个重名候选时，把候选（昵称 + 粉丝数 + 简介）发给主人确认哪一位，再运行 `node "<pipeline_cli>" follow --nickname "<昵称>" --url "<候选链接>"` 并重跑 `plan`。
+4. `creator_selection_pools` 非空 → 最近 48 小时新作全收 + 结合主人记忆从近 1 年（365 天内）候选中挑出最值钱的 15 条精品；已初始化博主增量仅抓上次同步后新作，不再误穿老片。
+5. **常规范围与复利工作站拆解**：按 `(平台 + 范围)` 独立追踪冷启动（新开 B 站 / 小红书 / 喜爱时仅做该新源 Top 15 冷启动，老源升级绝不重算）；常规已初始化源按增量收录；同时检查 `plan_latest.json` 中的 `compound_benchmark_summary`，对「复利视频工作站」排期（`next`）或立即（`now`）的对标博主/视频完成深度爆款拆解（黄金 3 秒钩子、5 段式节奏切片、爆款成因、评论区痛点选题、一键复刻脚本骨架与分镜表），通过 `node "<pipeline_cli>" compound-commit <file.json>` 或 MCP `clipvault_compound_commit` 提交（保持 `workspace_scope='benchmark'` 隔离）。顺手检查 `repair_queue_summary` 必要时跑 `node "<pipeline_cli>" repair` 自愈。
 
 **完成标准**：得到完整且无 `incomplete_scopes` 阻断的待穿透 `video_key` 列表。
 

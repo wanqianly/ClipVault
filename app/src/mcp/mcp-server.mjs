@@ -27,9 +27,9 @@ const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json
 const APP_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '3.3.0');
+    return String(pkg.version || '3.5.0');
   } catch {
-    return '3.3.0';
+    return '3.5.0';
   }
 })();
 
@@ -191,12 +191,12 @@ const TOOLS = [
   },
   {
     name: 'clipvault_manage_config',
-    description: '读取或修改 ClipVault 2.0 穿透配置、视频存储上限/提醒阈值与主人风格记忆规则（如定时时间、平台范围、语音模型、storage.max_limit_gb、storage.warn_thresholds_gb、storage.video_codec_preset、新增风格偏好规则）。日常维护全部归 Agent 处理。',
+    description: '读取或修改 ClipVault 穿透配置、按平台独立抓取范围（platform_scopes）、视频存储上限/提醒阈值与主人风格记忆规则（如定时时间、平台范围、语音模型、storage.max_limit_gb、storage.warn_thresholds_gb、storage.video_codec_preset、新增风格偏好规则）。日常维护全部归 Agent 处理。',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['get', 'update_config', 'add_style_rule'], description: '默认 get' },
-        config_patch: { type: 'object', description: 'action=update_config 时传入的部分配置对象（如 {"schedule":{"time":"22:30"}} 或 {"storage":{"max_limit_gb":15,"warn_thresholds_gb":[1,3,5,8,12]}}）' },
+        config_patch: { type: 'object', description: 'action=update_config 时传入的部分配置对象（如 {"platform_scopes":{"douyin":["favorite"],"bilibili":["favorite","like"]}} 或 {"schedule":{"time":"22:30"}} 或 {"storage":{"max_limit_gb":15,"warn_thresholds_gb":[1,3,5,8,12]}}）' },
         style_rule: { type: 'string', description: 'action=add_style_rule 时传入的一条风格偏好规则' },
       },
     },

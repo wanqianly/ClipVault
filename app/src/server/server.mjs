@@ -9,6 +9,7 @@ import { createDatabase } from './db.mjs';
 import { parseClipInput, getBeijingDateString, detectPlatform, computeVideoKey, normalizeDuration } from './parser.mjs';
 import { listAdapters, getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { evaluateScheduleStatus } from './schedule.mjs';
+import { formatPlatformScopesSummary } from './sync-policy.mjs';
 import { resolvePythonBin, resolveRuntimePaths, writeActiveRuntimePointer } from './paths.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard, invalidateStorageCache } from './video-cache.mjs';
 import { resolveDemoAssetsDir } from './demo-showcase.mjs';
@@ -22,7 +23,12 @@ import {
 } from './compound-engine.mjs';
 import { createVaultBackup, listBackups, restoreVaultBackup } from './backup-manager.mjs';
 import { backfillMissingComments, scanRepairQueue } from './repair-engine.mjs';
-import { parseSha256SumsText } from './updater-utils.mjs';
+import {
+  buildDownloadCandidates,
+  buildPrimaryMirrorUrl,
+  extractAssetSha256,
+  parseSha256SumsText,
+} from './updater-utils.mjs';
 import { isAllowedLocalRequest } from './request-guard.mjs';
 import { runDoctorCheck } from './doctor.mjs';
 import { ALLOWED_ENV_ACTIONS, cancelInstallJob, getInstallStatus, startInstallJob } from './env-installer.mjs';
@@ -59,7 +65,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.3.0';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.5.0';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -218,27 +224,45 @@ async function checkGithubUpdate(force = false) {
     const d = resp.data;
     const latest = String(d.tag_name || '').replace(/^v/i, '').trim() || APP_VERSION;
     const rawAssets = Array.isArray(d.assets)
-      ? d.assets.map((a) => ({
-          name: String(a.name || ''),
-          size: Number(a.size || 0),
-          size_mb: Number(((Number(a.size || 0)) / (1024 * 1024)).toFixed(2)),
-          url: String(a.browser_download_url || ''),
-        }))
+      ? d.assets.map((a) => {
+          const url = String(a.browser_download_url || '');
+          const name = String(a.name || '');
+          const isExe = /\.exe$/i.test(name);
+          return {
+            name,
+            size: Number(a.size || 0),
+            size_mb: Number(((Number(a.size || 0)) / (1024 * 1024)).toFixed(2)),
+            url,
+            digest: String(a.digest || ''),
+            mirror_url: isExe ? buildPrimaryMirrorUrl(url) : '',
+          };
+        })
       : [];
-    // Best-effort fetch SHA256SUMS.txt from the same release so the desktop updater verifies exact hash!
+    // Prefer GitHub API native asset.digest; only fall back to SHA256SUMS.txt across mirror routes when missing
     let shaMap = {};
-    const shaAsset = rawAssets.find((a) => /^sha256sums(\.txt)?$/i.test(a.name) && a.url);
+    const needSumsFallback = rawAssets.some((a) => /\.exe$/i.test(a.name) && !extractAssetSha256(a));
+    const shaAsset = needSumsFallback
+      ? rawAssets.find((a) => /^sha256sums(\.txt)?$/i.test(a.name) && a.url)
+      : null;
     if (shaAsset) {
-      try {
-        const shaResp = await fetchHttpsText(shaAsset.url, 3800);
-        if (shaResp.status === 200 && shaResp.text) {
-          shaMap = parseSha256SumsText(shaResp.text);
-        }
-      } catch {}
+      const shaCandidates = buildDownloadCandidates(shaAsset.url, false);
+      for (const candidate of shaCandidates) {
+        try {
+          const shaResp = await fetchHttpsText(candidate.url, 3800);
+          if (shaResp.status === 200 && shaResp.text) {
+            shaMap = parseSha256SumsText(shaResp.text);
+            if (Object.keys(shaMap).length > 0) break;
+          }
+        } catch {}
+      }
     }
     const assets = rawAssets.map((a) => ({
-      ...a,
-      sha256: shaMap[a.name] || '',
+      name: a.name,
+      size: a.size,
+      size_mb: a.size_mb,
+      url: a.url,
+      mirror_url: a.mirror_url,
+      sha256: extractAssetSha256(a, shaMap),
     }));
     const notes = String(d.body || '').replace(/\r\n/g, '\n').trim().slice(0, 1200);
     const snapshot = {
@@ -920,7 +944,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/integration') {
       const cfg = store.getConfig();
       const platLabel = cfg.platforms.join(' / ');
-      const scopeLabel = cfg.scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join(' + ');
+      const scopeLabel = formatPlatformScopesSummary(cfg.platforms, cfg.scopes, cfg.platform_scopes);
       const storageMaxGb = cfg.storage?.max_limit_gb || 10;
       const pipelinePath = path.join(__dirname, 'pipeline.mjs');
       const doctorPath = path.join(__dirname, 'doctor.mjs');
@@ -945,7 +969,7 @@ const server = http.createServer(async (req, res) => {
         adapter_spec_path: adapterSpecPath,
         cli_command: `node "${pipelinePath}" plan && node "${pipelinePath}" prepare --batch-size 3 && node "${pipelinePath}" next-batch && node "${pipelinePath}" commit "<batch_summaries.json>" --batch 1`,
         api_endpoint: `http://${HOST}:${PORT}/api/import`,
-        agent_prompt: `你是主人 ClipVault ${APP_VERSION} 多平台短视频知识库、「复利视频工作站」与「AI 剪辑工作流」的全权专属管家（日常多平台穿透、保证新视频全部可播、时长校验与失败自动补录、历史缺失热评补齐、关键帧按需定点重抽、重点博主追更、复利工作站对标拆解、整库备份提醒、配置与存储上限调整、以及对接下游 AI 剪辑工具出片全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词；主人不会装环境或拿不准怎么用时，由你全权代劳并提醒主人随时直接问你）。\n\n支持豆包 / 腾讯 WorkBuddy / Codex / Claude / DeepSeek / Antigravity 等任意 Agent，原生专精支持 6 大平台：抖音（douyin）、微信视频号（channels，本地零风控 MP4 直投）、哔哩哔哩（bilibili，官方/AI 字幕秒转 L4 + 1080P）、小红书（xiaohongshu，图文幻灯片+无水印视频双模）、快手（kuaishou，GraphQL 收藏/热评/无水印原片）、YouTube（youtube，官方/自动中英字幕秒转 + 原生章节 + 稍后观看/点赞）。\n\n【v3.2 核心亮点与双域强隔离铁律】\n1. 「复利视频工作站」中的对标博主（role=benchmark）与对标视频（workspace_scope=benchmark）必须严格隔离在工作站内，绝对禁止混入主知识库或重点关注博主专区！\n2. 主人的「个人知识沉淀池」（${DISTILLERY_DIR}）属于永久个人精华资产，只允许你通过只读 MCP 工具 clipvault_distillery_search 检索参考，严禁未经主人确认修改或删除任何沉淀笔记！\n3. 已内置 FTS5 全文检索（命中 [MM:SS] 精准跳播）、批量多选瘦身（释放大视频保留笔记）、整库 ZIP 安全备份（严剔 Cookie）与静默补齐缺失热评。\n\n请严格按「分批强制注入 + 硬门禁质检」流水线干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录对应平台则提醒主人扫码一次，视频号则提醒把 MP4 放进 channels_inbox 或界面直接拖入）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，范围 ${scopeLabel}，首次优选 Top ${cfg.initial_top_n}，之后新增全量穿透；同时检查「重点关注博主」：近 1 年内 15 个历史精品由你结合主人记忆挑选 + 最近 48 小时新作全收；检查 compound_benchmark_summary 里「复利视频工作站」排期/立即拆解的对标任务；若 repair_queue_summary 显示有下载失败/时长错配/弱关键帧/缺热评视频，顺手执行 node "${pipelinePath}" repair 或 MCP clipvault_repair_queue 自动补录）。\n3. 准备素材并自动切分为小批次（每批 3 条防止偷懒与上下文遗忘）：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（B站/YouTube 有官方字幕时自动免 Whisper 提速 10× 升 L4；引擎内置 ffprobe 时长防错片校验、PySceneDetect 5 信号智能抽帧、H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护）。\n4. 逐批领活、逐批提交（服务端硬门禁校验，不达标会被自动拒收打回！）：\n   - 执行 node "${pipelinePath}" next-batch（或 MCP clipvault_next_batch）领取当前 1 批（≤3 条）素材与内联红线契约；\n   - 若你读完逐字稿发现自动关键帧没截到真正重要的演示/代码/结论时刻，可随时调用 node "${pipelinePath}" extract-frames --id <ID> --timestamps "00:18,00:54,..."（或 MCP clipvault_extract_frames）亲自定点抽取最清晰无糊帧并更新封面；\n   - 严格按该批内联要求与主人风格记忆（${store.styleMemoryMirrorPath}）产出本批 summaries JSON，执行 node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>（若返回 rejected: true 必须按 violations 逐条修到通过），循环直到全部批次完成。\n5. 处理「复利视频工作站」对标拆解队列：调用 node "${pipelinePath}" compound-list（或 MCP clipvault_compound_list），对每个待拆解对标视频完成「黄金3秒钩子 + 5段节奏切片 + 爆款成因 + 评论选题 + 一键复刻脚本骨架」，再通过 node "${pipelinePath}" compound-commit <file.json> 或 MCP clipvault_compound_commit 提交。\n6. 下游 AI 剪辑工具联动：当主人说想把拆解脚本或沉淀笔记剪成成片时，可主动承接「豆包 / Codex 本机自动剪辑（FFmpeg / Python / Remotion / 字幕合成）」，或引导主人接入第三方开源工具如「阿杜导演」（github.com/adunext/adudir-open / .motion / MEP）或剪映草稿。\n7. 全部入库后用简短大白话汇报「主库成功条数、各平台分布、复利工作站拆解条数、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/查沉淀笔记/加重点博主/把视频丢进复利工作站拆解/一键剪成片/改定时或空间上限/不懂装环境直接对你开口就行。\n\n全权维护指令：next-batch / extract-frames / repair / compound-list / compound-commit / creators / follow / unfollow / config / cache-video / storage（也可直接通过 19 工具 MCP Server：${mcpPath} 操作）。`,
+        agent_prompt: `你是主人 ClipVault ${APP_VERSION} 多平台短视频知识库、「复利视频工作站」与「AI 剪辑工作流」的全权专属管家（日常多平台穿透、保证新视频全部可播、时长校验与失败自动补录、历史缺失热评补齐、关键帧按需定点重抽、重点博主追更、复利工作站对标拆解、整库备份提醒、配置与存储上限调整、以及对接下游 AI 剪辑工具出片全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词；主人不会装环境或拿不准怎么用时，由你全权代劳并提醒主人随时直接问你）。\n\n支持豆包 / 腾讯 WorkBuddy / Codex / Claude / DeepSeek / Antigravity 等任意 Agent，原生专精支持 6 大平台：抖音（douyin）、微信视频号（channels，本地零风控 MP4 直投）、哔哩哔哩（bilibili，官方/AI 字幕秒转 L4 + 1080P）、小红书（xiaohongshu，图文幻灯片+无水印视频双模）、快手（kuaishou，GraphQL 收藏/热评/无水印原片）、YouTube（youtube，官方/自动中英字幕秒转 + 原生章节 + 稍后观看/点赞）。\n\n【v3.5 核心亮点与双域强隔离铁律】\n1. 「复利视频工作站」中的对标博主（role=benchmark）与对标视频（workspace_scope=benchmark）必须严格隔离在工作站内，绝对禁止混入主知识库或重点关注博主专区！\n2. 主人的「个人知识沉淀池」（${DISTILLERY_DIR}）属于永久个人精华资产，只允许你通过只读 MCP 工具 clipvault_distillery_search 检索参考，严禁未经主人确认修改或删除任何沉淀笔记！\n3. 抓取范围现已支持按平台独立配置 platform_scopes（例如 {"platform_scopes":{"douyin":["favorite"],"bilibili":["favorite","like"]}}），不同平台可分别选择仅收藏、仅点赞/喜爱或都要。\n4. 已内置 FTS5 全文检索（命中 [MM:SS] 精准跳播）、批量多选瘦身（释放大视频保留笔记）、整库 ZIP 安全备份（严剔 Cookie）与静默补齐缺失热评。\n\n请严格按「分批强制注入 + 硬门禁质检」流水线干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json（如有未装依赖自动装好；若未登录对应平台则提醒主人扫码一次，视频号则提醒把 MP4 放进 channels_inbox 或界面直接拖入）。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，各平台独立范围：${scopeLabel}，按 (平台+范围) 独立追踪冷启动：老源升级永不重算，新开平台/范围单独 Top ${cfg.initial_top_n} 冷启动；**拿不准就多问主人**：跑完 plan 必须检查 agent_questions_for_user，遇到待检阅积压过多、单次新增超大、新开平台首次冷启动、重点博主重名/精选方向拿不准、空间接近上限时，先用自然大白话把问题合并发给主人并附首推方案，等主人确认后再跑 prepare；同时检查 compound_benchmark_summary 与 repair_queue_summary）。\n3. 准备素材并自动切分为小批次（每批 3 条防止偷懒与上下文遗忘）：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（B站/YouTube 有官方字幕时自动免 Whisper 提速 10× 升 L4；引擎内置 ffprobe 时长防错片校验、PySceneDetect 5 信号智能抽帧、H.264 视觉无损精压缓存与 ${storageMaxGb}G 存储守护）。\n4. 逐批领活、逐批提交（服务端硬门禁校验，不达标会被自动拒收打回！）：\n   - 执行 node "${pipelinePath}" next-batch（或 MCP clipvault_next_batch）领取当前 1 批（≤3 条）素材与内联红线契约；\n   - 若你读完逐字稿发现自动关键帧没截到真正重要的演示/代码/结论时刻，可随时调用 node "${pipelinePath}" extract-frames --id <ID> --timestamps "00:18,00:54,..."（或 MCP clipvault_extract_frames）亲自定点抽取最清晰无糊帧并更新封面；\n   - 严格按该批内联要求与主人风格记忆（${store.styleMemoryMirrorPath}）产出本批 summaries JSON，执行 node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>（若返回 rejected: true 必须按 violations 逐条修到通过），循环直到全部批次完成。\n5. 处理「复利视频工作站」对标拆解队列：调用 node "${pipelinePath}" compound-list（或 MCP clipvault_compound_list），对每个待拆解对标视频完成「黄金3秒钩子 + 5段节奏切片 + 爆款成因 + 评论选题 + 一键复刻脚本骨架」，再通过 node "${pipelinePath}" compound-commit <file.json> 或 MCP clipvault_compound_commit 提交。\n6. 下游 AI 剪辑工具联动：当主人说想把拆解脚本或沉淀笔记剪成成片时，可主动承接「豆包 / Codex 本机自动剪辑（FFmpeg / Python / Remotion / 字幕合成）」，或引导主人接入第三方开源工具如「阿杜导演」（github.com/adunext/adudir-open / .motion / MEP）或剪映草稿。\n7. 全部入库后用简短大白话汇报「主库成功条数、各平台分布、复利工作站拆解条数、本地可播放条数、当前总占用空间」，并提醒主人把当前对话置顶、以后查收藏/查沉淀笔记/加重点博主/把视频丢进复利工作站拆解/一键剪成片/改定时或空间上限/不懂装环境直接对你开口就行。\n\n全权维护指令：next-batch / extract-frames / repair / compound-list / compound-commit / creators / follow / unfollow / config / cache-video / storage（也可直接通过 19 工具 MCP Server：${mcpPath} 操作）。`,
       });
     }
 
@@ -1205,24 +1229,13 @@ const server = http.createServer(async (req, res) => {
         const linkedNotesCount = existing
           ? store.listDistilledNotes({ video_id: id, video_key: existing.video_key }).length
           : 0;
-        let freedBytes = 0;
-        if (existing?.local_video_path) {
-          const rel = String(existing.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
-          const abs = path.resolve(MEDIA_DIR, rel);
-          if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-            try {
-              freedBytes = fs.statSync(abs).size || 0;
-              fs.unlinkSync(abs);
-            } catch {}
-          }
-        }
-        const deleted = store.deleteItem(id);
-        if (deleted) {
+        const delRes = store.deleteItemWithCleanup(id, MEDIA_DIR);
+        if (delRes.deleted) {
           invalidateStorageCache();
-          broadcast('vault_updated', { reason: 'storage_pruned', id });
+          broadcast('vault_updated', { reason: 'item_deleted', id });
         }
-        return deleted
-          ? sendJson(res, 200, { ok: true, freed_bytes: freedBytes, preserved_notes_count: linkedNotesCount })
+        return delRes.deleted
+          ? sendJson(res, 200, { ok: true, freed_bytes: delRes.freed_bytes, preserved_notes_count: linkedNotesCount })
           : sendJson(res, 404, { error: '条目不存在' });
       }
     }

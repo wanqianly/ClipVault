@@ -1,14 +1,19 @@
 export const DEFAULT_CONFIG = {
   platforms: ['douyin'],
-  scopes: ['favorite'], // favorite | like (默认仅收藏，避免随手赞广告污染，可在穿透策略或首次对话一键改为喜爱/都要)
+  scopes: ['favorite'], // 全局兜底默认值（向后兼容旧版脚本）；实际抓取优先读取下方按平台独立配置的 platform_scopes
+  platform_scopes: {}, // 按平台独立配置抓取范围（Record<platformId, Array<'favorite' | 'like'>>，如 { douyin: ['favorite'], bilibili: ['favorite', 'like'] }）
   scope_confirmed: false, // 首次接入前由 Agent 与主人确认平台与收藏/喜爱范围后置为 true
   initial_top_n: 15,
   incremental_only_after_init: true,
   initial_completed: false,
+  initialized_scopes: [], // 按 platform:scope 独立追踪冷启动（如 ['douyin:favorite']），避免升级重算或新开平台全量雪崩
   schedule: {
     enabled: true,
+    frequency: 'daily', // 'daily' | 'every_3_days' | 'weekly' | 'manual'
     time: '23:00',
     catch_up_on_boot: true,
+    inbox_backlog_ask_threshold: 40, // 待检阅积压达到多少条时先让 Agent 问主人（0=关闭）
+    large_batch_ask_threshold: 25, // 单次新增超过多少条时先让 Agent 问主人（0=关闭）
   },
   penetration: {
     max_keyframes: 0, // 0 = 按视频时长自动自适应（3~15帧）；也可设固定值 4/6/8/12/16
@@ -236,6 +241,7 @@ export function initDatabaseSchema(db) {
     ['benchmark_note', "TEXT DEFAULT ''"],
     ['benchmark_niche', "TEXT DEFAULT ''"],
     ['comments_checked_at', "TEXT DEFAULT ''"],
+    ['media_released', 'INTEGER DEFAULT 0'],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);
@@ -252,6 +258,11 @@ export function initDatabaseSchema(db) {
   ];
   for (const [col, def] of creatorMigrations) {
     if (!creatorCols.has(col)) db.exec(`ALTER TABLE followed_creators ADD COLUMN ${col} ${def};`);
+  }
+
+  const coldCols = new Set(db.prepare('PRAGMA table_info(cold_archive)').all().map((c) => c.name));
+  if (!coldCols.has('user_deleted')) {
+    db.exec('ALTER TABLE cold_archive ADD COLUMN user_deleted INTEGER DEFAULT 0;');
   }
 
   const nowInit = new Date().toISOString();

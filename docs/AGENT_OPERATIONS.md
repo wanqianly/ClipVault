@@ -1,4 +1,4 @@
-# ClipVault 3.2 Agent 日常运维与故障自愈参考（AGENT_OPERATIONS.md）
+# ClipVault 3.5 Agent 日常运维与故障自愈参考（AGENT_OPERATIONS.md）
 
 > 按需查阅的参考手册（标准穿透流水线见 [AGENT_BOOTSTRAP.md](../AGENT_BOOTSTRAP.md)，术语表见 [GLOSSARY.md](../GLOSSARY.md)，升级教程见 [UPDATE_TUTORIAL_V3.1.md](UPDATE_TUTORIAL_V3.1.md)）。
 > 所有维护操作优先通过 19 工具 MCP 3.2 Server 执行，无 MCP 环境等价调用 `pipeline.mjs` / `search-cli.mjs`。
@@ -21,7 +21,7 @@
 | “重点关注这个博主（直接报名字即可，也可附链接）” | `clipvault_follow_creator` / `node pipeline.mjs follow --nickname "..."`（系统自动反查库内视频或站内搜人定位主页） |
 | “看看重点关注了谁，有没有缺链接或未同步” | `clipvault_list_creators` / `node pipeline.mjs creators` |
 | “取消重点关注 @XX” | `clipvault_unfollow_creator` / `node pipeline.mjs unfollow --nickname "XX"`（已穿透视频保留在主库，立即退出博主专区） |
-| “把每晚定时改成 22:30 / 只收收藏” | `clipvault_manage_config` / `node pipeline.mjs config --set-json '{"schedule":{"time":"22:30"}}'` |
+| “把每晚定时改成 22:30 / 抖音只收收藏、B站收收藏+点赞” | `clipvault_manage_config` / `node pipeline.mjs config --set-json '{"platform_scopes":{"douyin":["favorite"],"bilibili":["favorite","like"]},"schedule":{"time":"22:30"}}'` |
 | “以后总结再简短点、多留评论区避坑” | `clipvault_manage_config(action="add_style_rule", style_rule="...")` |
 | “帮我改一下这条视频的标题或分类” | `clipvault_update_progress(id, title/category/..., record_style_learning=true)` |
 | “找一下之前藏过的 XX 工具教程并带我做” | `clipvault_search` → `clipvault_get_video(id)` / `node search-cli.mjs search "XX"` → `get <id>` |

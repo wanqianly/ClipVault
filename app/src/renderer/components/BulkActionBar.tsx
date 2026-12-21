@@ -68,18 +68,18 @@ export function BulkActionBar({
           {/* Inline double-confirm popover for destructive / disk-freeing actions */}
           {confirmKind && (
             <div className="mb-2 rounded-2xl border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)]/98 p-3.5 shadow-2xl backdrop-blur-xl flex flex-wrap items-center justify-between gap-3">
-              <div className="text-[12.5px] text-[var(--cv-text-primary)] leading-snug max-w-[440px]">
+              <div className="text-[12.5px] text-[var(--cv-ink)] leading-snug max-w-[440px]">
                 {confirmKind === 'release_media' ? (
                   <>
                     <strong>释放 {selectedWithVideoCount} 条本地视频文件？</strong>
-                    <span className="text-[var(--cv-text-secondary)]">
+                    <span className="text-[var(--cv-ink-2)]">
                       {' '}仅删除占用空间的 MP4 原片，文字总结、关键帧与个人沉淀池笔记 100% 保留。
                     </span>
                   </>
                 ) : (
                   <>
                     <strong className="text-rose-500">彻底删除选中的 {count} 条视频卡片？</strong>
-                    <span className="text-[var(--cv-text-secondary)]">
+                    <span className="text-[var(--cv-ink-2)]">
                       {' '}关联视频将被清理，但已沉淀进「个人沉淀池」的笔记与永久关键帧不受影响。
                     </span>
                   </>
@@ -123,7 +123,7 @@ export function BulkActionBar({
                       setCatOpen(false);
                       await onBatchAction({ action: 'category', category: c });
                     }}
-                    className="rounded-lg border border-[var(--cv-border)] bg-[var(--cv-surface-subtle)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] px-2.5 py-1 text-[11.5px] cursor-pointer transition"
+                    className="rounded-lg border border-[var(--cv-border)] bg-[var(--cv-inset)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] px-2.5 py-1 text-[11.5px] cursor-pointer transition"
                   >
                     {c}
                   </button>
@@ -164,15 +164,15 @@ export function BulkActionBar({
           <div className="cv-chrome flex flex-wrap items-center gap-1.5 rounded-2xl border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)]/95 px-3 py-2 shadow-2xl backdrop-blur-xl">
             <div className="flex items-center gap-1.5 pr-2 mr-1 border-r border-[var(--cv-border)]">
               <CheckSquare className="h-4 w-4 text-[var(--cv-accent)]" />
-              <span className="text-[12.5px] font-semibold text-[var(--cv-text-primary)] whitespace-nowrap">
+              <span className="text-[12.5px] font-semibold text-[var(--cv-ink)] whitespace-nowrap">
                 已选 <span className="text-[var(--cv-accent)] font-mono">{count}</span> 条
               </span>
               <button
                 type="button"
-                onClick={count >= totalVisible ? onClearSelection : onSelectAllVisible}
+                onClick={totalVisible > 0 && count >= totalVisible ? onClearSelection : onSelectAllVisible}
                 className="text-[11px] text-[var(--cv-accent)] hover:underline ml-1 cursor-pointer whitespace-nowrap"
               >
-                {count >= totalVisible ? '清空' : `全选(${totalVisible})`}
+                {totalVisible > 0 && count >= totalVisible ? '清空' : `全选(${totalVisible})`}
               </button>
             </div>
 
@@ -265,7 +265,7 @@ export function BulkActionBar({
             <button
               type="button"
               onClick={onExitSelectionMode}
-              className="ml-1 h-7 w-7 rounded-lg flex items-center justify-center text-[var(--cv-text-tertiary)] hover:text-[var(--cv-text-primary)] hover:bg-[var(--cv-surface-hover)] cursor-pointer"
+              className="ml-1 h-7 w-7 rounded-lg flex items-center justify-center text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] hover:bg-[var(--cv-hover)] cursor-pointer"
               title="退出多选模式"
             >
               <X className="h-3.5 w-3.5" />

@@ -11,6 +11,18 @@ export function createCompoundRepo({
   getSetting,
   setSetting,
 }) {
+  function creatorMatchesVideo(creator, video) {
+    const cPlat = String(creator?.platform || '').trim().toLowerCase();
+    const vPlat = String(video?.platform || 'douyin').trim().toLowerCase();
+    if (cPlat && vPlat && cPlat !== vPlat) return false;
+    const cSec = String(creator?.sec_uid || '').trim();
+    const vSec = String(video?.author_sec_uid || '').trim();
+    if (cSec && vSec && cSec === vSec) return true;
+    const cNick = String(creator?.nickname || '').trim().toLowerCase();
+    const vNick = String(video?.author || '').trim().toLowerCase();
+    return Boolean(cNick && vNick && cNick === vNick);
+  }
+
   function listFollowedCreators(role = 'follow') {
     const targetRole = String(role || 'follow').trim().toLowerCase();
     const creators =
@@ -25,10 +37,7 @@ export function createCompoundRepo({
       const scopedVideos = allVideos.filter((v) =>
         cRole === 'benchmark' ? v.workspace_scope === 'benchmark' : v.workspace_scope !== 'benchmark'
       );
-      const matched = scopedVideos.filter((v) =>
-        (c.sec_uid && v.author_sec_uid && v.author_sec_uid === c.sec_uid) ||
-        (c.nickname && v.author && v.author.toLowerCase() === c.nickname.toLowerCase() && (!c.platform || v.platform === c.platform))
-      );
+      const matched = scopedVideos.filter((v) => creatorMatchesVideo(c, v));
       matched.sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
       return {
         ...c,
@@ -49,17 +58,26 @@ export function createCompoundRepo({
   }
 
   function reconcileCreatorZoneFlags() {
-    const activeCreators = db.prepare("SELECT sec_uid, nickname FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow'").all();
-    const secSet = new Set(activeCreators.map((c) => String(c.sec_uid || '').trim()).filter(Boolean));
-    const nickSet = new Set(activeCreators.map((c) => String(c.nickname || '').trim().toLowerCase()).filter(Boolean));
+    const activeCreators = db.prepare("SELECT platform, sec_uid, nickname FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow'").all();
+    const secSet = new Set(
+      activeCreators
+        .filter((c) => String(c.sec_uid || '').trim())
+        .map((c) => `${String(c.platform || 'douyin').trim().toLowerCase()}:${String(c.sec_uid || '').trim()}`)
+    );
+    const nickSet = new Set(
+      activeCreators
+        .filter((c) => String(c.nickname || '').trim())
+        .map((c) => `${String(c.platform || 'douyin').trim().toLowerCase()}:${String(c.nickname || '').trim().toLowerCase()}`)
+    );
     // Benchmark videos NEVER belong in Creator Zone
     db.prepare("UPDATE videos SET creator_zone = 0 WHERE workspace_scope = 'benchmark' AND creator_zone = 1").run();
-    const flagged = db.prepare("SELECT id, author, author_sec_uid FROM videos WHERE creator_zone = 1 AND workspace_scope != 'benchmark'").all();
+    const flagged = db.prepare("SELECT id, platform, author, author_sec_uid FROM videos WHERE creator_zone = 1 AND workspace_scope != 'benchmark'").all();
     const clearStmt = db.prepare('UPDATE videos SET creator_zone = 0 WHERE id = ?');
     for (const row of flagged) {
+      const rowPlat = String(row.platform || 'douyin').trim().toLowerCase();
       const keep =
-        (row.author_sec_uid && secSet.has(String(row.author_sec_uid).trim())) ||
-        (row.author && nickSet.has(String(row.author).trim().toLowerCase()));
+        (row.author_sec_uid && secSet.has(`${rowPlat}:${String(row.author_sec_uid).trim()}`)) ||
+        (row.author && nickSet.has(`${rowPlat}:${String(row.author).trim().toLowerCase()}`));
       if (!keep) clearStmt.run(row.id);
     }
   }
@@ -111,7 +129,12 @@ export function createCompoundRepo({
       }
     }
     const finalProfile = profileUrl || existing?.profile_url || defaultProfile;
-    const finalRole = input.role ? role : (existing?.role === 'benchmark' ? 'benchmark' : 'follow');
+    let finalRole;
+    if (existing?.role === 'benchmark') {
+      finalRole = input.role === 'follow' && input.force_role === true ? 'follow' : 'benchmark';
+    } else {
+      finalRole = input.role === 'benchmark' ? 'benchmark' : 'follow';
+    }
     const migrateExisting = input.migrate_existing_videos !== undefined ? Boolean(input.migrate_existing_videos) : (finalRole === 'benchmark');
     const defaultQueuedStatus = benchmarkSchedule === 'now' ? 'queued_now' : 'queued_next';
 
@@ -179,6 +202,7 @@ export function createCompoundRepo({
                 deconstruct_status = CASE WHEN deconstruct_status = 'none' THEN ? ELSE deconstruct_status END,
                 updated_at = ?
             WHERE is_demo = 0 AND platform = ? AND author_sec_uid = ?
+              AND NOT EXISTS (SELECT 1 FROM user_state u WHERE u.video_key = videos.video_key AND u.status = 'trash')
           `).run(niche, niche, defaultQueuedStatus, now, platform, resolvedSec);
         }
         if (resolvedNick) {
@@ -189,6 +213,7 @@ export function createCompoundRepo({
                 deconstruct_status = CASE WHEN deconstruct_status = 'none' THEN ? ELSE deconstruct_status END,
                 updated_at = ?
             WHERE is_demo = 0 AND platform = ? AND lower(author) = lower(?)
+              AND NOT EXISTS (SELECT 1 FROM user_state u WHERE u.video_key = videos.video_key AND u.status = 'trash')
           `).run(niche, niche, defaultQueuedStatus, now, platform, resolvedNick);
         }
       }
@@ -197,10 +222,18 @@ export function createCompoundRepo({
     } else {
       // Only mark vault videos for VIP Creator Zone
       if (resolvedSec) {
-        db.prepare("UPDATE videos SET creator_zone = 1 WHERE workspace_scope != 'benchmark' AND platform = ? AND author_sec_uid = ?").run(platform, resolvedSec);
+        db.prepare(`
+          UPDATE videos SET creator_zone = 1
+          WHERE workspace_scope != 'benchmark' AND platform = ? AND author_sec_uid = ?
+            AND NOT EXISTS (SELECT 1 FROM user_state u WHERE u.video_key = videos.video_key AND u.status = 'trash')
+        `).run(platform, resolvedSec);
       }
       if (resolvedNick) {
-        db.prepare("UPDATE videos SET creator_zone = 1 WHERE workspace_scope != 'benchmark' AND platform = ? AND lower(author) = lower(?)").run(platform, resolvedNick);
+        db.prepare(`
+          UPDATE videos SET creator_zone = 1
+          WHERE workspace_scope != 'benchmark' AND platform = ? AND lower(author) = lower(?)
+            AND NOT EXISTS (SELECT 1 FROM user_state u WHERE u.video_key = videos.video_key AND u.status = 'trash')
+        `).run(platform, resolvedNick);
       }
     }
 
@@ -511,18 +544,12 @@ export function createCompoundRepo({
     if (targetCreators.length === 0) {
       return { creators, items: [], total: 0 };
     }
-    const secSet = new Set(targetCreators.map((c) => c.sec_uid).filter(Boolean));
-    const nickSet = new Set(targetCreators.map((c) => c.nickname.toLowerCase()).filter(Boolean));
-
     const all = db
       .prepare(isCompact ? selectJoinedCompact : selectJoinedBase)
       .all()
       .map(hydrateRow)
       .filter((v) => v.status !== 'trash' && !v.is_demo && v.workspace_scope !== 'benchmark');
-    const items = all.filter((v) =>
-      (v.author_sec_uid && secSet.has(v.author_sec_uid)) ||
-      (v.author && nickSet.has(v.author.toLowerCase()))
-    );
+    const items = all.filter((v) => targetCreators.some((c) => creatorMatchesVideo(c, v)));
 
     // 严格按「左边最新 -> 右边最老」时间轴倒序（published_at DESC, collected_at DESC, id DESC）
     items.sort((a, b) => {

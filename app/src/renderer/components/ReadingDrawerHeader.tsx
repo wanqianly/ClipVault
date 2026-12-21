@@ -38,16 +38,16 @@ interface ReadingDrawerHeaderProps {
   editMode: boolean;
   isSnoozed: boolean;
   onCloseWithParticles: () => void;
-  onCloseDirect: () => void;
   onSafeStep: (dir: -1 | 1) => void;
   onToggleFollowCreator?: (item: VideoItem) => void;
-  onOpenCreatorZone?: (creatorId: number) => void;
+  onNavigateToCreatorZone?: (creatorId: number) => void;
   onPatch: (id: number, patch: Record<string, unknown>) => void;
   onCopyCoreIdea: () => void;
   onToggleDistillMode: () => void;
   onToggleEditMode: () => void;
   onMoveToBenchmark?: (item: VideoItem) => void;
   onToggleSnoozeVideo?: (item: VideoItem) => void;
+  onTrashWithMotion?: (item: VideoItem) => void;
 }
 
 export const ReadingDrawerHeader = React.memo(function ReadingDrawerHeader({
@@ -63,16 +63,16 @@ export const ReadingDrawerHeader = React.memo(function ReadingDrawerHeader({
   editMode,
   isSnoozed,
   onCloseWithParticles,
-  onCloseDirect,
   onSafeStep,
   onToggleFollowCreator,
-  onOpenCreatorZone,
+  onNavigateToCreatorZone,
   onPatch,
   onCopyCoreIdea,
   onToggleDistillMode,
   onToggleEditMode,
   onMoveToBenchmark,
   onToggleSnoozeVideo,
+  onTrashWithMotion,
 }: ReadingDrawerHeaderProps) {
   return (
     <header
@@ -99,7 +99,7 @@ export const ReadingDrawerHeader = React.memo(function ReadingDrawerHeader({
 
         <div className="h-4 w-px bg-[var(--cv-border)] shrink-0 hidden md:block" />
 
-        <Dialog.Title className="font-editorial text-[15.5px] sm:text-[16.5px] font-bold text-[var(--cv-ink)] truncate m-0">
+        <Dialog.Title className="font-editorial text-[15.5px] sm:text-[16.5px] font-bold text-[var(--cv-ink)] truncate min-w-[110px] m-0">
           {item.title}
         </Dialog.Title>
 
@@ -128,13 +128,10 @@ export const ReadingDrawerHeader = React.memo(function ReadingDrawerHeader({
                     <span>{matchedCreator ? '已重点关注' : '重点关注'}</span>
                   </button>
                 )}
-                {matchedCreator && onOpenCreatorZone && (
+                {matchedCreator && onNavigateToCreatorZone && (
                   <button
                     type="button"
-                    onClick={() => {
-                      onCloseDirect();
-                      onOpenCreatorZone(matchedCreator.id);
-                    }}
+                    onClick={() => onNavigateToCreatorZone(matchedCreator.id)}
                     className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-accent-soft)] text-[var(--cv-accent)] hover:underline cursor-pointer"
                   >
                     专区 ↗
@@ -163,8 +160,12 @@ export const ReadingDrawerHeader = React.memo(function ReadingDrawerHeader({
                 key={st}
                 type="button"
                 onClick={() => {
-                  onPatch(item.id, { status: st });
-                  toast.success(`已切换为「${STATUS_LABELS[st]}」`);
+                  if (st === 'trash' && item.status !== 'trash' && onTrashWithMotion) {
+                    onTrashWithMotion(item);
+                  } else {
+                    onPatch(item.id, { status: st });
+                    toast.success(`已切换为「${STATUS_LABELS[st]}」`);
+                  }
                 }}
                 className={cn(
                   'h-6.5 px-2 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-all',
@@ -195,7 +196,7 @@ export const ReadingDrawerHeader = React.memo(function ReadingDrawerHeader({
           className="border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:border-sky-500"
         >
           {copiedCoreIdea ? <Check className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
-          <span>{copiedCoreIdea ? '已复制思想' : '复制核心思想'}</span>
+          <span>{copiedCoreIdea ? '已复制' : '核心思想'}</span>
         </Button>
 
         {!item.is_demo && (

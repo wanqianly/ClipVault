@@ -76,6 +76,40 @@ function formatSpeed(bps?: number) {
   return `${Math.max(1, Math.round(n / 1024))} KB/s`;
 }
 
+function formatReleaseNotesLines(raw?: string): string[] {
+  const src = String(raw || '').trim();
+  if (!src) {
+    return [
+      '包含性能稳定性优化与体验打磨，支持应用内直接下载更新（本地数据、收藏库与个人沉淀池完整保留）。',
+    ];
+  }
+  const out: string[] = [];
+  for (const rawLine of src.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    // Skip redundant top-level "# / ## ClipVault v..." banner headers
+    if (/^#{1,2}\s+ClipVault\s+v?\d/i.test(trimmed)) continue;
+    let line = trimmed;
+    const h3 = line.match(/^#{3,6}\s+(.+)$/);
+    if (h3) {
+      line = `【${h3[1].trim()}】`;
+    } else if (/^#{1,2}\s+/.test(line)) {
+      line = line.replace(/^#{1,2}\s+/, '').trim();
+    }
+    line = line
+      .replace(/^[-*]\s+/, '• ')
+      .replace(/\*\*(.+?)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .trim();
+    if (line) out.push(line);
+  }
+  return out.length
+    ? out
+    : [
+        '包含性能稳定性优化与体验打磨，支持应用内直接下载更新（本地数据、收藏库与个人沉淀池完整保留）。',
+      ];
+}
+
 export function UpdatePromptDialog({
   open,
   updateInfo,
@@ -90,6 +124,7 @@ export function UpdatePromptDialog({
   const [isPortableEnv, setIsPortableEnv] = React.useState(false);
   const [selectedAssetIdx, setSelectedAssetIdx] = React.useState(0);
   const [dlState, setDlState] = React.useState<UpdateDownloadProgress>({ status: 'idle' });
+  const [lastUseMirror, setLastUseMirror] = React.useState(false);
   const [confirmInstallOpen, setConfirmInstallOpen] = React.useState(false);
   const [installing, setInstalling] = React.useState(false);
 
@@ -105,26 +140,26 @@ export function UpdatePromptDialog({
       : {
           ok: true,
           auto_push_enabled: updateInfo?.auto_push_enabled ?? true,
-          current_version: updateInfo?.current_version || '3.2.0',
-          latest_version: '3.3.0',
+          current_version: updateInfo?.current_version || '3.5.0',
+          latest_version: '3.5.1',
           has_update: true,
           should_prompt: true,
           dismissed_version: '',
-          release_name: 'ClipVault v3.2.0 · 应用内直下更新预览',
+          release_name: 'ClipVault v3.5.1 · 应用内直下更新预览',
           release_notes:
-            '• 个人知识沉淀池与精密双层堆叠：删视频不丢笔记，永久留存关键帧\n• 接入 AI 剪辑工具：推荐豆包/Codex 自动剪辑、阿杜导演等一键发给 Agent 接入\n• 应用内直接下载安装包并校验重启，告别手动去 GitHub 翻找',
+            '• 升级多源国内加速镜像与系统代理下载引擎，自动回退更稳\n• 个人知识沉淀池与精密双层堆叠：删视频不丢笔记，永久留存关键帧\n• 应用内直接下载安装包并校验重启，告别手动去 GitHub 翻找',
           release_url: updateInfo?.release_url || 'https://github.com/wanqianly/ClipVault/releases',
           repo_url: updateInfo?.repo_url || 'https://github.com/wanqianly/ClipVault',
           published_at: new Date().toISOString(),
           assets: [
             {
-              name: 'ClipVault-Setup-3.2.0.exe',
-              size: 126 * 1024 * 1024,
+              name: 'ClipVault-Setup-3.5.1.exe',
+              size: 145 * 1024 * 1024,
               url: 'https://github.com/wanqianly/ClipVault/releases',
             },
             {
-              name: 'ClipVault-3.2.0-Portable.exe',
-              size: 115 * 1024 * 1024,
+              name: 'ClipVault-3.5.1-Portable.exe',
+              size: 134 * 1024 * 1024,
               url: 'https://github.com/wanqianly/ClipVault/releases',
             },
           ],
@@ -167,17 +202,7 @@ export function UpdatePromptDialog({
 
   const activeAsset = assets[Math.min(selectedAssetIdx, Math.max(0, assets.length - 1))] || assets[0] || null;
 
-  const noteLines = React.useMemo(() => {
-    const raw = String(displayInfo.release_notes || '').trim();
-    if (!raw)
-      return [
-        '包含性能稳定性优化与体验打磨，支持应用内直接下载更新（本地数据、收藏库与个人沉淀池完整保留）。',
-      ];
-    return raw
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-  }, [displayInfo.release_notes]);
+  const noteLines = React.useMemo(() => formatReleaseNotesLines(displayInfo.release_notes), [displayInfo.release_notes]);
 
   const visibleNotes = expanded ? noteLines.slice(0, 14) : noteLines.slice(0, 3);
 
@@ -194,6 +219,7 @@ export function UpdatePromptDialog({
       onOpenExternal(activeAsset.url);
       return;
     }
+    setLastUseMirror(useMirror);
     setConfirmInstallOpen(false);
     setDlState({
       status: 'downloading',
@@ -380,7 +406,7 @@ export function UpdatePromptDialog({
                 </div>
                 {dlState.routeLabel && (
                   <div className="text-[10.5px] text-[var(--cv-ink-muted)] truncate">
-                    线路：{dlState.routeLabel}（支持直连 + 双加速镜像自动回退）
+                    线路：{dlState.routeLabel}（支持系统代理直连 + 4 条加速镜像自动回退）
                   </div>
                 )}
                 <div className="h-2 rounded-full bg-[var(--cv-surface)] overflow-hidden border border-[var(--cv-border)]">
@@ -414,18 +440,31 @@ export function UpdatePromptDialog({
                   <span>{dlState.error || '直连下载失败'}</span>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  <Button size="sm" variant="primary" className="h-7 px-2.5 text-[11px]" onClick={() => void handleStartInAppDownload(true)}>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    className="h-7 px-2.5 text-[11px]"
+                    onClick={() => void handleStartInAppDownload(lastUseMirror ? false : true)}
+                  >
                     <RefreshCw className="w-3 h-3" />
-                    <span>切换加速线路重试</span>
+                    <span>{lastUseMirror ? '重新全线路重试' : '优先国内镜像重试'}</span>
                   </Button>
                   <Button
                     size="sm"
                     variant="subtle"
                     className="h-7 px-2.5 text-[11px]"
-                    onClick={() => onOpenExternal(activeAsset?.url || displayInfo.release_url)}
+                    onClick={() => onOpenExternal(activeAsset?.mirror_url || activeAsset?.url || displayInfo.release_url)}
                   >
                     <ExternalLink className="w-3 h-3" />
-                    <span>浏览器打开</span>
+                    <span>国内镜像浏览器下载</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => onOpenExternal(displayInfo.release_url)}
+                  >
+                    <span>打开 Release 页</span>
                   </Button>
                 </div>
               </div>

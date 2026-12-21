@@ -2,7 +2,7 @@ import * as React from 'react';
 import { motion } from 'motion/react';
 import { CalendarClock, ShieldCheck, Zap } from 'lucide-react';
 import type { AppConfig, FilterState, VaultStats } from '@/lib/api';
-import { cn, PLATFORM_META } from '@/lib/utils';
+import { cn, formatPlatformScopesBrief } from '@/lib/utils';
 
 interface HeroDigestProps {
   stats: VaultStats | null;
@@ -97,8 +97,7 @@ export function HeroDigest({
               >
                 <CalendarClock className="w-3 h-3" />
                 <span>
-                  {config.platforms.map((p) => PLATFORM_META[p]?.short || p).join('/')} ·{' '}
-                  {config.scopes.length === 2 ? '收藏+喜爱' : config.scopes[0] === 'like' ? '仅喜爱' : '仅收藏'} ·{' '}
+                  {formatPlatformScopesBrief(config)} ·{' '}
                   {config.schedule.enabled ? `每晚 ${config.schedule.time}` : '手动穿透'}
                 </span>
               </button>

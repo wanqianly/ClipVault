@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useIsPresent } from 'motion/react';
 import {
   ArrowLeft,
   Check,
@@ -52,9 +52,14 @@ import {
 } from '@/lib/utils';
 import { Button } from './ui/button';
 import { AiEditingHandoffModal, type AiEditingContext } from './AduDirectorHandoffModal';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import { useParticleSurface } from '@/lib/useParticleSurface';
 
 interface CompoundStudioViewProps {
   fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
+  vaultRevision?: number;
+  backgroundPaused?: boolean;
   integration?: IntegrationInfo | null;
   onExit: () => void;
   onOpenItem: (item: VideoItem, list: VideoItem[]) => void;
@@ -137,6 +142,9 @@ function generateFormulaHookVariants(item: VideoItem, persona: CreatorPersona): 
 
 export function CompoundStudioView({
   fxMode = 'smooth',
+  onParticleTrigger,
+  vaultRevision = 0,
+  backgroundPaused = false,
   integration,
   onExit,
   onOpenItem,
@@ -215,6 +223,7 @@ export function CompoundStudioView({
 
   const loadSeqRef = React.useRef(0);
   const personaDirtyRef = React.useRef(false);
+  const lastSyncedRevRef = React.useRef(vaultRevision);
 
   const loadAll = React.useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -247,6 +256,29 @@ export function CompoundStudioView({
     }, query ? 140 : 0);
     return () => window.clearTimeout(t);
   }, [loadAll, query]);
+
+  const isPresent = useIsPresent();
+  const { shellRef, requestCloseWithParticles, surfaceVariants } = useParticleSurface<HTMLDivElement>({
+    open: true,
+    originKey: 'compound-studio',
+    targetKey: 'benchmark',
+    fxMode,
+    onParticleTrigger,
+    radius: 0,
+    layout: 'zone',
+    accentHex: '#F59E0B',
+  });
+
+  const handleExitWithMotion = React.useCallback(() => {
+    requestCloseWithParticles(onExit);
+  }, [requestCloseWithParticles, onExit]);
+
+  // Silent refresh on global vault updates (delete / move / edit / SSE)
+  React.useEffect(() => {
+    if (vaultRevision === lastSyncedRevRef.current) return;
+    lastSyncedRevRef.current = vaultRevision;
+    void loadAll();
+  }, [vaultRevision, loadAll]);
 
   // Auto-poll when active deconstruct jobs are running (paused while tab/window is hidden)
   React.useEffect(() => {
@@ -284,6 +316,41 @@ export function CompoundStudioView({
     }
     return items[0];
   }, [items, selectedVideoId]);
+
+  // Gentle Escape exit & J/K benchmark stepping when no modal or input is focused
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!isPresent || backgroundPaused || aiEditingOpen) return;
+      if (e.key === 'Escape') {
+        if (intakeOpen) {
+          e.preventDefault();
+          setIntakeOpen(false);
+          return;
+        }
+        const tag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        e.preventDefault();
+        handleExitWithMotion();
+        return;
+      }
+      if (intakeOpen || rightMode !== 'anatomy' || !items.length) return;
+      const tag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'j' || e.key === 'J' || e.key === 'k' || e.key === 'K') {
+        const idx = Math.max(0, items.findIndex((x) => x.id === selectedItem?.id));
+        const nextIdx = e.key === 'j' || e.key === 'J'
+          ? Math.min(items.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+        if (nextIdx !== idx && items[nextIdx]) {
+          e.preventDefault();
+          setSelectedVideoId(items[nextIdx].id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isPresent, backgroundPaused, intakeOpen, aiEditingOpen, handleExitWithMotion, rightMode, items, selectedItem?.id]);
 
   // Sync editable remix beat drafts when selected video changes
   React.useEffect(() => {
@@ -500,7 +567,7 @@ export function CompoundStudioView({
   const handleCopyAllAgentDeconstruct = async () => {
     const cli = integration?.pipeline_cli || 'node src/server/pipeline.mjs';
     const prompt = [
-      '请帮我处理 ClipVault 3.2「复利视频工作站」里的待拆解对标视频与对标博主：',
+      '请帮我处理 ClipVault「复利视频工作站」里的待拆解对标视频与对标博主：',
       `1. 调用 MCP clipvault_compound_list（或 node "${cli}" compound-list）读取所有待拆解队列（queued_now / queued_next）与我的创作者人设。`,
       '2. 【严格域隔离铁律】复利工作站的对标博主与对标视频严禁混入主知识库或重点博主专区，必须保持 workspace_scope="benchmark"。',
       '3. 对每条待拆解视频结合逐字稿、关键帧与评论热评，输出黄金 3 秒钩子、带时间码叙事节奏段、爆款成因、评论衍生选题及结合我的人设改写的复刻分镜脚本。',
@@ -636,22 +703,24 @@ export function CompoundStudioView({
     }
   };
 
-  const isBasicFx = fxMode === 'basic';
-
   return (
     <motion.div
+      ref={shellRef}
       key="cv-compound-studio"
-      initial={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.985 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.988 }}
-      transition={isBasicFx ? { duration: 0.1 } : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-      className="fixed inset-0 z-40 flex flex-col bg-[var(--cv-bg)] text-[var(--cv-ink)] overflow-hidden"
+      variants={surfaceVariants}
+      initial="hidden"
+      animate="visible"
+      exit="exit"
+      className={cn(
+        'fixed inset-0 z-40 flex flex-col bg-[var(--cv-bg)] text-[var(--cv-ink)] overflow-hidden',
+        !isPresent && 'pointer-events-none'
+      )}
       data-compound-studio="open"
     >
-      {/* 1. Clean Studio Top Header */}
-      <header className="h-[60px] px-4 sm:px-6 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <Button size="sm" variant="subtle" onClick={onExit} className="shrink-0">
+      {/* 1. Sleek Unified Single-Row Studio Header */}
+      <header className="h-[56px] px-4 sm:px-5 border-b border-[var(--cv-border)] bg-[var(--cv-topbar)] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Button size="sm" variant="subtle" onClick={handleExitWithMotion} className="shrink-0">
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>返回普通库</span>
           </Button>
@@ -660,46 +729,44 @@ export function CompoundStudioView({
             <span className="inline-flex items-center justify-center w-7 h-7 rounded-[8px] bg-gradient-to-br from-amber-500 to-fuchsia-600 text-white shadow-xs shrink-0">
               <Flame className="w-4 h-4" />
             </span>
-            <h1 className="font-editorial text-[16.5px] font-bold m-0 truncate">复利视频工作站</h1>
-            <span className="hidden md:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300 shrink-0">
+            <h1 className="font-editorial text-[15.5px] font-bold m-0 truncate">复利视频工作站</h1>
+            <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300 shrink-0">
               <ShieldCheck className="w-3 h-3" />
-              独立对标域 · 不混入主库与重点博主
+              独立对标域
+            </span>
+            <span className="hidden xl:inline-flex font-mono-num text-[11px] text-[var(--cv-ink-muted)] shrink-0">
+              已拆 {stats.deconstructed_count}/{stats.videos_count}
             </span>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <div className="hidden xl:flex items-center gap-1.5 text-[11.5px] font-mono-num text-[var(--cv-ink-2)]">
-            <span className="px-2 py-1 rounded-lg bg-[var(--cv-inset)] border border-[var(--cv-border)]">
-              对标博主 <strong className="text-[var(--cv-ink)]">{stats.creators_count}</strong>
-            </span>
-            <span className="px-2 py-1 rounded-lg bg-[var(--cv-inset)] border border-[var(--cv-border)]">
-              已拆解 <strong className="text-emerald-600 dark:text-emerald-400">{stats.deconstructed_count}</strong>/{stats.videos_count}
-            </span>
-            {stats.pending_tasks_count > 0 && (
-              <button
-                type="button"
-                onClick={() => setRightMode('persona')}
-                className="px-2 py-1 rounded-lg bg-amber-500/12 border border-amber-500/35 text-amber-700 dark:text-amber-300 cursor-pointer"
-              >
-                待拆队列 <strong>{stats.pending_tasks_count}</strong>
-              </button>
-            )}
+          <div className="inline-flex items-center gap-0.5 p-0.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-inset)] shrink-0">
+            {[
+              { id: 'anatomy', label: '解剖与复刻', icon: Flame },
+              { id: 'hooks', label: `钩子库 (${hooks.length})`, icon: Sparkles },
+              { id: 'persona', label: `人设与队列${stats.pending_tasks_count > 0 ? ` (${stats.pending_tasks_count})` : ''}`, icon: Users },
+            ].map((m) => {
+              const Icon = m.icon;
+              const active = rightMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setRightMode(m.id as 'anatomy' | 'hooks' | 'persona')}
+                  className={cn(
+                    'inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap',
+                    active
+                      ? 'bg-[var(--cv-surface-elevated)] text-[var(--cv-ink)] shadow-xs border border-[var(--cv-border)]'
+                      : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] border border-transparent'
+                  )}
+                >
+                  <Icon className="w-3 h-3" />
+                  <span>{m.label}</span>
+                </button>
+              );
+            })}
           </div>
-          <Button
-            size="sm"
-            variant="subtle"
-            onClick={() => handleOpenAiEditingHub(selectedItem || null)}
-            className="border-violet-500/40 text-violet-700 dark:text-violet-300 hover:border-violet-500"
-            title="接入豆包/Codex 剪辑、阿杜导演、Remotion/FFmpeg 等 AI 剪辑工具"
-          >
-            <Scissors className="w-3.5 h-3.5" />
-            <span>接入 AI 剪辑工具</span>
-          </Button>
-          <Button size="sm" variant="subtle" onClick={() => void handleCopyAllAgentDeconstruct()}>
-            <Wand2 className="w-3.5 h-3.5 text-fuchsia-500" />
-            <span className="hidden sm:inline">让 Agent 深拆</span>
-          </Button>
           <Button size="sm" variant="primary" onClick={() => openIntake('vault')}>
             <Plus className="w-3.5 h-3.5" />
             <span>选对标 / 投视频</span>
@@ -707,102 +774,7 @@ export function CompoundStudioView({
         </div>
       </header>
 
-      {/* 2. Benchmark Creator Spotlight Strip (Direct Filter, Zero Extra Tab!) */}
-      <div className="px-4 sm:px-6 py-2 border-b border-[var(--cv-border)] bg-[var(--cv-inset)]/65 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-1.5 overflow-x-auto cv-scroller py-0.5 min-w-0">
-          <button
-            type="button"
-            onClick={() => setAuthorFilter('all')}
-            className={cn(
-              'inline-flex items-center gap-1.5 h-7.5 px-3 rounded-full text-[12px] font-semibold border shrink-0 transition-colors cursor-pointer',
-              authorFilter === 'all'
-                ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)]'
-                : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
-            )}
-          >
-            <Layers className="w-3 h-3" />
-            <span>全部对标</span>
-            <span className="font-mono-num text-[10.5px] opacity-75">{stats.videos_count}</span>
-          </button>
-
-          {creators.map((c) => {
-            const active = authorFilter.toLowerCase() === c.nickname.toLowerCase();
-            return (
-              <div
-                key={c.id}
-                className={cn(
-                  'group inline-flex items-center gap-1.5 h-7.5 pl-1.5 pr-2 rounded-full text-[12px] border shrink-0 transition-colors',
-                  active
-                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-800 dark:text-amber-200 font-semibold'
-                    : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)]'
-                )}
-              >
-                <button
-                  type="button"
-                  onClick={() => setAuthorFilter(active ? 'all' : c.nickname)}
-                  className="inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <span className="w-5 h-5 rounded-full bg-gradient-to-br from-amber-500 to-fuchsia-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
-                    {c.nickname.slice(0, 1)}
-                  </span>
-                  <span>@{c.nickname}</span>
-                  <span className="text-[10px] opacity-70">
-                    {PLATFORM_META[c.platform]?.short || c.platform}
-                  </span>
-                  <span className="font-mono-num text-[10px] opacity-75">{c.video_count || 0}</span>
-                </button>
-                <button
-                  type="button"
-                  title={`移出对标博主 @${c.nickname}（视频移回普通库）`}
-                  onClick={() => void handleRemoveBenchmarkCreator(c.id, c.nickname, true)}
-                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded-full text-[var(--cv-ink-muted)] hover:text-[var(--cv-danger)] cursor-pointer transition-opacity"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={() => openIntake('creator')}
-            className="inline-flex items-center gap-1 h-7.5 px-2.5 rounded-full text-[11.5px] font-medium border border-dashed border-[var(--cv-border-strong)] text-[var(--cv-ink-muted)] hover:text-[var(--cv-accent)] hover:border-[var(--cv-accent)] shrink-0 cursor-pointer transition-colors"
-          >
-            <UserPlus className="w-3 h-3" />
-            <span>加对标博主</span>
-          </button>
-        </div>
-
-        {/* Right Workspace Sub-Mode Switcher */}
-        <div className="inline-flex items-center gap-1 p-0.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] shrink-0">
-          {[
-            { id: 'anatomy', label: '解剖与分镜复刻', icon: Flame },
-            { id: 'hooks', label: `钩子库 (${hooks.length})`, icon: Sparkles },
-            { id: 'persona', label: '人设与队列', icon: Users },
-          ].map((m) => {
-            const Icon = m.icon;
-            const active = rightMode === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setRightMode(m.id as 'anatomy' | 'hooks' | 'persona')}
-                className={cn(
-                  'inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[11.5px] font-semibold transition-all cursor-pointer',
-                  active
-                    ? 'bg-[var(--cv-ink)] text-[var(--cv-surface)] shadow-xs'
-                    : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
-                )}
-              >
-                <Icon className="w-3 h-3" />
-                <span>{m.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* 3. Main Studio Body: Launchpad (if 0 total items) OR Master-Detail Split Creator Workbench */}
+      {/* 2. Main Studio Body: Launchpad (if 0 total items) OR Left Primary Focus + Right Multi-Panel Rail */}
       {loading ? (
         <div className="flex-1 flex items-center justify-center gap-2 text-[13px] text-[var(--cv-ink-muted)]">
           <Loader2 className="w-4 h-4 animate-spin" />
@@ -865,250 +837,64 @@ export function CompoundStudioView({
           </div>
         </div>
       ) : (
-        /* Master-Detail Split Workbench */
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[390px_minmax(0,1fr)] overflow-hidden">
-          {/* LEFT PANE: Scannable Visual Benchmark Feed */}
-          <section className="border-r border-[var(--cv-border)] bg-[var(--cv-sidebar)]/55 flex flex-col min-h-0 overflow-hidden">
-            {/* Compact Filter Header */}
-            <div className="p-3 border-b border-[var(--cv-border)] space-y-2 shrink-0">
-              <div className="flex items-center gap-1.5">
-                <div className="relative flex-1">
-                  <Search className="w-3.5 h-3.5 text-[var(--cv-ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜对标标题、钩子、博主..."
-                    className="w-full h-8 pl-8 pr-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-                  />
-                </div>
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[11.5px] text-[var(--cv-ink)] cursor-pointer"
-                >
-                  <option value="all">全部状态</option>
-                  <option value="done">已拆解</option>
-                  <option value="queued_now">立即拆解中</option>
-                  <option value="queued_next">待下次穿透</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void loadAll()}
-                  title="刷新工作站"
-                  className="w-8 h-8 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-center text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] cursor-pointer shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="flex items-center gap-1 overflow-x-auto cv-scroller pb-0.5">
-                {STUDIO_PLATFORMS.map((sp) => (
-                  <button
-                    key={sp.id}
-                    type="button"
-                    onClick={() => setPlatFilter(sp.id)}
-                    className={cn(
-                      'px-2 py-0.5 rounded-full text-[11px] font-medium border shrink-0 cursor-pointer transition-colors',
-                      platFilter === sp.id
-                        ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)]'
-                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
-                    )}
-                  >
-                    {sp.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Benchmark Cards List */}
-            <div className="flex-1 overflow-y-auto cv-scroller p-2.5 space-y-2">
-              {items.length === 0 ? (
-                <div className="p-6 text-center space-y-2.5">
-                  <div className="text-[12.5px] text-[var(--cv-ink-muted)]">当前筛选条件下暂无对标视频</div>
-                  <Button size="sm" variant="subtle" onClick={() => { setPlatFilter('all'); setStatusFilter('all'); setAuthorFilter('all'); setQuery(''); }}>
-                    重置筛选
-                  </Button>
-                </div>
-              ) : (
-                items.map((it) => {
-                  const selected = selectedItem?.id === it.id && rightMode === 'anatomy';
-                  const cover = safeMediaSrc(it.cover_url || it.keyframes?.[0]?.src || '');
-                  const dec = it.deconstruct;
-                  const segs = dec?.pacing_segments || [];
-                  const hookMeta = dec?.hook_type ? HOOK_TYPE_META[dec.hook_type] : null;
-                  const platGrad = PLATFORM_COVER_BG[it.platform] || PLATFORM_COVER_BG.douyin;
-                  return (
-                    <div
-                      key={it.id}
-                      onClick={() => {
-                        setSelectedVideoId(it.id);
-                        setRightMode('anatomy');
-                      }}
-                      onDoubleClick={() => onOpenItem(it, items)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedVideoId(it.id);
-                          setRightMode('anatomy');
-                        }
-                      }}
-                      className={cn(
-                        'rounded-[13px] border p-2.5 transition-all cursor-pointer space-y-2',
-                        selected
-                          ? 'border-[var(--cv-accent)] bg-[var(--cv-surface-elevated)] shadow-sm ring-1 ring-[var(--cv-accent)]/25'
-                          : 'border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-border-strong)]'
-                      )}
-                    >
-                      <div className="flex items-start gap-2.5">
-                        {/* Crisp Compact Thumbnail (No giant empty black box!) */}
-                        <div className={cn('relative w-[84px] h-[62px] rounded-[9px] overflow-hidden shrink-0 bg-gradient-to-br flex items-center justify-center', platGrad)}>
-                          {cover ? (
-                            <img src={cover} alt={it.title} loading="lazy" className="w-full h-full object-cover" />
-                          ) : (
-                            <div className="text-center px-1">
-                              <div className="text-[10px] font-bold text-white/85">{PLATFORM_META[it.platform]?.short || it.platform}</div>
-                              <div className="text-[9px] text-white/55 mt-0.5">{it.duration || '对标'}</div>
-                            </div>
-                          )}
-                          {it.duration && cover && (
-                            <span className="font-mono-num absolute bottom-1 right-1 px-1 py-0.2 rounded bg-black/75 text-white text-[9.5px]">
-                              {it.duration}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-1 flex-wrap">
-                            <span className="px-1.5 py-0.2 rounded bg-[var(--cv-inset)] border border-[var(--cv-border)] text-[10px] font-semibold text-[var(--cv-ink-2)]">
-                              {PLATFORM_META[it.platform]?.short || it.platform}
-                            </span>
-                            {it.deconstruct_status === 'done' ? (
-                              <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
-                                ✦ 已拆解
-                              </span>
-                            ) : it.deconstruct_status === 'running' ? (
-                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold">
-                                <Loader2 className="w-2.5 h-2.5 animate-spin" /> 拆解中
-                              </span>
-                            ) : (
-                              <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-semibold">
-                                {it.deconstruct_status === 'queued_now' ? '立即待拆' : '下次穿透拆'}
-                              </span>
-                            )}
-                            {hookMeta && dec?.hook_type && (
-                              <span
-                                className="px-1.5 py-0.2 rounded text-[10px] font-bold"
-                                style={{ color: hookMeta.color, backgroundColor: hookMeta.bg }}
-                              >
-                                {dec.hook_type}
-                              </span>
-                            )}
-                          </div>
-                          <h3 className="font-editorial text-[13.5px] font-bold text-[var(--cv-ink)] line-clamp-2 leading-snug m-0">
-                            {it.title}
-                          </h3>
-                          <div className="flex items-center justify-between text-[11px] text-[var(--cv-ink-muted)]">
-                            <span className="truncate">{it.author ? `@${it.author}` : '未标博主'}</span>
-                            {it.digg_count > 0 && (
-                              <span className="font-mono-num shrink-0">♥ {formatCompactNum(it.digg_count)}</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Hook Preview + Thin Narrative Rhythm Strip */}
-                      {dec?.hook_line && (
-                        <div className="text-[11.5px] text-[var(--cv-ink-2)] bg-[var(--cv-inset)] rounded-[7px] px-2 py-1.5 line-clamp-2 leading-snug">
-                          “{dec.hook_line}”
-                        </div>
-                      )}
-                      {segs.length > 0 && (
-                        <div className="flex items-center gap-0.5 h-1.5 rounded-full overflow-hidden">
-                          {segs.map((seg, idx) => (
-                            <div
-                              key={idx}
-                              className={cn('h-full flex-1 rounded-full', PHASE_COLOR_CLASS[seg.color] || 'bg-amber-500')}
-                              title={`${seg.phase} (${seg.start}-${seg.end})`}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
-
-          {/* RIGHT PANE: Real-Time Anatomy & 1-Click Remix Studio / Hooks Wall / Persona */}
+        /* Unified Left Primary Focus + Right Multi-Panel Rail */
+        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_390px] overflow-hidden">
+          {/* LEFT PRIMARY CANVAS: Real-Time Anatomy & 1-Click Remix Studio / Hooks Wall / Persona */}
           <section className="flex flex-col min-h-0 overflow-hidden bg-[var(--cv-bg)]">
             {rightMode === 'anatomy' && selectedItem && (
               <>
-                {/* Sticky Studio Action Bar for Selected Benchmark Video */}
-                <div className="px-5 py-3 border-b border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-between gap-3 flex-wrap shrink-0">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                        {PLATFORM_META[selectedItem.platform]?.label || selectedItem.platform}
-                      </span>
-                      <h2 className="font-editorial text-[16px] font-bold text-[var(--cv-ink)] truncate m-0">
-                        {selectedItem.title}
-                      </h2>
-                    </div>
-                    <div className="text-[11.5px] text-[var(--cv-ink-muted)] mt-0.5 flex items-center gap-2 flex-wrap">
-                      <span>{selectedItem.author ? `@${selectedItem.author}` : '未标博主'}</span>
-                      {selectedItem.duration && <span>· 时长 {selectedItem.duration}</span>}
-                      {selectedItem.digg_count > 0 && <span>· 点赞 {formatCompactNum(selectedItem.digg_count)}</span>}
-                      {selectedItem.local_video_path ? (
-                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">· ● 本地无损原片已就绪</span>
-                      ) : (
-                        <span>· 尚未缓存本地 MP4</span>
-                      )}
+                {/* Clean Sticky Focus Bar (only core play/re-run/restore controls; tool cluster lives in right rail!) */}
+                <div className="px-5 py-3 border-b border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    {(() => {
+                      const focusCover = safeMediaSrc(selectedItem.cover_url || selectedItem.keyframes?.[0]?.src || '');
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onOpenItem(selectedItem, items)}
+                          title="打开双栏放映室看原片"
+                          className={cn(
+                            'group relative w-[72px] h-[46px] rounded-[8px] overflow-hidden shrink-0 bg-gradient-to-br flex items-center justify-center cursor-pointer border border-[var(--cv-border)]',
+                            PLATFORM_COVER_BG[selectedItem.platform] || PLATFORM_COVER_BG.douyin
+                          )}
+                        >
+                          {focusCover ? (
+                            <img src={focusCover} alt="" className="w-full h-full object-cover" />
+                          ) : (
+                            <Play className="w-4 h-4 text-white/85" />
+                          )}
+                          <span className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                            <Play className="w-4 h-4 text-white fill-white" />
+                          </span>
+                        </button>
+                      );
+                    })()}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                          {PLATFORM_META[selectedItem.platform]?.short || selectedItem.platform}
+                        </span>
+                        <h2 className="font-editorial text-[15.5px] font-bold text-[var(--cv-ink)] truncate m-0">
+                          {selectedItem.title}
+                        </h2>
+                      </div>
+                      <div className="text-[11.5px] text-[var(--cv-ink-muted)] mt-0.5 flex items-center gap-2 flex-wrap truncate">
+                        <span>{selectedItem.author ? `@${selectedItem.author}` : '未标博主'}</span>
+                        {selectedItem.duration && <span>· {selectedItem.duration}</span>}
+                        {selectedItem.digg_count > 0 && <span>· ♥ {formatCompactNum(selectedItem.digg_count)}</span>}
+                        {selectedItem.local_video_path ? (
+                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">· ● 本地原片就绪</span>
+                        ) : (
+                          <span>· 待缓存 MP4</span>
+                        )}
+                      </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <Button size="sm" variant="primary" onClick={() => onOpenItem(selectedItem, items)}>
                       <Play className="w-3.5 h-3.5" />
                       <span>双栏看原片</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="subtle"
-                      onClick={() => void handleRevealLocalPath(selectedItem, false)}
-                      title="在 Windows 资源管理器直接定位该视频/关键帧所在位置，方便拖入剪映"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                      <span>打开视频位置</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="subtle"
-                      onClick={() => void handleRevealLocalPath(selectedItem, true)}
-                      title="仅复制本机绝对路径"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>复制路径</span>
-                    </Button>
-                    <Button size="sm" variant="subtle" onClick={() => void handleCopyRemixPack(selectedItem)}>
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>复刻素材包</span>
-                    </Button>
-                    <Button size="sm" variant="subtle" onClick={() => void handleCopySingleAgentRewrite(selectedItem)}>
-                      <Wand2 className="w-3.5 h-3.5 text-fuchsia-500" />
-                      <span>让 Agent 换血改写</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="subtle"
-                      onClick={() => handleOpenAiEditingHub(selectedItem)}
-                      title="导出标准分镜脚本与素材路径，一键交给豆包/Codex 剪辑、阿杜导演等 AI 剪辑工具成片（不内置/零捆绑）"
-                      className="border-violet-500/35 text-violet-700 dark:text-violet-300 hover:border-violet-500"
-                    >
-                      <Clapperboard className="w-3.5 h-3.5" />
-                      <span>交给 AI 剪辑出片</span>
                     </Button>
                     <Button
                       size="sm"
@@ -1239,6 +1025,16 @@ export function CompoundStudioView({
                               <span>{savingRemix ? '保存中...' : '保存改写脚本'}</span>
                             </Button>
                           </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 h-2 rounded-full overflow-hidden mb-2">
+                          {(selectedItem.deconstruct.pacing_segments || []).map((seg, idx) => (
+                            <div
+                              key={idx}
+                              className={cn('h-full flex-1 rounded-full', PHASE_COLOR_CLASS[seg.color] || 'bg-amber-500')}
+                              title={`${seg.phase} (${seg.start}–${seg.end})`}
+                            />
+                          ))}
                         </div>
 
                         <div className="space-y-2.5">
@@ -1521,7 +1317,7 @@ export function CompoundStudioView({
                     </div>
                   </div>
                   {[
-                    { key: 'account_name', label: '账号定位 / IP 名称', ph: '例如：顽乾AI提效实战' },
+                    { key: 'account_name', label: '账号定位 / IP 名称', ph: '例如：阿明AI提效实战' },
                     { key: 'niche', label: '核心赛道', ph: '例如：AI 工作流 / 自媒体效率工具' },
                     { key: 'audience', label: '目标受众', ph: '例如：想用 AI 省时间的创作者与职场人' },
                     { key: 'tone', label: '口播风格与语气', ph: '例如：大白话直给结论、不端着、带点犀利吐槽' },
@@ -1636,6 +1432,321 @@ export function CompoundStudioView({
               </div>
             )}
           </section>
+
+          {/* RIGHT UNIFIED MULTI-PANEL RAIL: Tool Hub + Creator Chips + Filters + Benchmark Feed */}
+          <aside
+            data-compound-right-rail="true"
+            className="border-l border-[var(--cv-border)] bg-[var(--cv-sidebar)]/65 flex flex-col min-h-0 overflow-hidden"
+          >
+            {/* Panel A: Consolidated 出片与 Agent 工具箱 */}
+            <div className="p-3 border-b border-[var(--cv-border)] bg-[var(--cv-surface)]/80 space-y-2 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] inline-flex items-center gap-1.5">
+                  <Scissors className="w-3 h-3 text-violet-500" />
+                  <span>出片与 Agent 工具箱</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyAllAgentDeconstruct()}
+                  className="text-[11px] font-semibold text-fuchsia-600 dark:text-fuchsia-400 hover:underline cursor-pointer"
+                >
+                  让 Agent 深拆全队列
+                </button>
+              </div>
+              {selectedItem && rightMode === 'anatomy' ? (
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      className="justify-center h-8 text-[11.5px]"
+                      onClick={() => void handleRevealLocalPath(selectedItem, false)}
+                      title="在 Windows 资源管理器直接定位该视频/关键帧所在位置，方便拖入剪映"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                      <span>打开视频位置</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      className="justify-center h-8 text-[11.5px]"
+                      onClick={() => void handleRevealLocalPath(selectedItem, true)}
+                      title="仅复制本机绝对路径"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>复制路径</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      className="justify-center h-8 text-[11.5px]"
+                      onClick={() => void handleCopyRemixPack(selectedItem)}
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>复刻素材包</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      className="justify-center h-8 text-[11.5px]"
+                      onClick={() => void handleCopySingleAgentRewrite(selectedItem)}
+                    >
+                      <Wand2 className="w-3.5 h-3.5 text-fuchsia-500" />
+                      <span>换血改写指令</span>
+                    </Button>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="subtle"
+                    onClick={() => handleOpenAiEditingHub(selectedItem)}
+                    title="导出标准分镜脚本与素材路径，一键交给豆包/Codex 剪辑、阿杜导演等 AI 剪辑工具成片（不内置/零捆绑）"
+                    className="w-full justify-center h-8 text-[12px] border-violet-500/40 bg-violet-500/8 text-violet-700 dark:text-violet-300 hover:border-violet-500"
+                  >
+                    <Clapperboard className="w-3.5 h-3.5" />
+                    <span>交给 AI 剪辑出片</span>
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() => handleOpenAiEditingHub(selectedItem || null)}
+                  className="w-full justify-center h-8 text-[12px] border-violet-500/40 bg-violet-500/8 text-violet-700 dark:text-violet-300 hover:border-violet-500"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                  <span>接入 AI 剪辑工具</span>
+                </Button>
+              )}
+            </div>
+
+            {/* Panel B: Benchmark Creators + Search + Platform Filters */}
+            <div className="p-3 border-b border-[var(--cv-border)] space-y-2 shrink-0">
+              <div className="flex items-center gap-1.5 overflow-x-auto cv-scroller pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAuthorFilter('all')}
+                  className={cn(
+                    'inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11px] font-semibold border shrink-0 transition-colors cursor-pointer',
+                    authorFilter === 'all'
+                      ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)]'
+                      : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                  )}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>全部</span>
+                  <span className="font-mono-num text-[10px] opacity-75">{stats.videos_count}</span>
+                </button>
+                {creators.map((c) => {
+                  const active = authorFilter.toLowerCase() === c.nickname.toLowerCase();
+                  return (
+                    <div
+                      key={c.id}
+                      className={cn(
+                        'group inline-flex items-center gap-1 h-7 pl-1.5 pr-1.5 rounded-full text-[11px] border shrink-0 transition-colors',
+                        active
+                          ? 'bg-amber-500/15 border-amber-500/50 text-amber-800 dark:text-amber-200 font-semibold'
+                          : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)]'
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setAuthorFilter(active ? 'all' : c.nickname)}
+                        className="inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <span className="w-4 h-4 rounded-full bg-gradient-to-br from-amber-500 to-fuchsia-600 text-white text-[9px] font-bold flex items-center justify-center shrink-0">
+                          {c.nickname.slice(0, 1)}
+                        </span>
+                        <span className="max-w-[80px] truncate">@{c.nickname}</span>
+                        <span className="font-mono-num text-[9.5px] opacity-70">{c.video_count || 0}</span>
+                      </button>
+                      <button
+                        type="button"
+                        title={`移出对标博主 @${c.nickname}（视频移回普通库）`}
+                        onClick={() => void handleRemoveBenchmarkCreator(c.id, c.nickname, true)}
+                        className="opacity-0 group-hover:opacity-100 p-0.5 rounded-full text-[var(--cv-ink-muted)] hover:text-[var(--cv-danger)] cursor-pointer transition-opacity"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => openIntake('creator')}
+                  className="inline-flex items-center gap-1 h-7 px-2 rounded-full text-[11px] font-medium border border-dashed border-[var(--cv-border-strong)] text-[var(--cv-ink-muted)] hover:text-[var(--cv-accent)] hover:border-[var(--cv-accent)] shrink-0 cursor-pointer transition-colors"
+                >
+                  <UserPlus className="w-3 h-3" />
+                  <span>加博主</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-[var(--cv-ink-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="搜标题、钩子、博主..."
+                    className="w-full h-8 pl-8 pr-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                  />
+                </div>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="h-8 px-1.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[11px] text-[var(--cv-ink)] cursor-pointer"
+                >
+                  <option value="all">全部</option>
+                  <option value="done">已拆解</option>
+                  <option value="queued_now">待拆中</option>
+                  <option value="queued_next">下次拆</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  title="刷新工作站"
+                  className="w-8 h-8 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-center text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto cv-scroller pb-0.5">
+                {STUDIO_PLATFORMS.map((sp) => (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => setPlatFilter(sp.id)}
+                    className={cn(
+                      'px-2 py-0.5 rounded-full text-[10.5px] font-medium border shrink-0 cursor-pointer transition-colors',
+                      platFilter === sp.id
+                        ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)]'
+                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                    )}
+                  >
+                    {sp.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Panel C: Scannable Benchmark Video Queue (J/K switch) */}
+            <div className="flex-1 overflow-y-auto cv-scroller p-2.5 space-y-2">
+              {items.length === 0 ? (
+                <div className="p-6 text-center space-y-2.5">
+                  <div className="text-[12.5px] text-[var(--cv-ink-muted)]">当前筛选条件下暂无对标视频</div>
+                  <Button size="sm" variant="subtle" onClick={() => { setPlatFilter('all'); setStatusFilter('all'); setAuthorFilter('all'); setQuery(''); }}>
+                    重置筛选
+                  </Button>
+                </div>
+              ) : (
+                items.map((it) => {
+                  const selected = selectedItem?.id === it.id && rightMode === 'anatomy';
+                  const cover = safeMediaSrc(it.cover_url || it.keyframes?.[0]?.src || '');
+                  const dec = it.deconstruct;
+                  const segs = dec?.pacing_segments || [];
+                  const hookMeta = dec?.hook_type ? HOOK_TYPE_META[dec.hook_type] : null;
+                  const platGrad = PLATFORM_COVER_BG[it.platform] || PLATFORM_COVER_BG.douyin;
+                  return (
+                    <div
+                      key={it.id}
+                      onClick={() => {
+                        setSelectedVideoId(it.id);
+                        setRightMode('anatomy');
+                      }}
+                      onDoubleClick={() => onOpenItem(it, items)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedVideoId(it.id);
+                          setRightMode('anatomy');
+                        }
+                      }}
+                      className={cn(
+                        'rounded-[12px] border p-2.5 transition-all cursor-pointer space-y-1.5',
+                        selected
+                          ? 'border-amber-500/70 border-l-[3px] border-l-amber-500 bg-[var(--cv-surface-elevated)] shadow-sm'
+                          : 'border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-border-strong)]'
+                      )}
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <div className={cn('relative w-[76px] h-[54px] rounded-[8px] overflow-hidden shrink-0 bg-gradient-to-br flex items-center justify-center', platGrad)}>
+                          {cover ? (
+                            <img src={cover} alt={it.title} loading="lazy" className="w-full h-full object-cover" />
+                          ) : (
+                            <div className="text-center px-1">
+                              <div className="text-[10px] font-bold text-white/85">{PLATFORM_META[it.platform]?.short || it.platform}</div>
+                              <div className="text-[9px] text-white/55 mt-0.5">{it.duration || '对标'}</div>
+                            </div>
+                          )}
+                          {it.duration && cover && (
+                            <span className="font-mono-num absolute bottom-1 right-1 px-1 py-0.2 rounded bg-black/75 text-white text-[9px]">
+                              {it.duration}
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span className="px-1.5 py-0.2 rounded bg-[var(--cv-inset)] border border-[var(--cv-border)] text-[9.5px] font-semibold text-[var(--cv-ink-2)]">
+                              {PLATFORM_META[it.platform]?.short || it.platform}
+                            </span>
+                            {it.deconstruct_status === 'done' ? (
+                              <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-semibold">
+                                ✦ 已拆
+                              </span>
+                            ) : it.deconstruct_status === 'running' ? (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-semibold">
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" /> 拆中
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[9.5px] font-semibold">
+                                {it.deconstruct_status === 'queued_now' ? '立即待拆' : '下次拆'}
+                              </span>
+                            )}
+                            {hookMeta && dec?.hook_type && (
+                              <span
+                                className="px-1.5 py-0.2 rounded text-[9.5px] font-bold"
+                                style={{ color: hookMeta.color, backgroundColor: hookMeta.bg }}
+                              >
+                                {dec.hook_type}
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="font-editorial text-[12.5px] font-bold text-[var(--cv-ink)] line-clamp-2 leading-snug m-0">
+                            {it.title}
+                          </h3>
+                          <div className="flex items-center justify-between text-[10.5px] text-[var(--cv-ink-muted)]">
+                            <span className="truncate">{it.author ? `@${it.author}` : '未标博主'}</span>
+                            {it.digg_count > 0 && (
+                              <span className="font-mono-num shrink-0">♥ {formatCompactNum(it.digg_count)}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {dec?.hook_line && (
+                        <div className="text-[11px] text-[var(--cv-ink-2)] bg-[var(--cv-inset)] rounded-[6px] px-2 py-1 line-clamp-1 leading-snug">
+                          “{dec.hook_line}”
+                        </div>
+                      )}
+                      {segs.length > 0 && (
+                        <div className="flex items-center gap-0.5 h-1 rounded-full overflow-hidden">
+                          {segs.map((seg, idx) => (
+                            <div
+                              key={idx}
+                              className={cn('h-full flex-1 rounded-full', PHASE_COLOR_CLASS[seg.color] || 'bg-amber-500')}
+                              title={`${seg.phase} (${seg.start}-${seg.end})`}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
         </div>
       )}
 
@@ -1648,7 +1759,10 @@ export function CompoundStudioView({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={() => setIntakeOpen(false)}
-            className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[4px] flex items-center justify-center p-4"
+            className={cn(
+              'fixed inset-0 z-50 flex items-center justify-center p-4',
+              fxMode === 'basic' ? 'bg-black/52' : 'bg-black/45 backdrop-blur-[4px]'
+            )}
           >
             <motion.div
               data-compound-intake="open"
@@ -2049,6 +2163,8 @@ export function CompoundStudioView({
       {/* Open AI Editing Tools Hub (Doubao/Codex, AduDirector, Remotion/FFmpeg, Jianying) */}
       <AiEditingHandoffModal
         open={aiEditingOpen}
+        fxMode={fxMode}
+        onParticleTrigger={onParticleTrigger}
         context={aiEditingCtx}
         onClose={() => setAiEditingOpen(false)}
         onOpenExternal={handleOpenExternalUrl}

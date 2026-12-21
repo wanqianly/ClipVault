@@ -34,6 +34,9 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
         collected_at: String(entry.collected_at || '').trim(),
         released: Boolean(entry.released),
         released_at: String(entry.released_at || '').trim(),
+        media_released: Boolean(entry.media_released),
+        media_released_at: String(entry.media_released_at || '').trim(),
+        video_deleted: Boolean(entry.video_deleted),
       });
     }
     return out;
@@ -98,8 +101,14 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
     if (Array.isArray(note.source_videos) && note.source_videos.length > 0) {
       lines.push('## 关联灵感视频', '');
       for (const sv of note.source_videos) {
+        const relLabel =
+          sv.release_state === 'video_deleted' || sv.video_deleted || (!sv.still_exists && sv.released)
+            ? ' · 原视频卡片已删（笔记永久保留）'
+            : sv.release_state === 'media_released' || sv.media_released
+              ? ' · 原片缓存已释放（文字卡片与笔记保留）'
+              : '';
         lines.push(
-          `- ${sv.title || '未命名视频'}${sv.author ? `（@${sv.author}）` : ''} [${sv.platform || 'douyin'}]${sv.released ? ' · 原视频已释放' : ''}${sv.url ? ` ${sv.url}` : ''}`
+          `- ${sv.title || '未命名视频'}${sv.author ? `（@${sv.author}）` : ''} [${sv.platform || 'douyin'}]${relLabel}${sv.url ? ` ${sv.url}` : ''}`
         );
       }
       lines.push('');
@@ -133,6 +142,52 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
     }
   }
 
+  function extractAssetNamesFromNoteRow(row) {
+    const names = new Set();
+    if (!row) return names;
+    const frames = normalizeSavedFrames(safeJsonParse(row.saved_frames_json, []));
+    for (const fr of frames) {
+      const m = String(fr.src || '').match(/\/api\/distillery-assets\/([A-Za-z0-9._-]+)/);
+      if (m) names.add(path.basename(m[1]));
+    }
+    const md = String(row.content_md || '');
+    const re = /(?:\/api\/distillery-assets\/|\.\/assets\/)([A-Za-z0-9._-]+)/g;
+    let hit;
+    while ((hit = re.exec(md)) !== null) {
+      names.add(path.basename(hit[1]));
+    }
+    return names;
+  }
+
+  function gcUnreferencedDistilleryAssets(candidateNames = []) {
+    const candidates = [...new Set(candidateNames.map((n) => path.basename(String(n || '').trim())).filter(Boolean))];
+    if (!candidates.length) return 0;
+    const referenced = new Set();
+    try {
+      const rows = db.prepare('SELECT saved_frames_json, content_md FROM distilled_notes').all();
+      for (const r of rows) {
+        for (const n of extractAssetNamesFromNoteRow(r)) referenced.add(n);
+      }
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    const baseDir = path.resolve(distilleryAssetsDir);
+    for (const name of candidates) {
+      if (referenced.has(name)) continue;
+      const abs = path.resolve(baseDir, name);
+      const rel = path.relative(baseDir, abs);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      try {
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          fs.unlinkSync(abs);
+          removed += 1;
+        }
+      } catch {}
+    }
+    return removed;
+  }
+
   function hydrateDistilledNote(row) {
     if (!row) return null;
     const rawSources = normalizeSourceVideos(safeJsonParse(row.source_videos_json, []));
@@ -142,17 +197,34 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
     const enrichedSources = rawSources.map((sv) => {
       let live = null;
       if (sv.video_key) {
-        live = db.prepare('SELECT id, title, local_video_path, workspace_scope FROM videos WHERE video_key = ?').get(sv.video_key);
+        live = db.prepare('SELECT id, title, local_video_path, media_released, workspace_scope FROM videos WHERE video_key = ?').get(sv.video_key);
       }
       if (!live && sv.video_id > 0) {
-        live = db.prepare('SELECT id, title, local_video_path, workspace_scope FROM videos WHERE id = ?').get(sv.video_id);
+        live = db.prepare('SELECT id, title, local_video_path, media_released, workspace_scope FROM videos WHERE id = ?').get(sv.video_id);
       }
+      const stillExists = Boolean(live);
+      const hasLocalVideo = Boolean(live?.local_video_path);
+      const videoDeleted = !stillExists;
+      const mediaReleased = stillExists
+        ? (!hasLocalVideo && (Boolean(live.media_released) || Boolean(sv.media_released)))
+        : true;
+      const released = videoDeleted || mediaReleased;
+      const releaseState = videoDeleted
+        ? 'video_deleted'
+        : mediaReleased
+          ? 'media_released'
+          : hasLocalVideo
+            ? 'cached'
+            : 'card_only';
       return {
         ...sv,
         video_id: live ? Number(live.id) : sv.video_id,
-        still_exists: Boolean(live),
-        has_local_video: Boolean(live?.local_video_path),
-        released: live ? false : true,
+        still_exists: stillExists,
+        has_local_video: hasLocalVideo,
+        video_deleted: videoDeleted,
+        media_released: mediaReleased,
+        released,
+        release_state: releaseState,
       };
     });
 
@@ -186,7 +258,32 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
       const next = sources.map((sv) => {
         if ((videoKey && sv.video_key === videoKey) || (videoId > 0 && sv.video_id === videoId)) {
           changed = true;
-          return { ...sv, released: true, released_at: now };
+          return { ...sv, released: true, video_deleted: true, released_at: now };
+        }
+        return sv;
+      });
+      if (changed) {
+        db.prepare('UPDATE distilled_notes SET source_videos_json = ? WHERE id = ?')
+          .run(JSON.stringify(next), Number(row.id));
+        const hydrated = getDistilledNoteById(row.id);
+        if (hydrated) syncDistilleryMirror(hydrated);
+        affected += 1;
+      }
+    }
+    return affected;
+  }
+
+  function markSourceMediaReleasedInNotes(videoId, videoKey) {
+    const rows = db.prepare('SELECT * FROM distilled_notes').all();
+    const now = new Date().toISOString();
+    let affected = 0;
+    for (const row of rows) {
+      const sources = normalizeSourceVideos(safeJsonParse(row.source_videos_json, []));
+      let changed = false;
+      const next = sources.map((sv) => {
+        if ((videoKey && sv.video_key === videoKey) || (videoId > 0 && sv.video_id === videoId)) {
+          changed = true;
+          return { ...sv, media_released: true, media_released_at: now };
         }
         return sv;
       });
@@ -302,6 +399,7 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
   function updateDistilledNote(id, patch = {}) {
     const existingRow = db.prepare('SELECT * FROM distilled_notes WHERE id = ?').get(Number(id));
     if (!existingRow) return null;
+    const prevAssetNames = extractAssetNamesFromNoteRow(existingRow);
     const existing = hydrateDistilledNote(existingRow);
     const now = new Date().toISOString();
 
@@ -366,19 +464,86 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
     if (updated) {
       syncFtsNoteById(updated.id);
       syncDistilleryMirror(updated);
+      if (patch.saved_frames !== undefined || patch.content_md !== undefined) {
+        const updatedRow = db.prepare('SELECT saved_frames_json, content_md FROM distilled_notes WHERE id = ?').get(Number(id));
+        const nextAssetNames = extractAssetNamesFromNoteRow(updatedRow);
+        const dropped = [...prevAssetNames].filter((n) => !nextAssetNames.has(n));
+        if (dropped.length > 0) gcUnreferencedDistilleryAssets(dropped);
+      }
     }
     return updated;
   }
 
   function deleteDistilledNote(id) {
-    const existing = getDistilledNoteById(Number(id));
-    if (!existing) return false;
+    const rawRow = db.prepare('SELECT * FROM distilled_notes WHERE id = ?').get(Number(id));
+    if (!rawRow) return false;
+    const prevAssetNames = extractAssetNamesFromNoteRow(rawRow);
     const ok = db.prepare('DELETE FROM distilled_notes WHERE id = ?').run(Number(id)).changes > 0;
     if (ok) {
       fts.deleteNoteRow(Number(id));
       removeStaleDistilleryMirrorFiles(Number(id), '');
+      if (prevAssetNames.size > 0) gcUnreferencedDistilleryAssets([...prevAssetNames]);
     }
     return ok;
+  }
+
+  function reconcileDistilleryMirrors() {
+    fs.mkdirSync(distilleryDir, { recursive: true });
+    fs.mkdirSync(distilleryAssetsDir, { recursive: true });
+    const rawRows = db.prepare('SELECT * FROM distilled_notes').all();
+    const expectedMd = new Set();
+    const referencedAssets = new Set();
+    let notesSynced = 0;
+
+    for (const row of rawRows) {
+      const hydrated = hydrateDistilledNote(row);
+      if (hydrated) {
+        const fn = sanitizeDistilleryFileName(hydrated.id, hydrated.title);
+        expectedMd.add(fn);
+        syncDistilleryMirror(hydrated);
+        notesSynced += 1;
+      }
+      for (const n of extractAssetNamesFromNoteRow(row)) referencedAssets.add(n);
+    }
+
+    let orphanMdRemoved = 0;
+    try {
+      for (const name of fs.readdirSync(distilleryDir)) {
+        if (!name.toLowerCase().endsWith('.md')) continue;
+        if (expectedMd.has(name)) continue;
+        const abs = path.join(distilleryDir, name);
+        try {
+          if (fs.statSync(abs).isFile()) {
+            fs.unlinkSync(abs);
+            orphanMdRemoved += 1;
+          }
+        } catch {}
+      }
+    } catch {}
+
+    let orphanAssetsRemoved = 0;
+    try {
+      const assetFiles = fs.readdirSync(distilleryAssetsDir).filter((name) => {
+        try {
+          return fs.statSync(path.join(distilleryAssetsDir, name)).isFile();
+        } catch {
+          return false;
+        }
+      });
+      for (const name of assetFiles) {
+        if (referencedAssets.has(name)) continue;
+        try {
+          fs.unlinkSync(path.join(distilleryAssetsDir, name));
+          orphanAssetsRemoved += 1;
+        } catch {}
+      }
+    } catch {}
+
+    return {
+      notes_synced: notesSynced,
+      orphan_md_removed: orphanMdRemoved,
+      orphan_assets_removed: orphanAssetsRemoved,
+    };
   }
 
   function getDistilleryStats() {
@@ -412,6 +577,8 @@ export function createDistilleryRepo({ db, distilleryDir, distilleryAssetsDir, f
 
   return {
     markSourceVideoReleasedInNotes,
+    markSourceMediaReleasedInNotes,
+    reconcileDistilleryMirrors,
     getDistilledNoteById,
     listDistilledNotes,
     createDistilledNote,

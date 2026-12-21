@@ -9,6 +9,7 @@ const {
   ipcMain,
   nativeImage,
   shell,
+  net,
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -316,11 +317,24 @@ function startScheduleWatcher() {
     const today = String(st.beijing_now || '').slice(0, 10);
     if (lastScheduleNotifyDate === today) return;
     lastScheduleNotifyDate = today;
+    const freqLabel =
+      st.frequency === 'weekly'
+        ? '每周同步'
+        : st.frequency === 'every_3_days'
+          ? '每 3 天同步'
+          : '每日同步';
+    if (st.backlog_warning) {
+      sendDesktopNotification(
+        'ClipVault 待检阅提醒（不催收）',
+        `当前已有 ${st.inbox_backlog_count} 条待检阅未看，可先在软件里挑几条看，或告诉 Agent 只追重点博主 / 暂缓同步。`
+      );
+      return;
+    }
     const label =
       st.reason === 'catch_up_missed_run'
-        ? `检测到昨日定时（${st.schedule_time}）未执行，已进入开机补跑窗口`
-        : `已到设定的每日穿透时间（${st.schedule_time}）`;
-    sendDesktopNotification('ClipVault 定时穿透提醒', `${label}，可让 Agent 立即增量穿透新收藏。`);
+        ? `距上次${freqLabel}已过设定时间（${st.schedule_time}）`
+        : `已到设定的${freqLabel}提醒时间（${st.schedule_time}）`;
+    sendDesktopNotification('ClipVault 同步提醒（可随时跳过）', `${label}；有空再让 Agent 收新收藏即可，也可在设置改为仅手动。`);
   };
   setTimeout(check, 6000);
   scheduleTimer = setInterval(check, 5 * 60 * 1000);
@@ -582,6 +596,19 @@ ipcMain.handle('clipvault:reveal-path', (_event, targetPath) => {
 // ==================== IN-APP RELEASE DOWNLOADER & SAFE INSTALLER ====================
 let activeUpdateDownload = null;
 
+const ALLOWED_MIRROR_HOSTS = new Set([
+  'gh-proxy.org',
+  'hk.gh-proxy.org',
+  'cdn.gh-proxy.org',
+  'edgeone.gh-proxy.org',
+  'gh-proxy.com',
+  'hk.gh-proxy.com',
+  'cdn.gh-proxy.com',
+  'edgeone.gh-proxy.com',
+  'wget.la',
+  'ghproxy.vip',
+]);
+
 function isAllowedReleaseUrl(urlStr) {
   try {
     const u = new URL(urlStr);
@@ -590,7 +617,7 @@ function isAllowedReleaseUrl(urlStr) {
     if (host === 'github.com' && u.pathname.toLowerCase().startsWith('/wanqianly/clipvault/releases/')) return true;
     if (host === 'objects.githubusercontent.com' || host === 'release-assets.githubusercontent.com') return true;
     if (
-      (host === 'ghfast.top' || host === 'gh-proxy.com') &&
+      ALLOWED_MIRROR_HOSTS.has(host) &&
       u.pathname.toLowerCase().includes('/https://github.com/wanqianly/clipvault/releases/')
     ) {
       return true;
@@ -599,6 +626,18 @@ function isAllowedReleaseUrl(urlStr) {
   } catch {
     return false;
   }
+}
+
+function formatFriendlyNetError(err) {
+  const msg = String(err?.message || err || '').trim();
+  if (!msg) return '网络连接异常';
+  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(msg)) return '域名解析失败';
+  if (/ECONNRESET|ERR_CONNECTION_RESET|ERR_SOCKET_NOT_CONNECTED/i.test(msg)) return '连接被重置';
+  if (/ETIMEDOUT|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/i.test(msg)) return '连接超时';
+  if (/ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(msg)) return '连接被拒绝';
+  if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(msg)) return '当前网络已断开';
+  if (/ERR_CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE/i.test(msg)) return 'TLS 证书校验失败';
+  return msg.length > 80 ? `${msg.slice(0, 77)}...` : msg;
 }
 
 function sendUpdateProgress(payload) {
@@ -610,8 +649,10 @@ function sendUpdateProgress(payload) {
 }
 
 const RELEASE_MIRRORS = [
-  { id: 'ghfast', label: '国内镜像 1（ghfast.top）', prefix: 'https://ghfast.top/' },
-  { id: 'ghproxy', label: '国内镜像 2（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
+  { id: 'ghproxy_org', label: '国内镜像 1（gh-proxy.org）', prefix: 'https://gh-proxy.org/' },
+  { id: 'ghproxy_hk', label: '国内镜像 2（hk.gh-proxy.org）', prefix: 'https://hk.gh-proxy.org/' },
+  { id: 'wget_la', label: '国内镜像 3（wget.la）', prefix: 'https://wget.la/' },
+  { id: 'ghproxy_com', label: '国内镜像 4（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
 ];
 
 function buildUpdateRouteCandidates(rawUrl, useMirror = false) {
@@ -680,8 +721,9 @@ function verifyPeExecutable(filePath, expectedSha256 = '') {
 ipcMain.handle('clipvault:cancel-update-download', () => {
   if (activeUpdateDownload) {
     activeUpdateDownload.cancelled = true;
-    try { activeUpdateDownload.req?.destroy(); } catch {}
-    try { activeUpdateDownload.ws?.destroy(); } catch {}
+    try { activeUpdateDownload.req?.abort?.(); } catch {}
+    try { activeUpdateDownload.req?.destroy?.(); } catch {}
+    try { activeUpdateDownload.ws?.destroy?.(); } catch {}
     try {
       if (activeUpdateDownload.partPath && fs.existsSync(activeUpdateDownload.partPath)) {
         fs.unlinkSync(activeUpdateDownload.partPath);
@@ -715,8 +757,9 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
   // Cancel any stale download first
   if (activeUpdateDownload) {
     activeUpdateDownload.cancelled = true;
-    try { activeUpdateDownload.req?.destroy(); } catch {}
-    try { activeUpdateDownload.ws?.destroy(); } catch {}
+    try { activeUpdateDownload.req?.abort?.(); } catch {}
+    try { activeUpdateDownload.req?.destroy?.(); } catch {}
+    try { activeUpdateDownload.ws?.destroy?.(); } catch {}
     activeUpdateDownload = null;
   }
 
@@ -777,104 +820,167 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     routeLabel: state.routeLabel,
   });
 
-  const downloadWithRedirects = (currentUrl, redirectsLeft = 6) =>
+  const downloadWithRedirects = (startUrl) =>
     new Promise((resolve, reject) => {
       if (state.cancelled) return reject(new Error('已取消下载'));
-      if (!isAllowedReleaseUrl(currentUrl)) return reject(new Error('重定向目标不在官方发布域名白名单内'));
-      const mod = currentUrl.startsWith('https:') ? https : http;
-      const req = mod.get(
-        currentUrl,
-        {
-          timeout: 25_000,
-          headers: { 'User-Agent': `ClipVault/${app.getVersion()} (Windows; InAppUpdater)` },
-        },
-        (res) => {
-          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            res.resume();
-            if (redirectsLeft <= 0) return reject(new Error('下载重定向次数过多'));
-            let nextUrl;
-            try {
-              nextUrl = new URL(res.headers.location, currentUrl).toString();
-            } catch {
-              return reject(new Error('非法重定向地址'));
-            }
-            downloadWithRedirects(nextUrl, redirectsLeft - 1).then(resolve, reject);
+      if (!isAllowedReleaseUrl(startUrl)) return reject(new Error('下载地址不在官方发布域名白名单内'));
+
+      let settled = false;
+      let redirectsUsed = 0;
+      let timeoutHandle = null;
+      let wsRef = null;
+
+      const clearTimer = () => {
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+      };
+
+      const finishOk = () => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        resolve();
+      };
+
+      const finishErr = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        try { wsRef?.destroy?.(); } catch {}
+        try { req?.abort?.(); } catch {}
+        reject(err instanceof Error ? err : new Error(String(err || '下载失败')));
+      };
+
+      const armTimeout = (ms, label) => {
+        clearTimer();
+        timeoutHandle = setTimeout(() => {
+          finishErr(new Error(label));
+        }, ms);
+      };
+
+      const req = net.request({
+        method: 'GET',
+        url: startUrl,
+        redirect: 'manual',
+      });
+      req.setHeader('User-Agent', `ClipVault/${app.getVersion()} (Windows; InAppUpdater)`);
+      state.req = req;
+      armTimeout(10_000, '连接超时');
+
+      req.on('redirect', (_statusCode, _method, redirectUrl) => {
+        if (state.cancelled) {
+          finishErr(new Error('已取消下载'));
+          return;
+        }
+        redirectsUsed += 1;
+        if (redirectsUsed > 6) {
+          finishErr(new Error('下载重定向次数过多'));
+          return;
+        }
+        if (!isAllowedReleaseUrl(redirectUrl)) {
+          finishErr(new Error('重定向目标不在官方发布域名白名单内'));
+          return;
+        }
+        armTimeout(10_000, '连接超时');
+        req.followRedirect();
+      });
+
+      req.on('response', (res) => {
+        if (state.cancelled) {
+          finishErr(new Error('已取消下载'));
+          return;
+        }
+        if (res.statusCode !== 200) {
+          finishErr(new Error(`服务器返回 HTTP ${res.statusCode}`));
+          return;
+        }
+
+        const rawCl = res.headers?.['content-length'];
+        const clVal = Array.isArray(rawCl) ? rawCl[0] : rawCl;
+        state.totalBytes = Number(clVal || 0);
+        state.receivedBytes = 0;
+        state.startedAt = Date.now();
+        armTimeout(25_000, '下载数据停滞超时');
+
+        const ws = fs.createWriteStream(partPath, { highWaterMark: 512 * 1024 });
+        wsRef = ws;
+        state.ws = ws;
+
+        res.on('data', (chunk) => {
+          if (state.cancelled) {
+            finishErr(new Error('已取消下载'));
             return;
           }
-          if (res.statusCode !== 200) {
-            res.resume();
-            return reject(new Error(`服务器返回 HTTP ${res.statusCode}`));
+          armTimeout(25_000, '下载数据停滞超时');
+          state.receivedBytes += chunk.length;
+          ws.write(chunk);
+
+          const now = Date.now();
+          if (now - state.lastEmitAt >= 180) {
+            state.lastEmitAt = now;
+            const elapsedSec = Math.max(0.2, (now - state.startedAt) / 1000);
+            const speedBps = Math.round(state.receivedBytes / elapsedSec);
+            const percent = state.totalBytes > 0
+              ? Math.min(99, Math.round((state.receivedBytes / state.totalBytes) * 1000) / 10)
+              : 0;
+            const etaSec = state.totalBytes > 0 && speedBps > 0
+              ? Math.max(1, Math.round((state.totalBytes - state.receivedBytes) / speedBps))
+              : 0;
+            sendUpdateProgress({
+              status: 'downloading',
+              filename: safeFilename,
+              version,
+              receivedBytes: state.receivedBytes,
+              totalBytes: state.totalBytes,
+              percent,
+              speedBps,
+              etaSec,
+              routeLabel: state.routeLabel,
+            });
           }
+        });
 
-          state.totalBytes = Number(res.headers['content-length'] || 0);
-          state.receivedBytes = 0;
-          state.startedAt = Date.now();
-          const ws = fs.createWriteStream(partPath);
-          state.ws = ws;
+        res.on('end', () => {
+          if (state.cancelled) {
+            finishErr(new Error('已取消下载'));
+            return;
+          }
+          if (state.totalBytes > 0 && state.receivedBytes < state.totalBytes) {
+            finishErr(new Error(`下载不完整（${state.receivedBytes}/${state.totalBytes} 字节）`));
+            return;
+          }
+          clearTimer();
+          ws.end(() => finishOk());
+        });
 
-          res.on('data', (chunk) => {
-            if (state.cancelled) {
-              req.destroy();
-              ws.destroy();
-              return;
-            }
-            state.receivedBytes += chunk.length;
-            const okWrite = ws.write(chunk);
-            if (!okWrite && !state.cancelled) {
-              res.pause();
-              ws.once('drain', () => {
-                if (!state.cancelled) res.resume();
-              });
-            }
-            const now = Date.now();
-            if (now - state.lastEmitAt >= 180) {
-              state.lastEmitAt = now;
-              const elapsedSec = Math.max(0.2, (now - state.startedAt) / 1000);
-              const speedBps = Math.round(state.receivedBytes / elapsedSec);
-              const percent = state.totalBytes > 0
-                ? Math.min(99, Math.round((state.receivedBytes / state.totalBytes) * 1000) / 10)
-                : 0;
-              const etaSec = state.totalBytes > 0 && speedBps > 0
-                ? Math.max(1, Math.round((state.totalBytes - state.receivedBytes) / speedBps))
-                : 0;
-              sendUpdateProgress({
-                status: 'downloading',
-                filename: safeFilename,
-                version,
-                receivedBytes: state.receivedBytes,
-                totalBytes: state.totalBytes,
-                percent,
-                speedBps,
-                etaSec,
-                routeLabel: state.routeLabel,
-              });
-            }
-          });
+        res.on('aborted', () => {
+          finishErr(new Error(state.cancelled ? '已取消下载' : '下载连接意外中断'));
+        });
 
-          res.on('end', () => {
-            if (state.cancelled) return reject(new Error('已取消下载'));
-            ws.end(() => resolve());
-          });
-          res.on('error', (err) => {
-            ws.destroy();
-            reject(err);
-          });
-          ws.on('error', (err) => {
-            req.destroy();
-            reject(err);
-          });
-        }
-      );
-      state.req = req;
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('线路连接超时'));
+        res.on('error', (err) => {
+          finishErr(err);
+        });
+
+        ws.on('error', (err) => {
+          finishErr(err);
+        });
       });
-      req.on('error', (err) => reject(err));
+
+      req.on('error', (err) => {
+        finishErr(err);
+      });
+
+      req.on('abort', () => {
+        if (!settled) finishErr(new Error(state.cancelled ? '已取消下载' : '请求已中止'));
+      });
+
+      req.end();
     });
 
   try {
-    let lastRouteErr = null;
+    const routeFailures = [];
     let verifiedCheck = null;
     for (let i = 0; i < candidates.length; i++) {
       const route = candidates[i];
@@ -916,13 +1022,16 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
         break;
       } catch (routeErr) {
         if (state.cancelled) throw routeErr;
-        lastRouteErr = routeErr;
+        routeFailures.push(`${route.label}：${formatFriendlyNetError(routeErr)}`);
         try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
       }
     }
 
     if (!verifiedCheck) {
-      throw lastRouteErr || new Error('全部下载线路均失败，请稍后重试或使用浏览器下载');
+      const detail = routeFailures.length
+        ? `已尝试 ${routeFailures.length} 条下载线路均失败（${routeFailures.slice(0, 3).join('；')}${routeFailures.length > 3 ? '…' : ''}），请切换网络或点「国内镜像浏览器下载」`
+        : '全部下载线路均失败，请稍后重试或使用浏览器下载';
+      throw new Error(detail);
     }
 
     try { if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath); } catch {}
@@ -1081,7 +1190,7 @@ ipcMain.handle('clipvault:capture-rect', async (_event, rect) => {
     const sz = img.getSize();
     if (!sz || sz.width <= 0 || sz.height <= 0) return null;
 
-    const targetW = Math.min(512, sz.width);
+    const targetW = Math.min(768, sz.width);
     const targetH = Math.max(1, Math.round((sz.height * targetW) / sz.width));
     const resized =
       sz.width > targetW || sz.height > targetH

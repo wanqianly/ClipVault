@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { resolvePythonBin } from './paths.mjs';
 
 const FORBIDDEN_PATH_PATTERNS = [
@@ -89,7 +90,7 @@ export function createVaultBackup({
   dataDir,
   dbPath,
   db = null,
-  appVersion = '3.3.0',
+  appVersion = '3.5.0',
   includeMedia = false,
   prefix = 'clipvault_backup',
 }) {
@@ -201,7 +202,7 @@ export function restoreVaultBackup({
   dataDir,
   dbPath,
   db = null,
-  appVersion = '3.3.0',
+  appVersion = '3.5.0',
   onBeforeReplace = () => {},
   onAfterReplace = () => {},
 }) {
@@ -282,6 +283,21 @@ print(json.dumps({'ok': True, 'tables': sorted(tables), 'manifest': manifest, 'e
       }
       fs.copyFileSync(path.join(stageDir, 'clipvault.db'), dbPath);
 
+      // Reset FTS5 shadow tables inside restored DB so reopen always performs a clean full rebuild
+      try {
+        const tmpDb = new DatabaseSync(dbPath);
+        try {
+          const ftsTables = tmpDb
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('videos_fts', 'distilled_notes_fts')")
+            .all()
+            .map((r) => r.name);
+          if (ftsTables.includes('videos_fts')) tmpDb.exec('DELETE FROM videos_fts;');
+          if (ftsTables.includes('distilled_notes_fts')) tmpDb.exec('DELETE FROM distilled_notes_fts;');
+        } finally {
+          tmpDb.close();
+        }
+      } catch {}
+
       for (const cfgFile of ['clipvault.config.json', 'style_memory.json', 'catalog_index.md']) {
         const src = path.join(stageDir, cfgFile);
         if (fs.existsSync(src) && fs.statSync(src).isFile()) {
@@ -289,11 +305,34 @@ print(json.dumps({'ok': True, 'tables': sorted(tables), 'manifest': manifest, 'e
         }
       }
 
-      // Restore Personal Distillery (merge/replace cleanly without touching auth/)
+      // Replace Personal Distillery cleanly to purge orphan .md/asset files not in backup (with rollback on error)
+      const liveDist = path.join(dataDir, 'distillery');
       const stageDist = path.join(stageDir, 'distillery');
-      if (fs.existsSync(stageDist) && fs.statSync(stageDist).isDirectory()) {
-        fs.cpSync(stageDist, path.join(dataDir, 'distillery'), { recursive: true, force: true });
+      const prevDistBackup = path.join(dataDir, `.distillery_pre_restore_${Date.now()}`);
+      let movedOldDist = false;
+      try {
+        if (fs.existsSync(liveDist)) {
+          fs.renameSync(liveDist, prevDistBackup);
+          movedOldDist = true;
+        }
+        if (fs.existsSync(stageDist) && fs.statSync(stageDist).isDirectory()) {
+          fs.cpSync(stageDist, liveDist, { recursive: true, force: true });
+        } else {
+          fs.mkdirSync(path.join(liveDist, 'assets'), { recursive: true });
+        }
+        if (movedOldDist && fs.existsSync(prevDistBackup)) {
+          try { fs.rmSync(prevDistBackup, { recursive: true, force: true }); } catch {}
+        }
+      } catch (distErr) {
+        if (movedOldDist && fs.existsSync(prevDistBackup)) {
+          try {
+            if (fs.existsSync(liveDist)) fs.rmSync(liveDist, { recursive: true, force: true });
+            fs.renameSync(prevDistBackup, liveDist);
+          } catch {}
+        }
+        throw distErr;
       }
+
       const stageMedia = path.join(stageDir, 'media');
       if (fs.existsSync(stageMedia) && fs.statSync(stageMedia).isDirectory()) {
         fs.cpSync(stageMedia, path.join(dataDir, 'media'), { recursive: true, force: true });

@@ -55,6 +55,12 @@ import { HeroDigest } from './components/HeroDigest';
 import { VideoCard } from './components/VideoCard';
 import { VaultFilterBar } from './components/VaultFilterBar';
 import { VaultViewport } from './components/VaultViewport';
+import {
+  getFxPreferences,
+  hasAnyParticleScene,
+  resolveSceneFx,
+  useFxPreferencesValue,
+} from './lib/fxPreferences';
 import type { CinemaParticleHandle, CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './components/CinemaParticleField';
 import type { SettingsTabId } from './components/SettingsModal';
 import { BulkActionBar } from './components/BulkActionBar';
@@ -62,6 +68,13 @@ import { ChannelsDropOverlay } from './components/ChannelsDropOverlay';
 import { SyncLiveBanner } from './components/SyncLiveBanner';
 import { ViewingFocusPopover } from './components/ViewingFocusPopover';
 import type { OnboardingMode } from './components/OnboardingGuide';
+import {
+  findMotionTarget,
+  getLastPointerOrigin,
+  measureFinalLayoutRect,
+  pulseMotionElement,
+  rememberMotionOrigin,
+} from './lib/motionOrigin';
 
 const ReadingDrawer = React.lazy(() => import('./components/ReadingDrawer').then((m) => ({ default: m.ReadingDrawer })));
 const CinemaParticleField = React.lazy(() =>
@@ -191,6 +204,9 @@ export default function App() {
   const [compoundStudioOpen, setCompoundStudioOpen] = React.useState(false);
   const [distilleryOpen, setDistilleryOpen] = React.useState(false);
   const [distilleryInitNoteId, setDistilleryInitNoteId] = React.useState<number | null>(null);
+  const [vaultRevision, setVaultRevision] = React.useState(0);
+  const [recentDeletedIds, setRecentDeletedIds] = React.useState<number[]>([]);
+  const bumpVaultRevision = React.useCallback(() => setVaultRevision((n) => n + 1), []);
   const [aiEditingOpen, setAiEditingOpen] = React.useState(false);
   const [distilledNotes, setDistilledNotes] = React.useState<DistilledNote[]>([]);
   const [drawerListOverride, setDrawerListOverride] = React.useState<VideoItem[] | null>(null);
@@ -199,6 +215,7 @@ export default function App() {
   const [activeSeekSec, setActiveSeekSec] = React.useState<number | null>(null);
   const [selectionMode, setSelectionMode] = React.useState(false);
   const [bulkSelectedIds, setBulkSelectedIds] = React.useState<number[]>([]);
+  const effectiveBulkSelectedRef = React.useRef<number[]>([]);
   const [bulkBusy, setBulkBusy] = React.useState(false);
   const [updateInfo, setUpdateInfo] = React.useState<UpdateCheckResult | null>(null);
   const [updateBannerHidden, setUpdateBannerHidden] = React.useState(false);
@@ -214,6 +231,7 @@ export default function App() {
   drawerFallbackIdRef.current = drawerFallbackItem?.id ?? null;
 
   const handleOpenQuickDigest = React.useCallback(async () => {
+    rememberMotionOrigin('quick-digest');
     const localInbox = itemsRef.current.filter((it) => !it.is_demo && it.status === 'inbox');
     setQuickDigestItems(localInbox);
     setQuickDigestLoading(true);
@@ -266,6 +284,9 @@ export default function App() {
     } catch {}
   }, [theme]);
 
+  const fxPrefs = useFxPreferencesValue();
+  const anyParticleEnabled = hasAnyParticleScene(fxMode, fxPrefs);
+
   // Sync 3-tier Visual Effects Mode (basic / smooth / particle) to <html data-fx="..."> + localStorage
   React.useEffect(() => {
     document.documentElement.dataset.fx = fxMode;
@@ -296,8 +317,14 @@ export default function App() {
   }, []);
 
   const handlePreviewParticles = React.useCallback(
-    (rect?: ParticleRect | null, shellEl?: HTMLElement | null) => {
+    (rect?: ParticleRect | null, shellEl?: HTMLElement | null, styleOverride?: 'classic' | 'experimental') => {
       restorePreviewShell();
+      const prefs = getFxPreferences();
+      const previewStyle =
+        styleOverride ??
+        (prefs.scenes.drawer === 'experimental' || prefs.scenes.modals === 'experimental'
+          ? 'experimental'
+          : 'classic');
       const isDark = theme === 'starry-obsidian';
       const accentHex = theme === 'warm-paper' ? '#EA580C' : isDark ? '#A78BFA' : '#0071E3';
       const desktop = (
@@ -307,32 +334,65 @@ export default function App() {
       ).clipvaultDesktop;
 
       const runSequence = (rawBitmap: RawBgraBitmap | null) => {
+        const originPt = getLastPointerOrigin();
+        const finalRect = measureFinalLayoutRect(shellEl) || rect;
         if (shellEl && rawBitmap) {
           previewShellRef.current = shellEl;
           shellEl.style.opacity = '0';
         }
+        if (previewStyle === 'classic') {
+          particleFieldRef.current?.trigger({
+            mode: 'close',
+            rect: finalRect,
+            radius: 18,
+            accentHex,
+            isDark,
+            rawBitmap: rawBitmap || undefined,
+            layout: 'modal',
+            durationMs: 700,
+          });
+          previewTimerRef.current = window.setTimeout(() => {
+            previewTimerRef.current = null;
+            particleFieldRef.current?.trigger({
+              mode: 'classic-open',
+              rect: finalRect,
+              radius: 18,
+              accentHex,
+              isDark,
+              rawBitmap: rawBitmap || undefined,
+              revealEl: shellEl && rawBitmap ? shellEl : undefined,
+              layout: 'modal',
+              durationMs: 660,
+            });
+          }, 710);
+          return;
+        }
         particleFieldRef.current?.trigger({
-          mode: 'close',
-          rect,
+          mode: 'return',
+          rect: finalRect,
           radius: 18,
           accentHex,
           isDark,
+          target: { x: originPt.x, y: originPt.y },
           rawBitmap: rawBitmap || undefined,
           layout: 'modal',
+          durationMs: 700,
         });
         previewTimerRef.current = window.setTimeout(() => {
           previewTimerRef.current = null;
           particleFieldRef.current?.trigger({
             mode: 'open',
-            rect,
+            rect: finalRect,
             radius: 18,
             accentHex,
             isDark,
+            origin: { x: originPt.x, y: originPt.y },
             rawBitmap: rawBitmap || undefined,
             revealEl: shellEl && rawBitmap ? shellEl : undefined,
             layout: 'modal',
+            durationMs: 640,
           });
-        }, 880);
+        }, 710);
       };
 
       if (desktop?.captureRect && rect) {
@@ -404,6 +464,16 @@ export default function App() {
   // Initial load of stats + distilled notes once; subsequent filter typing ONLY re-queries items!
   React.useEffect(() => {
     void fetchVaultMeta().catch(() => {});
+    // Preload ReadingDrawer chunk during idle time so first card click opens with zero Suspense stall
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number })
+      .requestIdleCallback;
+    const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+    if (typeof ric === 'function') {
+      const id = ric(() => void import('./components/ReadingDrawer').catch(() => {}), { timeout: 1200 });
+      return () => cic?.(id);
+    }
+    const tid = window.setTimeout(() => void import('./components/ReadingDrawer').catch(() => {}), 1200);
+    return () => window.clearTimeout(tid);
   }, [fetchVaultMeta]);
 
   React.useEffect(() => {
@@ -494,10 +564,12 @@ export default function App() {
   const openHubTab = React.useCallback((tab: 'strategy' | 'reports' | 'agent' = 'strategy') => {
     if (tab === 'strategy') {
       // Directly open Settings -> 平台与抓取 so users always find platforms & 收藏/喜爱 in one familiar home!
+      rememberMotionOrigin('settings');
       setSettingsTab('platforms');
       setSettingsOpen(true);
       return;
     }
+    rememberMotionOrigin('hub');
     setHubTab(tab);
     setHubOpen(true);
   }, []);
@@ -553,6 +625,12 @@ export default function App() {
           'demo_clear',
           'video_cached',
           'storage_pruned',
+          'item_deleted',
+          'batch_delete',
+          'batch_status',
+          'batch_category',
+          'batch_release_media',
+          'batch_to_benchmark',
           'config_updated',
           'creator_added',
           'creator_removed',
@@ -597,6 +675,7 @@ export default function App() {
       sseRefreshTimerRef.current = window.setTimeout(() => {
         sseRefreshTimerRef.current = null;
         fetchAll().catch(() => {});
+        bumpVaultRevision();
         void refreshStorage();
       }, 320);
     });
@@ -618,15 +697,19 @@ export default function App() {
       if (freshTimerRef.current !== null) window.clearTimeout(freshTimerRef.current);
       if (syncFlashTimerRef.current !== null) window.clearTimeout(syncFlashTimerRef.current);
     };
-  }, [fetchAll, refreshStorage]);
+  }, [fetchAll, refreshStorage, bumpVaultRevision]);
 
   // Global keyboard shortcuts: Ctrl+K (Command Palette), Ctrl+I (Import), Ctrl+, (Settings)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (tourPhase !== 'closed') return;
+      const tag = (document.activeElement as HTMLElement | null)?.tagName;
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || (document.activeElement as HTMLElement | null)?.isContentEditable;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdOpen((o) => !o);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
+        if (isTyping) return;
         e.preventDefault();
         setImportOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
@@ -636,7 +719,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [tourPhase]);
 
   const updateFilters = React.useCallback((patch: Partial<FilterState>) => {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -650,7 +733,13 @@ export default function App() {
     async (id: number, patch: Partial<VideoItem> & { record_style_learning?: boolean }) => {
       const updated = await api.patchItem(id, patch);
       setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...updated } : it)));
-      setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === id ? { ...it, ...updated } : it)) : prev));
+      setDrawerListOverride((prev) => {
+        if (!prev) return prev;
+        if (patch.status === 'trash' && (creatorZoneOpen || compoundStudioOpen)) {
+          return prev.filter((it) => it.id !== id);
+        }
+        return prev.map((it) => (it.id === id ? { ...it, ...updated } : it));
+      });
       setDrawerDetailItem((prev) => (prev?.id === id ? { ...prev, ...updated } : prev));
       if (drawerFallbackIdRef.current === id) setDrawerFallbackItem(updated);
       if (patch.status !== undefined) {
@@ -658,18 +747,22 @@ export default function App() {
       } else {
         await fetchVaultMeta();
       }
+      bumpVaultRevision();
       return updated;
     },
-    [fetchAll, fetchVaultMeta]
+    [fetchAll, fetchVaultMeta, creatorZoneOpen, compoundStudioOpen, bumpVaultRevision]
   );
 
   const handleHardDelete = React.useCallback(
     async (id: number) => {
       const res = await api.deleteItem(id);
+      setItems((prev) => prev.filter((it) => it.id !== id));
       setSelectedId(null);
       setDrawerFallbackItem(null);
       setDrawerDetailItem(null);
       setDrawerListOverride((prev) => (prev ? prev.filter((it) => it.id !== id) : prev));
+      setRecentDeletedIds([id]);
+      bumpVaultRevision();
       const parts: string[] = ['已彻底删除该视频'];
       if (res.freed_bytes && res.freed_bytes > 0) {
         parts.push(`释放 ${(res.freed_bytes / (1024 * 1024)).toFixed(1)} MB 空间`);
@@ -681,7 +774,7 @@ export default function App() {
       await fetchAll();
       void refreshStorage();
     },
-    [fetchAll, refreshStorage]
+    [fetchAll, refreshStorage, bumpVaultRevision]
   );
 
   const handleReleaseVideoMedia = React.useCallback(
@@ -694,16 +787,18 @@ export default function App() {
       }
       if (res.storage) setStorage(res.storage);
       else void refreshStorage();
+      bumpVaultRevision();
       const mb = ((res.freed_bytes || 0) / (1024 * 1024)).toFixed(1);
       toast.success(`已释放本地视频缓存（腾出 ${mb} MB），文字卡片与沉淀笔记完整保留`);
     },
-    [drawerFallbackItem?.id, refreshStorage]
+    [drawerFallbackItem?.id, refreshStorage, bumpVaultRevision]
   );
 
   const handleLoadDemo = React.useCallback(
     async (openCinema = true) => {
       const res = await api.loadDemo();
       await fetchAll();
+      bumpVaultRevision();
       if (openCinema && res.demo_item) {
         demoOpenedForTourRef.current = true;
         setCreatorZoneOpen(false);
@@ -712,11 +807,11 @@ export default function App() {
         setDrawerFallbackItem(res.demo_item);
         setSelectedId(res.demo_item.id);
       } else {
-        toast.success('已载入内置 3.2 实机演示视频，点开即可体验双栏放映室');
+        toast.success('已载入内置演示视频，点开即可体验双栏放映室');
       }
       return res.demo_item ?? null;
     },
-    [fetchAll]
+    [fetchAll, bumpVaultRevision]
   );
 
   const handleClearDemo = React.useCallback(async () => {
@@ -726,7 +821,8 @@ export default function App() {
     setDrawerFallbackItem(null);
     toast.success(`已关闭并移除演示视频（共 ${res.deleted} 条），知识库保持清爽`);
     await fetchAll();
-  }, [fetchAll]);
+    bumpVaultRevision();
+  }, [fetchAll, bumpVaultRevision]);
 
   // First-run onboarding check: gently prompt new users once (real items <= 3 and not dismissed before)
   React.useEffect(() => {
@@ -886,6 +982,7 @@ export default function App() {
 
   // Stable callbacks so React.memo(VideoCard) avoids re-rendering 50+ cards on unrelated App state ticks
   const handleOpenVideoCard = React.useCallback((id: number, seekSec?: number | null) => {
+    rememberMotionOrigin('drawer');
     setDrawerFallbackItem(null);
     setActiveSeekSec(seekSec !== undefined && seekSec !== null && seekSec >= 0 ? seekSec : null);
     setSelectedId(id);
@@ -901,16 +998,77 @@ export default function App() {
       status?: string;
       category?: string;
     }) => {
-      if (!bulkSelectedIds.length || bulkBusy) return;
+      const targetIds = effectiveBulkSelectedRef.current;
+      if (!targetIds.length || bulkBusy) return;
       setBulkBusy(true);
       try {
-        const res = await api.batchUpdateVideos({ ids: bulkSelectedIds, ...payload });
+        // Trigger v3.5 directional particle & Q-bounce feedback for bulk trash / benchmark / delete
+        const firstCardHit = findMotionTarget(`video:${targetIds[0]}`);
+        const fallbackBar = document.querySelector<HTMLElement>('[data-bulk-action-bar="true"]')?.getBoundingClientRect();
+        const srcRect =
+          firstCardHit?.rect ??
+          (fallbackBar && fallbackBar.width > 20
+            ? { left: fallbackBar.left, top: fallbackBar.top, width: fallbackBar.width, height: fallbackBar.height }
+            : null);
+        const isDark = theme === 'starry-obsidian';
+
+        const actionFx = resolveSceneFx(fxMode, getFxPreferences(), 'actions');
+        if (payload.action === 'status' && payload.status === 'trash') {
+          const trashHit = findMotionTarget('trash');
+          if (actionFx.mode === 'particle' && actionFx.particleStyle === 'experimental' && srcRect) {
+            handleParticleTrigger({
+              mode: 'trash',
+              rect: srcRect,
+              radius: 14,
+              accentHex: '#F43F5E',
+              isDark,
+              target: trashHit?.point ?? { x: 112, y: 420 },
+              targetEl: trashHit?.el,
+              targetKey: 'trash',
+              layout: 'modal',
+              onImpact: () => pulseMotionElement(trashHit?.el ?? 'trash', 'trash'),
+            });
+          } else if (actionFx.mode !== 'basic') {
+            pulseMotionElement(trashHit?.el ?? 'trash', 'trash');
+          }
+        } else if (payload.action === 'to_benchmark') {
+          const benchHit = findMotionTarget('benchmark');
+          if (actionFx.mode === 'particle' && actionFx.particleStyle === 'experimental' && srcRect) {
+            handleParticleTrigger({
+              mode: 'flow',
+              rect: srcRect,
+              radius: 14,
+              accentHex: '#F59E0B',
+              isDark,
+              target: benchHit?.point ?? { x: 120, y: 180 },
+              targetEl: benchHit?.el,
+              targetKey: 'benchmark',
+              layout: 'modal',
+              onImpact: () => pulseMotionElement(benchHit?.el ?? 'benchmark', 'amber'),
+            });
+          } else if (actionFx.mode !== 'basic') {
+            pulseMotionElement(benchHit?.el ?? 'benchmark', 'amber');
+          }
+        } else if (payload.action === 'delete' && actionFx.mode === 'particle' && srcRect) {
+          handleParticleTrigger({
+            mode: 'delete',
+            rect: srcRect,
+            radius: 14,
+            accentHex: '#F97316',
+            isDark,
+            layout: 'modal',
+          });
+        }
+
+        const res = await api.batchUpdateVideos({ ids: targetIds, ...payload });
         if (payload.action === 'release_media') {
           const mb = (res.freed_bytes / (1024 * 1024)).toFixed(1);
           toast.success(`已释放 ${res.affected} 条本地视频缓存（腾出 ${mb} MB，文字卡片与沉淀池 100% 保留）`);
         } else if (payload.action === 'delete') {
-          const delSet = new Set(bulkSelectedIds);
+          const delSet = new Set(targetIds);
+          setItems((prev) => prev.filter((it) => !delSet.has(it.id)));
           setDrawerListOverride((prev) => (prev ? prev.filter((it) => !delSet.has(it.id)) : prev));
+          setRecentDeletedIds(targetIds);
           if (selectedIdRef.current !== null && delSet.has(selectedIdRef.current)) {
             setSelectedId(null);
             setDrawerFallbackItem(null);
@@ -926,6 +1084,7 @@ export default function App() {
         }
         if (res.storage) setStorage(res.storage);
         setBulkSelectedIds([]);
+        bumpVaultRevision();
         await fetchAll();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '批量操作失败');
@@ -933,7 +1092,7 @@ export default function App() {
         setBulkBusy(false);
       }
     },
-    [bulkSelectedIds, bulkBusy, fetchAll]
+    [bulkBusy, fetchAll, bumpVaultRevision, fxMode, theme, handleParticleTrigger]
   );
 
   const handleToggleStarCard = React.useCallback(
@@ -990,6 +1149,7 @@ export default function App() {
   }, []);
 
   const handleOpenCreatorZone = React.useCallback((creatorId: number | null = null) => {
+    rememberMotionOrigin('creator-zone');
     setCompoundStudioOpen(false);
     setDistilleryOpen(false);
     setCreatorZoneInitId(creatorId);
@@ -997,12 +1157,14 @@ export default function App() {
   }, []);
 
   const handleOpenCompoundStudio = React.useCallback(() => {
+    rememberMotionOrigin('compound-studio');
     setCreatorZoneOpen(false);
     setDistilleryOpen(false);
     setCompoundStudioOpen(true);
   }, []);
 
   const handleOpenDistillery = React.useCallback((noteId: number | null = null) => {
+    rememberMotionOrigin('distillery');
     setCreatorZoneOpen(false);
     setCompoundStudioOpen(false);
     setDistilleryInitNoteId(noteId);
@@ -1016,11 +1178,14 @@ export default function App() {
         const movedItem = res.items?.[0];
         if (movedItem) {
           setDrawerFallbackItem(movedItem);
-          setDrawerListOverride((prev) =>
-            prev ? prev.map((x) => (x.id === movedItem.id ? movedItem : x)) : prev
-          );
+          setDrawerListOverride((prev) => {
+            if (!prev) return prev;
+            if (!compoundStudioOpen) return prev.filter((x) => x.id !== movedItem.id);
+            return prev.map((x) => (x.id === movedItem.id ? movedItem : x));
+          });
         }
         await fetchAll();
+        bumpVaultRevision();
         toast.success(
           movedItem?.deconstruct_status === 'done'
             ? '已移入「复利视频工作站」并完成首版爆款拆解（已从主库与重点博主区隔离）'
@@ -1030,7 +1195,7 @@ export default function App() {
         toast.error(err instanceof Error ? err.message : '移入工作站失败');
       }
     },
-    [fetchAll]
+    [compoundStudioOpen, fetchAll, bumpVaultRevision]
   );
 
   const handleMoveVideoToVault = React.useCallback(
@@ -1046,42 +1211,50 @@ export default function App() {
           if (fresh) setDrawerFallbackItem(fresh);
         }
         await fetchAll();
+        bumpVaultRevision();
         toast.success('已移回主知识库并退出对标隔离区');
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '移回普通库失败');
       }
     },
-    [compoundStudioOpen, fetchAll]
+    [compoundStudioOpen, fetchAll, bumpVaultRevision]
   );
 
-  const handleDeconstructUpdated = React.useCallback((updated: VideoItem) => {
-    setDrawerFallbackItem((prev) => (prev?.id === updated.id ? updated : prev));
-    setDrawerListOverride((prev) =>
-      prev ? prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)) : prev
-    );
-    setItems((prev) => prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)));
-  }, []);
+  const handleDeconstructUpdated = React.useCallback(
+    (updated: VideoItem) => {
+      setDrawerFallbackItem((prev) => (prev?.id === updated.id ? updated : prev));
+      setDrawerListOverride((prev) =>
+        prev ? prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)) : prev
+      );
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)));
+      bumpVaultRevision();
+    },
+    [bumpVaultRevision]
+  );
 
   const handleFollowAuthorName = React.useCallback(
-    async (authorName: string) => {
+    async (authorName: string, platform = 'douyin') => {
       try {
-        const res = await api.addCreator({ platform: 'douyin', nickname: authorName, initial_top_n: 15, recent_hours: 48 });
+        const res = await api.addCreator({ platform, nickname: authorName, initial_top_n: 15, recent_hours: 48 });
         toast.success(`已重点关注 @${res.creator.nickname}，可进入「重点博主专区」查看`);
         await fetchAll();
+        bumpVaultRevision();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '关注失败');
       }
     },
-    [fetchAll]
+    [fetchAll, bumpVaultRevision]
   );
 
   const handleToggleFollowCreator = React.useCallback(
     async (target: VideoItem) => {
       if (!target.author) return;
+      const targetPlat = (target.platform || 'douyin').toLowerCase();
       const existing = (stats?.followed_creators || []).find(
         (c) =>
-          (target.author_sec_uid && c.sec_uid && c.sec_uid === target.author_sec_uid) ||
-          c.nickname.toLowerCase() === target.author.toLowerCase()
+          (c.platform || 'douyin').toLowerCase() === targetPlat &&
+          ((target.author_sec_uid && c.sec_uid && c.sec_uid === target.author_sec_uid) ||
+            c.nickname.toLowerCase() === target.author.toLowerCase())
       );
       try {
         if (existing) {
@@ -1099,11 +1272,12 @@ export default function App() {
           toast.success(`已将 @${target.author} 加入重点关注博主专区`);
         }
         await fetchAll();
+        bumpVaultRevision();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '操作失败');
       }
     },
-    [stats?.followed_creators, fetchAll]
+    [stats?.followed_creators, fetchAll, bumpVaultRevision]
   );
 
   const focusResult = React.useMemo(
@@ -1115,6 +1289,55 @@ export default function App() {
     [items, viewingFocus, filters.category, filters.author]
   );
   const visibleItems = focusResult.visibleItems;
+  const visibleIdSet = React.useMemo(() => new Set(visibleItems.map((it) => it.id)), [visibleItems]);
+  const effectiveBulkSelectedIds = React.useMemo(
+    () => bulkSelectedIds.filter((id) => visibleIdSet.has(id)),
+    [bulkSelectedIds, visibleIdSet]
+  );
+  effectiveBulkSelectedRef.current = effectiveBulkSelectedIds;
+
+  const filterScopeKey = React.useMemo(
+    () =>
+      JSON.stringify({
+        status: filters.status,
+        platform: filters.platform,
+        source_list: filters.source_list,
+        penetration_level: filters.penetration_level,
+        category: filters.category,
+        content_type: filters.content_type,
+        author: filters.author,
+        tag: filters.tag,
+        date_range: filters.date_range,
+        date_field: filters.date_field,
+        day: filters.day,
+        min_rating: filters.min_rating,
+        hide_ads: filters.hide_ads,
+        q: filters.q.trim(),
+      }),
+    [filters]
+  );
+  const prevFilterScopeKeyRef = React.useRef(filterScopeKey);
+  React.useEffect(() => {
+    if (prevFilterScopeKeyRef.current !== filterScopeKey) {
+      prevFilterScopeKeyRef.current = filterScopeKey;
+      setBulkSelectedIds((prev) => {
+        if (prev.length > 0) {
+          toast.info('已切换筛选范围，为防误操作已自动清空此前多选');
+          return [];
+        }
+        return prev;
+      });
+    }
+  }, [filterScopeKey]);
+
+  React.useEffect(() => {
+    setBulkSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => visibleIdSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visibleIdSet]);
+
   const snoozedRulesCount = countSnoozedRules(viewingFocus);
   const pinnedRulesCount = countPinnedRules(viewingFocus);
 
@@ -1256,7 +1479,7 @@ export default function App() {
     return [...map.entries()];
   }, [visibleItems, view, filters.date_field]);
 
-  const bulkSelectedSet = React.useMemo(() => new Set(bulkSelectedIds), [bulkSelectedIds]);
+  const bulkSelectedSet = React.useMemo(() => new Set(effectiveBulkSelectedIds), [effectiveBulkSelectedIds]);
   const distilledKeySet = React.useMemo(
     () => new Set(stats?.distillery_stats?.distilled_video_keys ?? []),
     [stats?.distillery_stats?.distilled_video_keys]
@@ -1267,8 +1490,24 @@ export default function App() {
   );
 
   const totalInDb = (stats?.counts.all ?? 0) + (stats?.counts.trash ?? 0);
+  const overlayOpen = creatorZoneOpen || compoundStudioOpen || distilleryOpen;
+  const anyModalOpen =
+    selectedId !== null ||
+    settingsOpen ||
+    cmdOpen ||
+    hubOpen ||
+    importOpen ||
+    aiEditingOpen ||
+    starDialogOpen ||
+    quickDigestOpen ||
+    tourPhase !== 'closed';
   const updateDialogOpen = Boolean(
-    updatePreviewOpen || (updateInfo?.should_prompt && !updateBannerHidden && updateInfo?.auto_push_enabled !== false)
+    updatePreviewOpen ||
+      (!overlayOpen &&
+        selectedId === null &&
+        updateInfo?.should_prompt &&
+        !updateBannerHidden &&
+        updateInfo?.auto_push_enabled !== false)
   );
   const drawerMounted = useStickyMounted(Boolean(selectedItem));
   const settingsMounted = useStickyMounted(settingsOpen);
@@ -1280,7 +1519,7 @@ export default function App() {
   const updateMounted = useStickyMounted(updateDialogOpen);
   const tourMounted = useStickyMounted(tourPhase !== 'closed');
   const quickDigestMounted = useStickyMounted(quickDigestOpen);
-  const particleMounted = useStickyMounted(fxMode === 'particle' || settingsOpen);
+  const particleMounted = useStickyMounted(anyParticleEnabled || settingsOpen);
 
   const renderVaultCard = React.useCallback(
     (it: VideoItem, idx: number) => (
@@ -1348,6 +1587,7 @@ export default function App() {
           hasUpdate={Boolean(updateInfo?.has_update)}
           filters={filters}
           theme={theme}
+          fxMode={fxMode}
           onThemeChange={(t) => {
             setTheme(t);
             const names: Record<ThemeId, string> = {
@@ -1361,10 +1601,14 @@ export default function App() {
           onOpenCreatorZone={handleOpenCreatorZone}
           onOpenCompoundStudio={handleOpenCompoundStudio}
           onOpenDistillery={handleOpenDistillery}
-          onOpenAiEditing={() => setAiEditingOpen(true)}
+          onOpenAiEditing={() => {
+            rememberMotionOrigin('ai-editing');
+            setAiEditingOpen(true);
+          }}
           onFollowAuthor={handleFollowAuthorName}
           onOpenPlatformHub={() => openHubTab('strategy')}
           onOpenSettings={(tab = 'appearance') => {
+            rememberMotionOrigin('settings');
             setSettingsTab(tab);
             setSettingsOpen(true);
           }}
@@ -1393,7 +1637,10 @@ export default function App() {
               />
               <button
                 type="button"
-                onClick={() => setCmdOpen(true)}
+                onClick={() => {
+                  rememberMotionOrigin('cmd');
+                  setCmdOpen(true);
+                }}
                 title="打开全局命令面板"
                 className="font-mono-num absolute right-2 px-1.5 py-0.5 rounded-[5px] border border-[var(--cv-border)] bg-[var(--cv-inset)] text-[10.5px] text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] cursor-pointer"
               >
@@ -1413,7 +1660,16 @@ export default function App() {
                 )}
               >
                 <span className="cv-pulse-ring relative w-2 h-2 rounded-full bg-current" />
-                <span>{syncFlash || (config?.schedule.enabled ? `每晚 ${config.schedule.time} 自动穿透` : 'Agent 自动直连')}</span>
+                <span>
+                  {syncFlash ||
+                    (config?.schedule.enabled && config.schedule.frequency !== 'manual'
+                      ? config.schedule.frequency === 'every_3_days'
+                        ? `每 3 天 ${config.schedule.time} 自动穿透`
+                        : config.schedule.frequency === 'weekly'
+                          ? `每周 ${config.schedule.time} 自动穿透`
+                          : `每晚 ${config.schedule.time} 自动穿透`
+                      : 'Agent 自动直连')}
+                </span>
               </button>
 
               <Button
@@ -1431,7 +1687,14 @@ export default function App() {
                 <span>导出 MD</span>
               </Button>
 
-              <Button variant="subtle" onClick={() => setImportOpen(true)} title="备用手动补录 (Ctrl+I)">
+              <Button
+                variant="subtle"
+                onClick={() => {
+                  rememberMotionOrigin('import');
+                  setImportOpen(true);
+                }}
+                title="备用手动补录 (Ctrl+I)"
+              >
                 <Upload className="w-3.5 h-3.5" />
                 <span>手动补录</span>
               </Button>
@@ -1468,7 +1731,7 @@ export default function App() {
               view={view}
               onViewChange={setView}
               selectionMode={selectionMode}
-              bulkSelectedCount={bulkSelectedIds.length}
+              bulkSelectedCount={effectiveBulkSelectedIds.length}
               onToggleSelectionMode={() => {
                 setSelectionMode((v) => {
                   const next = !v;
@@ -1522,7 +1785,7 @@ export default function App() {
 
           {/* Gentle Q-Bounce Back-to-Top Floating Button when scrolling deep into the vault */}
           <AnimatePresence>
-            {showBackTop && !creatorZoneOpen && !compoundStudioOpen && selectedId === null && (
+            {showBackTop && !overlayOpen && selectedId === null && (
               <motion.button
                 key="cv-back-to-top"
                 type="button"
@@ -1547,12 +1810,15 @@ export default function App() {
       {/* Immersive Apple Cover Flow Creator Zone (Left = Newest, Right = Oldest) */}
       <AnimatePresence>
         {creatorZoneOpen && (
-          <React.Suspense fallback={null}>
+          <React.Suspense key="creator-zone-suspense" fallback={null}>
             <CreatorZoneView
               stats={stats}
               initialCreatorId={creatorZoneInitId}
+              vaultRevision={vaultRevision}
+              recentDeletedIds={recentDeletedIds}
               fxMode={fxMode}
-              backgroundPaused={selectedId !== null}
+              onParticleTrigger={handleParticleTrigger}
+              backgroundPaused={anyModalOpen}
               snoozedVideoIds={viewingFocus.snoozedVideoIds}
               onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
               onRestoreSnoozedVideos={() => {
@@ -1571,7 +1837,10 @@ export default function App() {
                 setDrawerFallbackItem(it);
                 setSelectedId(it.id);
               }}
-              onRefreshVault={fetchAll}
+              onRefreshVault={async () => {
+                await fetchAll();
+                bumpVaultRevision();
+              }}
             />
           </React.Suspense>
         )}
@@ -1580,9 +1849,12 @@ export default function App() {
       {/* v3.0 Isolated Compound Video Studio (复利视频工作站 · 对标博主与爆款拆解隔离区) */}
       <AnimatePresence>
         {compoundStudioOpen && (
-          <React.Suspense fallback={null}>
+          <React.Suspense key="compound-studio-suspense" fallback={null}>
             <CompoundStudioView
               fxMode={fxMode}
+              onParticleTrigger={handleParticleTrigger}
+              vaultRevision={vaultRevision}
+              backgroundPaused={anyModalOpen}
               integration={integration}
               onExit={() => {
                 setCompoundStudioOpen(false);
@@ -1593,7 +1865,10 @@ export default function App() {
                 setDrawerFallbackItem(it);
                 setSelectedId(it.id);
               }}
-              onRefreshVault={fetchAll}
+              onRefreshVault={async () => {
+                await fetchAll();
+                bumpVaultRevision();
+              }}
             />
           </React.Suspense>
         )}
@@ -1602,44 +1877,38 @@ export default function App() {
       {/* Personal Knowledge Distillery (个人知识沉淀池 · 永久独立资产域) */}
       <AnimatePresence>
         {distilleryOpen && (
-          <motion.div
-            key="cv-distillery-overlay"
-            initial={{ opacity: 0, scale: 0.985 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.985 }}
-            transition={{ duration: fxMode === 'basic' ? 0.1 : 0.22 }}
-            className="fixed inset-0 z-40"
-          >
-            <React.Suspense fallback={null}>
-              <DistilleryView
-                initialNoteId={distilleryInitNoteId}
-                fxMode={fxMode}
-                onParticleTrigger={handleParticleTrigger}
-                onExit={() => {
-                  setDistilleryOpen(false);
-                  setDistilleryInitNoteId(null);
-                }}
-                onJumpToVideo={async (vid) => {
-                  const fresh = await api.getItem(vid).catch(() => null);
-                  if (fresh) {
-                    setDrawerFallbackItem(fresh);
-                    setSelectedId(fresh.id);
-                  } else {
-                    toast.info('该原视频已释放或移除，你的沉淀笔记已安全保存在这里');
-                  }
-                }}
-                onNotesChanged={async () => {
-                  await fetchAll();
-                  void refreshStorage();
-                }}
-                onOpenExternal={(url) => {
-                  const desktop = (window as unknown as { clipvaultDesktop?: { openExternal?: (u: string) => void } }).clipvaultDesktop;
-                  if (desktop?.openExternal) desktop.openExternal(url);
-                  else window.open(url, '_blank', 'noopener,noreferrer');
-                }}
-              />
-            </React.Suspense>
-          </motion.div>
+          <React.Suspense key="distillery-suspense" fallback={null}>
+            <DistilleryView
+              initialNoteId={distilleryInitNoteId}
+              vaultRevision={vaultRevision}
+              backgroundPaused={anyModalOpen}
+              fxMode={fxMode}
+              onParticleTrigger={handleParticleTrigger}
+              onExit={() => {
+                setDistilleryOpen(false);
+                setDistilleryInitNoteId(null);
+              }}
+              onJumpToVideo={async (vid) => {
+                const fresh = await api.getItem(vid).catch(() => null);
+                if (fresh) {
+                  setDrawerFallbackItem(fresh);
+                  setSelectedId(fresh.id);
+                } else {
+                  toast.info('该原视频已释放或移除，你的沉淀笔记已安全保存在这里');
+                }
+              }}
+              onNotesChanged={async () => {
+                await fetchAll();
+                bumpVaultRevision();
+                void refreshStorage();
+              }}
+              onOpenExternal={(url) => {
+                const desktop = (window as unknown as { clipvaultDesktop?: { openExternal?: (u: string) => void } }).clipvaultDesktop;
+                if (desktop?.openExternal) desktop.openExternal(url);
+                else window.open(url, '_blank', 'noopener,noreferrer');
+              }}
+            />
+          </React.Suspense>
         )}
       </AnimatePresence>
 
@@ -1664,6 +1933,7 @@ export default function App() {
             distilledNotes={distilledNotes}
             onDistilledNoteSaved={async () => {
               await fetchAll();
+              bumpVaultRevision();
             }}
             onOpenDistillery={(noteId) => handleOpenDistillery(noteId ?? null)}
             onReleaseVideoMedia={handleReleaseVideoMedia}
@@ -1689,6 +1959,7 @@ export default function App() {
               setItems((prev) => prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)));
               setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)) : prev));
               if (drawerFallbackItem?.id === updated.id) setDrawerFallbackItem(updated);
+              bumpVaultRevision();
               if (nextStorage) setStorage(nextStorage);
               else void refreshStorage();
             }}
@@ -1703,9 +1974,12 @@ export default function App() {
         <React.Suspense fallback={null}>
           <CommandPalette
             open={cmdOpen}
+            fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
             onOpenChange={setCmdOpen}
             items={items}
             onSelectItem={(id) => {
+              setDrawerListOverride(null);
               setDrawerFallbackItem(null);
               setSelectedId(id);
             }}
@@ -1732,6 +2006,8 @@ export default function App() {
           <PlatformHubModal
             open={hubOpen}
             defaultTab={hubTab}
+            fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
             onOpenChange={setHubOpen}
             stats={stats}
             config={config}
@@ -1743,10 +2019,10 @@ export default function App() {
 
       {/* Floating Multi-Select Bulk Action Bar */}
       <BulkActionBar
-        selectedIds={bulkSelectedIds}
+        selectedIds={overlayOpen || selectedId !== null ? [] : effectiveBulkSelectedIds}
         totalVisible={visibleItems.length}
         selectedWithVideoCount={
-          visibleItems.filter((it) => bulkSelectedIds.includes(it.id) && Boolean(it.local_video_path) && !it.is_demo).length
+          visibleItems.filter((it) => effectiveBulkSelectedIds.includes(it.id) && Boolean(it.local_video_path) && !it.is_demo).length
         }
         categories={(stats?.categories ?? []).map((c) => c.name)}
         busy={bulkBusy}
@@ -1760,16 +2036,24 @@ export default function App() {
       />
 
       {/* Window-Wide Drag-and-Drop Overlay for WeChat Channels / Local MP4 */}
-      <ChannelsDropOverlay onUploaded={() => void fetchAll()} />
+      <ChannelsDropOverlay
+        onUploaded={async () => {
+          await fetchAll();
+          bumpVaultRevision();
+        }}
+      />
 
       {/* Backup Manual Import Modal */}
       {importMounted && (
         <React.Suspense fallback={null}>
           <ImportModal
             open={importOpen}
+            fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
             onOpenChange={setImportOpen}
             onImported={async () => {
               await fetchAll();
+              bumpVaultRevision();
             }}
           />
         </React.Suspense>
@@ -1796,12 +2080,13 @@ export default function App() {
             onFxModeChange={(m) => {
               setFxMode(m);
               const names: Record<VisualEffectsMode, string> = {
-                basic: '普通效果（极速低负载）',
-                smooth: '流畅效果（均衡推荐）',
-                particle: '粒子特效（双栏彩色粒子聚散）',
+                basic: '普通效果（极速零闪屏）',
+                smooth: '流畅效果（全域 Q 弹推荐）',
+                particle: '粒子特效（零马赛克粒子 + 完整 Q 弹）',
               };
               toast.success(`动效档位已切换为「${names[m]}」`);
             }}
+            onParticleTrigger={handleParticleTrigger}
             onPreviewParticles={handlePreviewParticles}
             config={config}
             storage={storage}
@@ -1833,6 +2118,8 @@ export default function App() {
         <React.Suspense fallback={null}>
           <AiEditingHandoffModal
             open={aiEditingOpen}
+            fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
             context={{ kind: 'setup' }}
             onClose={() => setAiEditingOpen(false)}
             onOpenExternal={openExternalLink}
@@ -1885,6 +2172,7 @@ export default function App() {
             open={quickDigestOpen}
             loading={quickDigestLoading}
             fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
             onOpenChange={setQuickDigestOpen}
             inboxItems={quickDigestItems}
             onPatch={async (id, patch) => {
@@ -1937,7 +2225,7 @@ export default function App() {
       {/* Apple / HarmonyOS-Style Iridescent Dual-Pane Fluid Micro-Sand Engine (Pre-warmed in particle mode, 0% idle cost) */}
       {particleMounted && (
         <React.Suspense fallback={null}>
-          <CinemaParticleField ref={particleFieldRef} enabled={fxMode === 'particle'} />
+          <CinemaParticleField ref={particleFieldRef} enabled={anyParticleEnabled} />
         </React.Suspense>
       )}
     </>

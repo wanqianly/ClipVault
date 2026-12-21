@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion, useIsPresent, useReducedMotion, type Variants } from 'motion/react';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -35,11 +35,28 @@ import {
 } from '@/lib/utils';
 import { Button } from './ui/button';
 import { PrismAtmosphere, type PrismAtmosphereHandle } from './PrismAtmosphere';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import {
+  captureRectBitmap,
+  computeAppleZoomDelta,
+  findMotionTarget,
+  getLastPointerOrigin,
+  isElementInViewport,
+  measureFinalLayoutRect,
+  peekMotionOrigin,
+  pulseMotionElement,
+  rememberMotionOrigin,
+  resolveLiveMotionOrigin,
+} from '@/lib/motionOrigin';
+import { resolveSceneFx, useFxPreferencesValue } from '@/lib/fxPreferences';
 
 interface CreatorZoneViewProps {
   stats: VaultStats | null;
   initialCreatorId?: number | null;
+  vaultRevision?: number;
+  recentDeletedIds?: number[];
   fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   backgroundPaused?: boolean;
   snoozedVideoIds?: number[];
   onToggleSnoozeVideo?: (item: VideoItem) => void;
@@ -317,18 +334,25 @@ function filterCachedItemsForCreator(
   if (creatorId === null) return allItems;
   const target = creators.find((c) => c.id === creatorId);
   if (!target) return [];
+  const tPlat = (target.platform || 'douyin').toLowerCase();
   const nickLower = target.nickname.toLowerCase();
-  return allItems.filter(
-    (it) =>
+  return allItems.filter((it) => {
+    const vPlat = (it.platform || 'douyin').toLowerCase();
+    if (tPlat && vPlat && tPlat !== vPlat) return false;
+    return (
       (target.sec_uid && it.author_sec_uid && it.author_sec_uid === target.sec_uid) ||
       (it.author && it.author.toLowerCase() === nickLower)
-  );
+    );
+  });
 }
 
 export function CreatorZoneView({
   stats,
   initialCreatorId = null,
+  vaultRevision = 0,
+  recentDeletedIds = [],
   fxMode = 'smooth',
+  onParticleTrigger,
   backgroundPaused = false,
   snoozedVideoIds = [],
   onToggleSnoozeVideo,
@@ -339,7 +363,11 @@ export function CreatorZoneView({
   onRefreshVault,
 }: CreatorZoneViewProps) {
   const osReducedMotion = useReducedMotion();
-  const isBasicFx = fxMode === 'basic';
+  const isPresent = useIsPresent();
+  const fxPrefs = useFxPreferencesValue();
+  const studioFx = resolveSceneFx(fxMode, fxPrefs, 'studios');
+  const isBasicFx = studioFx.mode === 'basic';
+  const isParticleFx = studioFx.mode === 'particle';
   const prefersReducedMotion = Boolean(osReducedMotion || isBasicFx);
   const [creators, setCreators] = React.useState<FollowedCreator[]>([]);
   const [rawItems, setRawItems] = React.useState<VideoItem[]>([]);
@@ -351,10 +379,18 @@ export function CreatorZoneView({
   const [isInteracting, setIsInteracting] = React.useState(false);
   const [easterEggBadge, setEasterEggBadge] = React.useState(false);
 
+  const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const stageRef = React.useRef<HTMLDivElement | null>(null);
   const creatorBarRef = React.useRef<HTMLDivElement | null>(null);
   const allItemsCacheRef = React.useRef<VideoItem[] | null>(null);
+  const creatorItemsCacheRef = React.useRef<Map<string, VideoItem[]>>(new Map());
   const creatorsCacheRef = React.useRef<FollowedCreator[]>([]);
   const loadSeqRef = React.useRef(0);
+  const exitInFlightRef = React.useRef(false);
+  const exitTokenRef = React.useRef(0);
+  const smoothPulseTimerRef = React.useRef<number | null>(null);
+  const lastCreatorSwitchOriginRef = React.useRef<{ x: number; y: number } | null>(null);
+  const hasEnteredParticlesRef = React.useRef(false);
 
   // Direct-DOM 120Hz Physics Engine Refs (ZERO React re-render per animation frame!)
   const prismRef = React.useRef<PrismAtmosphereHandle | null>(null);
@@ -385,9 +421,11 @@ export function CreatorZoneView({
   const lastSuperWaveAtRef = React.useRef(0);
 
   const [addPanelOpen, setAddPanelOpen] = React.useState(false);
+  const [platformInput, setPlatformInput] = React.useState('douyin');
   const [urlInput, setUrlInput] = React.useState('');
   const [nickInput, setNickInput] = React.useState('');
   const [adding, setAdding] = React.useState(false);
+  const lastSyncedRevRef = React.useRef(vaultRevision);
 
   React.useEffect(() => {
     setSelectedCreatorId(initialCreatorId ?? null);
@@ -637,19 +675,27 @@ export function CreatorZoneView({
       if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
       if (eggBadgeTimerRef.current) window.clearTimeout(eggBadgeTimerRef.current);
       if (bgTapTimerRef.current) window.clearTimeout(bgTapTimerRef.current);
+      if (smoothPulseTimerRef.current !== null) window.clearTimeout(smoothPulseTimerRef.current);
     };
   }, []);
 
-  // Seamless zero-flash creator loading: uses local cache immediately on creator switches, refreshes silently
+  // Seamless zero-flash creator loading: uses per-creator cache immediately; never flashes empty/white!
   const loadZone = React.useCallback(async (creatorId: number | null, silentSwitch = false) => {
     const seq = ++loadSeqRef.current;
-    if (silentSwitch && allItemsCacheRef.current) {
-      const instant = filterCachedItemsForCreator(
-        allItemsCacheRef.current,
-        creatorsCacheRef.current,
-        creatorId
-      );
-      setRawItems(instant);
+    const cacheKey = creatorId === null ? 'all' : String(creatorId);
+    if (silentSwitch) {
+      const cached = creatorItemsCacheRef.current.get(cacheKey);
+      if (cached) {
+        setRawItems(cached);
+      } else if (allItemsCacheRef.current) {
+        const instant = filterCachedItemsForCreator(
+          allItemsCacheRef.current,
+          creatorsCacheRef.current,
+          creatorId
+        );
+        if (instant.length > 0) setRawItems(instant);
+      }
+      // If cache miss, keep current cards visible silently until response arrives (ZERO white flash!)
     }
     try {
       const res = await api.getCreatorZone(creatorId || undefined, { compact: true });
@@ -659,18 +705,24 @@ export function CreatorZoneView({
       setCreators(nextCreators);
 
       if (creatorId === null) {
-        allItemsCacheRef.current = res.items || [];
-        setRawItems(res.items || []);
+        const list = res.items || [];
+        allItemsCacheRef.current = list;
+        creatorItemsCacheRef.current.set('all', list);
+        setRawItems(list);
       } else if (!nextCreators.some((c) => c.id === creatorId)) {
         setSelectedCreatorId(null);
-        const allRes = await api.getCreatorZone(undefined);
+        const allRes = await api.getCreatorZone(undefined, { compact: true });
         if (seq !== loadSeqRef.current) return;
+        const allList = allRes.items || [];
         creatorsCacheRef.current = allRes.creators || [];
-        allItemsCacheRef.current = allRes.items || [];
+        allItemsCacheRef.current = allList;
+        creatorItemsCacheRef.current.set('all', allList);
         setCreators(allRes.creators || []);
-        setRawItems(allRes.items || []);
+        setRawItems(allList);
       } else {
-        setRawItems(res.items || []);
+        const list = res.items || [];
+        creatorItemsCacheRef.current.set(cacheKey, list);
+        setRawItems(list);
       }
     } catch (err) {
       if (seq === loadSeqRef.current) {
@@ -681,19 +733,186 @@ export function CreatorZoneView({
     }
   }, []);
 
+  const handleExitWithParticles = React.useCallback(() => {
+    if (exitInFlightRef.current) return;
+    if (!isParticleFx || !onParticleTrigger) {
+      if (studioFx.mode === 'smooth' && studioFx.smoothStyle === 'apple') {
+        if (smoothPulseTimerRef.current !== null) window.clearTimeout(smoothPulseTimerRef.current);
+        smoothPulseTimerRef.current = window.setTimeout(() => {
+          smoothPulseTimerRef.current = null;
+          const live = findMotionTarget('creator-zone')?.el;
+          if (live && isElementInViewport(live)) pulseMotionElement(live, 'reassemble');
+        }, 185);
+      }
+      onExit();
+      return;
+    }
+    const rootEl = rootRef.current;
+    const rect = measureFinalLayoutRect(rootEl);
+    const targetHit = findMotionTarget('creator-zone');
+    const saved = peekMotionOrigin('creator-zone');
+    const targetPt = targetHit?.point ?? (saved ? { x: saved.x, y: saved.y } : { x: 120, y: 110 });
+    const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+    const accentHex = isDark ? '#7DA6FF' : '#0071E3';
+    const token = ++exitTokenRef.current;
+
+    exitInFlightRef.current = true;
+    void captureRectBitmap(rect).then((rawBitmap) => {
+      exitInFlightRef.current = false;
+      if (token !== exitTokenRef.current) return;
+      if (studioFx.particleStyle === 'classic') {
+        onParticleTrigger({
+          mode: 'close',
+          rect,
+          radius: 0,
+          accentHex,
+          isDark,
+          rawBitmap: rawBitmap || undefined,
+          layout: 'zone',
+          durationMs: 660,
+        });
+      } else {
+        onParticleTrigger({
+          mode: 'return',
+          rect,
+          radius: 0,
+          accentHex,
+          isDark,
+          target: targetPt,
+          targetEl: targetHit?.el,
+          targetKey: 'creator-zone',
+          rawBitmap: rawBitmap || undefined,
+          layout: 'zone',
+          durationMs: 680,
+          onImpact: () => {
+            const live = targetHit?.el && targetHit.el.isConnected ? targetHit.el : findMotionTarget('creator-zone')?.el;
+            if (live && isElementInViewport(live)) pulseMotionElement(live, 'reassemble');
+          },
+        });
+      }
+      onExit();
+    });
+  }, [isParticleFx, studioFx.mode, studioFx.particleStyle, studioFx.smoothStyle, onParticleTrigger, onExit]);
+
+  // Entrance particle surge from sidebar click origin (or v3.3.0 classic diagonal sand)
+  React.useLayoutEffect(() => {
+    if (hasEnteredParticlesRef.current || !isParticleFx || !onParticleTrigger || !rootRef.current) return;
+    hasEnteredParticlesRef.current = true;
+    const rect = measureFinalLayoutRect(rootRef.current);
+    const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+    if (studioFx.particleStyle === 'classic') {
+      onParticleTrigger({
+        mode: 'classic-open',
+        rect,
+        radius: 0,
+        accentHex: isDark ? '#7DA6FF' : '#0071E3',
+        isDark,
+        revealEl: rootRef.current,
+        layout: 'zone',
+        durationMs: 660,
+      });
+    } else {
+      const origin = peekMotionOrigin('creator-zone') || getLastPointerOrigin();
+      onParticleTrigger({
+        mode: 'open',
+        rect,
+        radius: 0,
+        accentHex: isDark ? '#7DA6FF' : '#0071E3',
+        isDark,
+        origin: { x: origin.x, y: origin.y },
+        revealEl: rootRef.current,
+        layout: 'zone',
+        durationMs: 620,
+      });
+    }
+  }, [isParticleFx, studioFx.particleStyle, onParticleTrigger]);
+
   React.useEffect(() => {
     void loadZone(selectedCreatorId, initialLoaded);
   }, [selectedCreatorId]);
 
+  // 0ms optimistic removal when items are hard-deleted anywhere in the app
   React.useEffect(() => {
-    posRef.current = 0;
-    targetRef.current = 0;
-    velRef.current = 0;
+    if (!recentDeletedIds.length) return;
+    const delSet = new Set(recentDeletedIds);
+    setRawItems((prev) => prev.filter((it) => !delSet.has(it.id)));
+    if (allItemsCacheRef.current) {
+      allItemsCacheRef.current = allItemsCacheRef.current.filter((it) => !delSet.has(it.id));
+    }
+    for (const [k, list] of creatorItemsCacheRef.current.entries()) {
+      creatorItemsCacheRef.current.set(k, list.filter((it) => !delSet.has(it.id)));
+    }
+  }, [recentDeletedIds]);
+
+  // Live silent sync whenever global vaultRevision bumps (delete/trash/benchmark/edit/SSE) without jumping back to slot 0
+  React.useEffect(() => {
+    if (vaultRevision === lastSyncedRevRef.current) return;
+    lastSyncedRevRef.current = vaultRevision;
+    allItemsCacheRef.current = null;
+    creatorItemsCacheRef.current.clear();
+    void loadZone(selectedCreatorId, false);
+  }, [vaultRevision, selectedCreatorId, loadZone]);
+
+  // Auto-reset confirmRemoveId after 5s so stale red confirm button never lingers
+  React.useEffect(() => {
+    if (confirmRemoveId === null) return;
+    const t = window.setTimeout(() => setConfirmRemoveId(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [confirmRemoveId]);
+
+  const didMountCreatorRef = React.useRef(false);
+  React.useEffect(() => {
+    setConfirmRemoveId(null);
+    if (!didMountCreatorRef.current) {
+      didMountCreatorRef.current = true;
+      posRef.current = 0;
+      targetRef.current = 0;
+      velRef.current = 0;
+      activeIdxRef.current = 0;
+      setActiveIndex(0);
+      applyDeckDom(0, 0);
+      return;
+    }
+
     activeIdxRef.current = 0;
     setActiveIndex(0);
-    setConfirmRemoveId(null);
-    applyDeckDom(0, 0);
-  }, [selectedCreatorId, applyDeckDom]);
+
+    if (isBasicFx || osReducedMotion) {
+      posRef.current = 0;
+      targetRef.current = 0;
+      velRef.current = 0;
+      applyDeckDom(0, 0);
+      return;
+    }
+
+    // Smooth & Particle tiers: silky Q-bounce settle glide INSIDE persistent stage (ZERO flash!)
+    posRef.current = -0.32;
+    targetRef.current = 0;
+    velRef.current = 2.4;
+    applyDeckDom(-0.32, 2.4);
+    startPhysicsLoop();
+
+    if (isParticleFx && studioFx.particleStyle === 'experimental' && onParticleTrigger && stageRef.current) {
+      const sr = stageRef.current.getBoundingClientRect();
+      const clickOrigin = lastCreatorSwitchOriginRef.current || getLastPointerOrigin();
+      lastCreatorSwitchOriginRef.current = null;
+      const nx = Math.max(0.1, Math.min(0.9, clickOrigin.x / Math.max(1, window.innerWidth)));
+      const ny = Math.max(0.05, Math.min(0.4, clickOrigin.y / Math.max(1, window.innerHeight)));
+      prismRef.current?.burst(nx, ny, false);
+      const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+      onParticleTrigger({
+        mode: 'open',
+        rect: { left: sr.left, top: sr.top, width: sr.width, height: sr.height },
+        radius: 22,
+        accentHex: isDark ? '#7DA6FF' : '#0071E3',
+        isDark,
+        origin: { x: clickOrigin.x, y: clickOrigin.y },
+        revealEl: stageRef.current,
+        layout: 'zone',
+        durationMs: 520,
+      });
+    }
+  }, [selectedCreatorId, isBasicFx, isParticleFx, studioFx.particleStyle, osReducedMotion, applyDeckDom, startPhysicsLoop, onParticleTrigger]);
 
   // Clamp deck position cleanly whenever visible items shrink (unfollow / snooze)
   React.useEffect(() => {
@@ -765,8 +984,9 @@ export function CreatorZoneView({
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if (e.key === 'Escape') {
+        if (!isPresent) return;
         e.preventDefault();
-        onExit();
+        handleExitWithParticles();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         stepBy(-1);
@@ -789,7 +1009,7 @@ export function CreatorZoneView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [backgroundPaused, addPanelOpen, activeIndex, items, onExit, onOpenItem, stepBy, glideTo, handleToggleStarLocal, handleTriggerEasterEgg]);
+  }, [isPresent, backgroundPaused, addPanelOpen, activeIndex, items, handleExitWithParticles, onOpenItem, stepBy, glideTo, handleToggleStarLocal, handleTriggerEasterEgg]);
 
   // Silky wheel glide: discrete mouse wheel notches advance exact integer slots; trackpad stays 1:1 continuous
   const handleWheel = (e: React.WheelEvent) => {
@@ -906,7 +1126,7 @@ export function CreatorZoneView({
     try {
       const secMatch = url.match(/\/user\/([A-Za-z0-9_-]{12,})/);
       const res = await api.addCreator({
-        platform: 'douyin',
+        platform: platformInput || 'douyin',
         profile_url: url || undefined,
         sec_uid: secMatch ? secMatch[1] : undefined,
         nickname: nick || undefined,
@@ -920,6 +1140,7 @@ export function CreatorZoneView({
       setNickInput('');
       setAddPanelOpen(false);
       allItemsCacheRef.current = null;
+      creatorItemsCacheRef.current.clear();
       await loadZone(selectedCreatorId, false);
       await onRefreshVault();
     } catch (err) {
@@ -929,11 +1150,11 @@ export function CreatorZoneView({
     }
   };
 
-  const handleQuickFollowExisting = async (authorName: string) => {
+  const handleQuickFollowExisting = async (authorName: string, platform = 'douyin') => {
     setAdding(true);
     try {
       const res = await api.addCreator({
-        platform: 'douyin',
+        platform: platform || 'douyin',
         nickname: authorName,
         initial_top_n: 15,
         history_days: 365,
@@ -941,6 +1162,7 @@ export function CreatorZoneView({
       });
       toast.success(`已将 @${res.creator.nickname} 加入重点关注，下次由 Agent 精选近 1 年 15 精品 + 48h 新作`);
       allItemsCacheRef.current = null;
+      creatorItemsCacheRef.current.clear();
       await loadZone(selectedCreatorId, false);
       await onRefreshVault();
     } catch (err) {
@@ -956,6 +1178,7 @@ export function CreatorZoneView({
       setConfirmRemoveId(null);
       toast.success(`已取消重点关注 @${c.nickname}（已穿透视频保留在主库中）`);
       allItemsCacheRef.current = null;
+      creatorItemsCacheRef.current.clear();
       const nextSelected = selectedCreatorId === c.id ? null : selectedCreatorId;
       if (selectedCreatorId === c.id) {
         setSelectedCreatorId(null);
@@ -967,32 +1190,100 @@ export function CreatorZoneView({
     }
   };
 
-  const followedNickSet = React.useMemo(
-    () => new Set(creators.map((c) => c.nickname.toLowerCase())),
+  const followedKeySet = React.useMemo(
+    () => new Set(creators.map((c) => `${(c.platform || 'douyin').toLowerCase()}:${c.nickname.toLowerCase()}`)),
     [creators]
   );
 
   const suggestedAuthors = React.useMemo(
-    () => (stats?.authors || []).filter((a) => !followedNickSet.has(a.name.toLowerCase())).slice(0, 8),
-    [stats?.authors, followedNickSet]
+    () =>
+      (stats?.authors || [])
+        .filter((a) => !followedKeySet.has(`${(a.platform || 'douyin').toLowerCase()}:${a.name.toLowerCase()}`))
+        .slice(0, 8),
+    [stats?.authors, followedKeySet]
   );
 
   const activeItem = items[activeIndex] ?? null;
   const activeCatSlot = activeItem ? getCategorySlot(activeItem.category) : -1;
-  const deckKey = selectedCreatorId === null ? 'deck-all' : `deck-${selectedCreatorId}`;
+
+  const zoneVariants = React.useMemo<Variants>(() => {
+    if (prefersReducedMotion) {
+      return {
+        hidden: { opacity: 0 },
+        visible: { opacity: 1, transition: { duration: 0.09, ease: 'easeOut' } },
+        exit: { opacity: 0, transition: { duration: 0.08, ease: 'easeOut' } },
+      };
+    }
+    if (isParticleFx) {
+      return {
+        hidden: { opacity: 1, scale: 1 },
+        visible: { opacity: 1, scale: 1, transition: { duration: studioFx.particleStyle === 'classic' ? 0.01 : 0.16 } },
+        exit: { opacity: 0, transition: { duration: 0.02 } },
+      };
+    }
+    if (studioFx.smoothStyle === 'classic') {
+      return {
+        hidden: { opacity: 0, scale: 0.985 },
+        visible: { opacity: 1, scale: 1, transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] } },
+        exit: { opacity: 0, scale: 0.99, transition: { duration: 0.18, ease: 'easeOut' } },
+      };
+    }
+    return {
+      hidden: () => {
+        const { origin } = resolveLiveMotionOrigin('creator-zone', 'creator-zone');
+        const d = computeAppleZoomDelta(null, origin, 'zone');
+        return { opacity: 0.14, x: d.dx, y: d.dy, scale: d.scale, borderRadius: 24 };
+      },
+      visible: {
+        opacity: 1,
+        x: 0,
+        y: 0,
+        scale: 1,
+        borderRadius: 0,
+        transition: {
+          type: 'spring',
+          stiffness: 330,
+          damping: 28,
+          mass: 0.82,
+          opacity: { duration: 0.14, ease: 'easeOut' },
+        },
+      },
+      exit: () => {
+        const { origin } = resolveLiveMotionOrigin('creator-zone', 'creator-zone');
+        const d = computeAppleZoomDelta(null, origin, 'zone');
+        return {
+          opacity: 0,
+          x: d.dx,
+          y: d.dy,
+          scale: d.scale,
+          borderRadius: 24,
+          transition: {
+            duration: 0.24,
+            ease: [0.32, 0.72, 0, 1],
+            opacity: { duration: 0.2, ease: [0.4, 0, 1, 1] },
+          },
+        };
+      },
+    };
+  }, [prefersReducedMotion, isParticleFx, studioFx.particleStyle, studioFx.smoothStyle]);
 
   return (
     <motion.div
-      initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 1.028 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 1.02 }}
-      transition={{ duration: prefersReducedMotion ? 0.12 : 0.26, ease: [0.22, 1, 0.36, 1] }}
+      ref={rootRef}
+      data-creator-zone="open"
+      variants={zoneVariants}
+      initial="hidden"
+      animate="visible"
+      exit="exit"
       onWheel={handleWheel}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
-      className="fixed inset-0 z-40 flex flex-col justify-between overflow-hidden select-none"
+      className={cn(
+        'fixed inset-0 z-40 flex flex-col justify-between overflow-hidden select-none',
+        !isPresent && 'pointer-events-none'
+      )}
       style={{
         background:
           'linear-gradient(160deg, color-mix(in oklab, var(--cv-bg) 96%, var(--cv-accent) 4%) 0%, var(--cv-bg) 52%, color-mix(in oklab, var(--cv-bg) 93%, black 7%) 100%)',
@@ -1037,15 +1328,15 @@ export function CreatorZoneView({
       >
         <button
           type="button"
-          onClick={onExit}
+          onClick={handleExitWithParticles}
           title="退出重点博主专区 (Esc)"
-          className="inline-flex items-center gap-1.5 h-8.5 px-3.5 rounded-full text-[12px] font-medium text-[var(--cv-ink)] bg-[var(--cv-surface)]/58 border border-[var(--cv-border)]/70 backdrop-blur-md opacity-48 hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer shrink-0"
+          className="inline-flex items-center gap-1.5 h-8.5 px-3.5 rounded-full text-[12px] font-medium text-[var(--cv-ink)] bg-[var(--cv-surface)]/72 border border-[var(--cv-border)]/80 backdrop-blur-md opacity-78 hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer shrink-0"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
           <span>退出博主专区</span>
         </button>
 
-        <div className="flex items-center gap-2 min-w-0 max-w-[78vw]">
+        <div className="flex items-center justify-end gap-2 flex-1 min-w-0">
           <div
             ref={creatorBarRef}
             onWheel={(e) => {
@@ -1058,7 +1349,9 @@ export function CreatorZoneView({
           >
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                lastCreatorSwitchOriginRef.current = { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
                 setSelectedCreatorId(null);
                 setConfirmRemoveId(null);
               }}
@@ -1071,8 +1364,8 @@ export function CreatorZoneView({
             >
               {selectedCreatorId === null && (
                 <motion.span
-                  layoutId="cv-creator-pill-bg"
-                  transition={{ type: 'spring', stiffness: 440, damping: 26, mass: 0.78 }}
+                  layoutId={prefersReducedMotion ? undefined : 'cv-creator-pill-bg'}
+                  transition={prefersReducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 440, damping: 24, mass: 0.78 }}
                   className="absolute inset-0 z-0 rounded-full bg-[var(--cv-ink)]"
                 />
               )}
@@ -1095,14 +1388,16 @@ export function CreatorZoneView({
                 >
                   {active && (
                     <motion.span
-                      layoutId="cv-creator-pill-bg"
-                      transition={{ type: 'spring', stiffness: 440, damping: 26, mass: 0.78 }}
+                      layoutId={prefersReducedMotion ? undefined : 'cv-creator-pill-bg'}
+                      transition={prefersReducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 440, damping: 24, mass: 0.78 }}
                       className="absolute inset-0 z-0 rounded-full bg-[var(--cv-accent)]"
                     />
                   )}
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={(e) => {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      lastCreatorSwitchOriginRef.current = { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
                       setConfirmRemoveId(null);
                       setSelectedCreatorId(active ? null : c.id);
                     }}
@@ -1262,10 +1557,10 @@ export function CreatorZoneView({
                 <div className="flex flex-wrap gap-1.5">
                   {suggestedAuthors.map((a) => (
                     <button
-                      key={a.name}
+                      key={`${a.platform || 'douyin'}:${a.name}`}
                       type="button"
                       disabled={adding}
-                      onClick={() => handleQuickFollowExisting(a.name)}
+                      onClick={() => handleQuickFollowExisting(a.name, a.platform || 'douyin')}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer transition-colors"
                     >
                       <Plus className="w-3 h-3" />
@@ -1324,70 +1619,86 @@ export function CreatorZoneView({
               )}
             </AnimatePresence>
 
-            {/* Pure GPU Compositor Cross-Dissolve Stage Container (0 blur rasterization jank) */}
-            <AnimatePresence mode="popLayout" initial={false}>
-              <motion.div
-                key={deckKey}
-                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 1.022 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.974 }}
-                transition={{ duration: prefersReducedMotion ? 0.11 : 0.22, ease: [0.22, 1, 0.36, 1] }}
-                className="relative w-full h-[min(68vh,560px)] flex items-center justify-center"
-              >
-                {items.map((item, idx) => {
-                  // Pre-mount generous ±6 card buffer so fast flicks never trigger DOM mount hitches
-                  if (Math.abs(idx - activeIndex) > 6) return null;
+            {/* Persistent Zero-Flash Stage Container (eliminates white background flash on creator switch!) */}
+            <div
+              ref={stageRef}
+              className="relative w-full h-[min(68vh,560px)] flex items-center justify-center"
+            >
+              {items.map((item, idx) => {
+                // Pre-mount generous ±6 card buffer so fast flicks never trigger DOM mount hitches
+                if (Math.abs(idx - activeIndex) > 6) return null;
 
-                  const coverSrc =
-                    safeMediaSrc(item.cover_url) ||
-                    (item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '');
-                  const catSlot = getCategorySlot(item.category);
-                  const pMeta = PENETRATION_META[item.penetration_level] || PENETRATION_META.L1;
-                  const cmtCount = item.comments?.length || 0;
-                  const isFrontInit = idx === activeIndex;
+                const coverSrc =
+                  safeMediaSrc(item.cover_url) ||
+                  (item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '');
+                const catSlot = getCategorySlot(item.category);
+                const pMeta = PENETRATION_META[item.penetration_level] || PENETRATION_META.L1;
+                const cmtCount = item.comments?.length || 0;
+                const isFrontInit = idx === activeIndex;
+                const isNearCenter = Math.abs(idx - activeIndex) <= 2;
 
-                  return (
-                    <article
-                      key={item.id}
-                      ref={(el) => {
-                        if (el) cardRefs.current.set(item.id, el);
-                        else cardRefs.current.delete(item.id);
-                      }}
-                      data-cat={item.category}
-                      data-cat-slot={catSlot}
-                      data-front={isFrontInit ? 'true' : 'false'}
-                      onClick={() => {
-                        if (dragMovedRef.current) return;
-                        if (Math.abs(idx - posRef.current) < 0.45) onOpenItem(item, items);
-                        else glideTo(idx, true);
-                      }}
-                      className="cv-deck-card cat-tone absolute w-[min(800px,64vw)] rounded-[22px] cursor-pointer"
-                    >
-                      <div className="cv-deck-card-inner border bg-[var(--cv-surface-elevated)]">
-                        {/* Crisp 16:9 Cinema Cover Frame */}
-                        <div className="relative aspect-[16/9.4] w-full bg-[var(--cv-inset)] overflow-hidden">
-                          {coverSrc ? (
-                            <img
-                              ref={(el) => {
-                                if (el) imgRefs.current.set(item.id, el);
-                                else imgRefs.current.delete(item.id);
-                              }}
-                              src={coverSrc}
-                              alt={item.title}
-                              draggable={false}
-                              decoding="async"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <div className="cv-plate-pattern w-full h-full flex flex-col items-center justify-center p-8 text-center">
-                              <span
-                                className="font-editorial text-[56px] font-bold opacity-20"
-                                style={{ color: 'var(--pigment)' }}
-                              >
-                                {item.category.slice(0, 2)}
-                              </span>
-                            </div>
-                          )}
+                return (
+                  <article
+                    key={item.id}
+                    data-video-card-id={item.id}
+                    ref={(el) => {
+                      if (el) {
+                        cardRefs.current.set(item.id, el);
+                      } else {
+                        const prev = cardRefs.current.get(item.id);
+                        if (prev && !prev.isConnected) cardRefs.current.delete(item.id);
+                      }
+                    }}
+                    data-cat={item.category}
+                    data-cat-slot={catSlot}
+                    data-front={isFrontInit ? 'true' : 'false'}
+                    onClick={(e) => {
+                      if (dragMovedRef.current) return;
+                      if (Math.abs(idx - posRef.current) < 0.45) {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        rememberMotionOrigin('drawer', {
+                          x: e.clientX || r.left + r.width * 0.5,
+                          y: e.clientY || r.top + r.height * 0.5,
+                          rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+                          ts: performance.now(),
+                        });
+                        onOpenItem(item, items);
+                      } else {
+                        glideTo(idx, true);
+                      }
+                    }}
+                    className="cv-deck-card cat-tone absolute w-[min(800px,64vw)] rounded-[22px] cursor-pointer"
+                  >
+                    <div className="cv-deck-card-inner border bg-[var(--cv-surface-elevated)]">
+                      {/* Crisp 16:9 Cinema Cover Frame (dark cinema backdrop prevents white decode flash) */}
+                      <div className="relative aspect-[16/9.4] w-full bg-[#101521] overflow-hidden">
+                        {coverSrc ? (
+                          <img
+                            ref={(el) => {
+                              if (el) {
+                                imgRefs.current.set(item.id, el);
+                              } else {
+                                const prev = imgRefs.current.get(item.id);
+                                if (prev && !prev.isConnected) imgRefs.current.delete(item.id);
+                              }
+                            }}
+                            src={coverSrc}
+                            alt={item.title}
+                            draggable={false}
+                            loading={isNearCenter ? 'eager' : 'lazy'}
+                            decoding={isNearCenter ? 'sync' : 'async'}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="cv-plate-pattern w-full h-full flex flex-col items-center justify-center p-8 text-center">
+                            <span
+                              className="font-editorial text-[56px] font-bold opacity-20"
+                              style={{ color: 'var(--pigment)' }}
+                            >
+                              {item.category.slice(0, 2)}
+                            </span>
+                          </div>
+                        )}
 
                           {/* Optical Scrim for Crisp Headline Contrast */}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/84 via-black/14 to-black/32 pointer-events-none" />
@@ -1395,8 +1706,12 @@ export function CreatorZoneView({
                           {/* Smooth Depth Shading Veil for Stacked Background Cards (GPU opacity, zero blur overhead) */}
                           <div
                             ref={(el) => {
-                              if (el) veilRefs.current.set(item.id, el);
-                              else veilRefs.current.delete(item.id);
+                              if (el) {
+                                veilRefs.current.set(item.id, el);
+                              } else {
+                                const prev = veilRefs.current.get(item.id);
+                                if (prev && !prev.isConnected) veilRefs.current.delete(item.id);
+                              }
                             }}
                             aria-hidden="true"
                             className="absolute inset-0 bg-black pointer-events-none"
@@ -1499,12 +1814,16 @@ export function CreatorZoneView({
                         {/* Crisp Action Footer Bar (One-Click Star + Snooze + Origin + Cinema Entry) */}
                         <div
                           ref={(el) => {
-                            if (el) footerRefs.current.set(item.id, el);
-                            else footerRefs.current.delete(item.id);
+                            if (el) {
+                              footerRefs.current.set(item.id, el);
+                            } else {
+                              const prev = footerRefs.current.get(item.id);
+                              if (prev && !prev.isConnected) footerRefs.current.delete(item.id);
+                            }
                           }}
                           className="px-5 py-2.5 bg-[var(--cv-surface-elevated)] border-t border-[var(--cv-border)] flex items-center justify-between gap-3 text-[12px]"
                         >
-                          <span className="text-[var(--cv-ink-2)] truncate">
+                          <span className="text-[var(--cv-ink-2)] min-w-0 flex-1 truncate">
                             {item.comment_highlights
                               ? `热评补充：${item.comment_highlights}`
                               : item.resources?.length
@@ -1568,8 +1887,7 @@ export function CreatorZoneView({
                     </article>
                   );
                 })}
-              </motion.div>
-            </AnimatePresence>
+              </div>
           </div>
         )}
       </div>
@@ -1651,18 +1969,33 @@ export function CreatorZoneView({
             </p>
 
             <form onSubmit={handleAddByForm} className="space-y-2.5">
-              <input
-                type="text"
-                value={nickInput}
-                onChange={(e) => setNickInput(e.target.value)}
-                placeholder="输入博主昵称即可（系统自动定位主页）"
-                className="w-full h-9 px-3 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
-              />
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="选择博主平台"
+                  value={platformInput}
+                  onChange={(e) => setPlatformInput(e.target.value)}
+                  className="h-9 px-2.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)] shrink-0"
+                >
+                  <option value="douyin">抖音</option>
+                  <option value="bilibili">B站</option>
+                  <option value="xiaohongshu">小红书</option>
+                  <option value="kuaishou">快手</option>
+                  <option value="youtube">YouTube</option>
+                  <option value="channels">视频号</option>
+                </select>
+                <input
+                  type="text"
+                  value={nickInput}
+                  onChange={(e) => setNickInput(e.target.value)}
+                  placeholder="输入博主昵称即可（自动定位主页）"
+                  className="flex-1 min-w-0 h-9 px-3 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                />
+              </div>
               <input
                 type="text"
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="抖音主页链接（选填，不填会自动搜人定位）"
+                placeholder="博主主页链接（选填，不填会自动搜人定位）"
                 className="w-full h-9 px-3 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
               />
               <div className="flex items-center justify-end gap-2">
@@ -1684,10 +2017,10 @@ export function CreatorZoneView({
                 <div className="flex flex-wrap gap-1.5 max-h-[110px] overflow-y-auto cv-scroller">
                   {suggestedAuthors.map((a) => (
                     <button
-                      key={a.name}
+                      key={`${a.platform || 'douyin'}:${a.name}`}
                       type="button"
                       disabled={adding}
-                      onClick={() => handleQuickFollowExisting(a.name)}
+                      onClick={() => handleQuickFollowExisting(a.name, a.platform || 'douyin')}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] border border-[var(--cv-border)] bg-[var(--cv-inset)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />

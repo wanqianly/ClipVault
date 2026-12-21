@@ -4,7 +4,7 @@ import { getAdapter, runAdapter } from '../../adapters/registry.mjs';
 import { createDatabase } from '../db.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard, invalidateStorageCache } from '../video-cache.mjs';
 import { createVaultBackup, listBackups, restoreVaultBackup } from '../backup-manager.mjs';
-import { backfillMissingComments, scanRepairQueue } from '../repair-engine.mjs';
+import { backfillMissingComments, extractVideoIdForBackfill, scanRepairQueue } from '../repair-engine.mjs';
 
 export function createBackupRepairRoutes({
   APP_ROOT,
@@ -86,9 +86,7 @@ export function createBackupRepairRoutes({
       }
 
       const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
-      const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
-      const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
-      const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
+      const videoId = extractVideoIdForBackfill(item);
       if (!videoId && !item.url) {
         sendJson(res, 400, { ok: false, error: '该条目缺少原视频链接或编号，无法拉取' });
         return true;
@@ -152,6 +150,7 @@ export function createBackupRepairRoutes({
           local_video_path: relUrl,
           ...(syncedDuration ? { duration: syncedDuration } : {}),
         });
+        invalidateStorageCache();
         const guard = enforceStorageGuard({
           appRoot: APP_ROOT,
           dataDir: DATA_DIR,
@@ -194,7 +193,7 @@ export function createBackupRepairRoutes({
           } catch {}
         }
       }
-      const updated = store.setLocalVideoPath(id, '');
+      const updated = store.setLocalVideoPath(id, '', { markReleased: true });
       invalidateStorageCache();
       broadcast('vault_updated', { reason: 'storage_pruned', id });
       sendJson(res, 200, {
@@ -429,7 +428,11 @@ export function createBackupRepairRoutes({
               try { getStore().close(); } catch {}
             },
             onAfterReplace: () => {
-              setStore(createDatabase(DB_PATH, CONFIG_MIRROR_PATH));
+              const reopened = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
+              try { reopened.rebuildFtsIndex(); } catch {}
+              try { reopened.syncCatalogIndex(); } catch {}
+              try { reopened.reconcileDistilleryMirrors?.(); } catch {}
+              setStore(reopened);
               dbClosedForRestore = false;
             },
           });

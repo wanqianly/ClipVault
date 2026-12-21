@@ -46,43 +46,86 @@ export function getBeijingTimeParts(date = new Date()) {
 
 export function evaluateScheduleStatus(store, nowDate = new Date()) {
   const config = store.getConfig();
-  const sched = config.schedule || { enabled: true, time: '23:00', catch_up_on_boot: true };
+  const sched = config.schedule || {
+    enabled: true,
+    frequency: 'daily',
+    time: '23:00',
+    catch_up_on_boot: true,
+    inbox_backlog_ask_threshold: 40,
+    large_batch_ask_threshold: 25,
+  };
+  const frequency = ['daily', 'every_3_days', 'weekly', 'manual'].includes(sched.frequency)
+    ? sched.frequency
+    : (sched.enabled ? 'daily' : 'manual');
+  const intervalDays = frequency === 'weekly' ? 7 : frequency === 'every_3_days' ? 3 : frequency === 'daily' ? 1 : 0;
+
   const lastRunDate = store.getSetting('last_scheduled_run_date', '');
   const lastRunAt = store.getSetting('last_scheduled_run_at', '');
   const now = getBeijingTimeParts(nowDate);
-  const yesterday = getBeijingDateString(new Date(nowDate.getTime() - 86400_000));
 
   const [targetH = 23, targetM = 0] = String(sched.time || '23:00').split(':').map(Number);
   const targetMinutes = targetH * 60 + targetM;
 
+  let daysSinceLastRun = null;
+  if (lastRunDate && /^\d{4}-\d{2}-\d{2}$/.test(String(lastRunDate))) {
+    const todayMs = Date.parse(`${now.dateStr}T00:00:00+08:00`);
+    const lastMs = Date.parse(`${lastRunDate}T00:00:00+08:00`);
+    if (Number.isFinite(todayMs) && Number.isFinite(lastMs)) {
+      daysSinceLastRun = Math.round((todayMs - lastMs) / 86400_000);
+    }
+  }
+
+  let inboxBacklogCount = 0;
+  try {
+    const row = store.db
+      .prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM videos v
+        LEFT JOIN user_state u ON u.video_key = v.video_key
+        WHERE v.is_demo = 0
+          AND COALESCE(v.workspace_scope, 'vault') != 'benchmark'
+          AND COALESCE(u.status, 'inbox') = 'inbox'
+      `)
+      .get();
+    inboxBacklogCount = Number(row?.cnt || 0);
+  } catch {}
+  const backlogThreshold = Math.max(0, Number(sched.inbox_backlog_ask_threshold ?? 40));
+  const backlogWarning = backlogThreshold > 0 && inboxBacklogCount >= backlogThreshold;
+
   let dueNow = false;
   let reason = 'waiting_for_time';
 
-  if (!sched.enabled) {
+  if (!sched.enabled || frequency === 'manual' || intervalDays <= 0) {
     dueNow = false;
-    reason = 'disabled';
-  } else if (lastRunDate === now.dateStr) {
+    reason = frequency === 'manual' ? 'manual_only' : 'disabled';
+  } else if (daysSinceLastRun === 0) {
     dueNow = false;
     reason = 'already_ran_today';
+  } else if (daysSinceLastRun !== null && daysSinceLastRun > 0 && daysSinceLastRun < intervalDays) {
+    dueNow = false;
+    reason = 'within_interval';
   } else if (now.minutesOfDay >= targetMinutes) {
     dueNow = true;
     reason = 'scheduled_time_reached';
-  } else if (sched.catch_up_on_boot && lastRunDate && lastRunDate < yesterday) {
-    // 昨天（或更早）没跑，今天开机还没到 23:00 -> 自动触发 1 次补跑
-    dueNow = true;
-    reason = 'catch_up_missed_run';
-  } else if (sched.catch_up_on_boot && !lastRunDate && config.initial_completed) {
+  } else if (sched.catch_up_on_boot && daysSinceLastRun !== null && daysSinceLastRun > intervalDays) {
+    // 已超过设定周期（如每日模式下昨天没跑，或每3天模式下距上次已超过3天）-> 开机温和补跑提醒 1 次
     dueNow = true;
     reason = 'catch_up_missed_run';
   }
 
   return {
-    enabled: Boolean(sched.enabled),
+    enabled: Boolean(sched.enabled && frequency !== 'manual'),
+    frequency,
+    interval_days: intervalDays,
     schedule_time: sched.time || '23:00',
     catch_up_on_boot: Boolean(sched.catch_up_on_boot),
     beijing_now: `${now.dateStr} ${now.timeStr}`,
     last_run_date: lastRunDate || null,
     last_run_at: lastRunAt || null,
+    days_since_last_run: daysSinceLastRun,
+    inbox_backlog_count: inboxBacklogCount,
+    inbox_backlog_ask_threshold: backlogThreshold,
+    backlog_warning: backlogWarning,
     due_now: dueNow,
     reason,
     windows_task_example: {

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Dialog } from 'radix-ui';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import {
   CheckCircle2,
   Clock,
@@ -16,6 +16,11 @@ import { toast } from 'sonner';
 import type { VideoItem } from '@/lib/api';
 import { cn, PLATFORM_META, safeMediaSrc, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import { findMotionTarget, pulseMotionElement } from '@/lib/motionOrigin';
+import { useParticleSurface } from '@/lib/useParticleSurface';
+import { resolveSceneFx, useFxPreferencesValue } from '@/lib/fxPreferences';
 
 type BatchSize = 5 | 10 | 'all';
 type SortMode = 'rating' | 'newest' | 'shortest';
@@ -24,6 +29,7 @@ interface QuickDigestModalProps {
   open: boolean;
   loading?: boolean;
   fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   onOpenChange: (open: boolean) => void;
   inboxItems: VideoItem[];
   onPatch: (id: number, patch: Partial<VideoItem>) => Promise<void>;
@@ -53,6 +59,7 @@ export function QuickDigestModal({
   open,
   loading = false,
   fxMode = 'smooth',
+  onParticleTrigger,
   onOpenChange,
   inboxItems,
   onPatch,
@@ -66,6 +73,14 @@ export function QuickDigestModal({
   const [stats, setStats] = React.useState({ done: 0, todo: 0, trash: 0, skipped: 0 });
   const seededRef = React.useRef(false);
   const isBasicFx = fxMode === 'basic';
+  const { shellRef, requestCloseWithParticles, surfaceVariants, overlayTransition } = useParticleSurface<HTMLDivElement>({
+    open,
+    originKey: 'quick-digest',
+    fxMode,
+    onParticleTrigger,
+    radius: 18,
+    layout: 'modal',
+  });
 
   const buildQueue = React.useCallback(
     (source: VideoItem[], size: BatchSize, sort: SortMode) => {
@@ -106,6 +121,8 @@ export function QuickDigestModal({
   const finished = queue.length > 0 && index >= queue.length;
   const progressPct = queue.length > 0 ? Math.round((Math.min(index, queue.length) / queue.length) * 100) : 0;
 
+  const fxPrefs = useFxPreferencesValue();
+  const actionFx = resolveSceneFx(fxMode, fxPrefs, 'actions');
   const advance = React.useCallback(() => setIndex((i) => i + 1), []);
 
   const handleAction = React.useCallback(
@@ -118,6 +135,26 @@ export function QuickDigestModal({
       }
       setBusy(true);
       try {
+        if (kind === 'trash') {
+          const trashHit = findMotionTarget('trash');
+          if (actionFx.mode === 'particle' && actionFx.particleStyle === 'experimental' && onParticleTrigger && shellRef.current) {
+            const r = shellRef.current.getBoundingClientRect();
+            onParticleTrigger({
+              mode: 'trash',
+              rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+              radius: 18,
+              accentHex: '#F43F5E',
+              isDark: document.documentElement.dataset.theme === 'starry-obsidian',
+              target: trashHit?.point ?? { x: 112, y: 420 },
+              targetEl: trashHit?.el,
+              targetKey: 'trash',
+              layout: 'modal',
+              onImpact: () => pulseMotionElement(trashHit?.el ?? 'trash', 'trash'),
+            });
+          } else if (actionFx.mode !== 'basic') {
+            pulseMotionElement(trashHit?.el ?? 'trash', 'trash');
+          }
+        }
         await onPatch(current.id, { status: kind });
         setStats((s) => ({ ...s, [kind]: s[kind] + 1 }));
         advance();
@@ -127,7 +164,7 @@ export function QuickDigestModal({
         setBusy(false);
       }
     },
-    [current, busy, onPatch, advance]
+    [current, busy, onPatch, advance, actionFx.mode, actionFx.particleStyle, onParticleTrigger, shellRef]
   );
 
   React.useEffect(() => {
@@ -160,28 +197,24 @@ export function QuickDigestModal({
   const remainingInbox = inboxItems.filter((it) => !it.is_demo && it.status === 'inbox').length;
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestCloseWithParticles(() => onOpenChange(false)))}>
       <AnimatePresence>
         {open && (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: isBasicFx ? 0.08 : 0.16 }}
-                className={cn(
-                  'fixed inset-0 z-50',
-                  isBasicFx ? 'bg-black/52' : 'bg-black/48 backdrop-blur-[6px]'
-                )}
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
-              <motion.div
-                initial={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 12 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 8 }}
-                transition={isBasicFx ? { duration: 0.09 } : { type: 'spring', stiffness: 420, damping: 28 }}
+            <MotionDialogBackdrop
+              transition={overlayTransition}
+              className={cn(
+                'fixed inset-0 z-50',
+                isBasicFx ? 'bg-black/52' : 'bg-black/48 backdrop-blur-[6px]'
+              )}
+            />
+            <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={(e) => e.preventDefault()}>
+              <MotionDialogShell
+                ref={shellRef}
+                variants={surfaceVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
                 className="cv-chrome fixed left-1/2 top-1/2 z-50 w-[min(780px,94vw)] max-h-[88vh] -translate-x-1/2 -translate-y-1/2 rounded-[18px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl flex flex-col overflow-hidden outline-none"
               >
                 {/* Header */}
@@ -450,7 +483,7 @@ export function QuickDigestModal({
                     </div>
                   </footer>
                 )}
-              </motion.div>
+              </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>
         )}

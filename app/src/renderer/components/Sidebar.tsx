@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import type { FilterState, StorageStatus, VaultStats } from '@/lib/api';
 import type { ViewingFocusState } from '@/lib/curationPrefs';
-import { cn, getCategorySlot, PLATFORM_META, safeMediaSrc, type ThemeId } from '@/lib/utils';
+import { cn, getCategorySlot, PLATFORM_META, safeMediaSrc, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
 interface SidebarProps {
@@ -29,13 +29,14 @@ interface SidebarProps {
   hasUpdate?: boolean;
   filters: FilterState;
   theme: ThemeId;
+  fxMode?: VisualEffectsMode;
   onThemeChange: (t: ThemeId) => void;
   onUpdateFilters: (patch: Partial<FilterState>) => void;
   onOpenCreatorZone: (creatorId?: number | null) => void;
   onOpenCompoundStudio: () => void;
   onOpenDistillery: (noteId?: number | null) => void;
   onOpenAiEditing?: () => void;
-  onFollowAuthor: (authorName: string) => void;
+  onFollowAuthor: (authorName: string, platform?: string) => void;
   onOpenPlatformHub: () => void;
   onOpenSettings: (tab?: 'appearance' | 'platforms' | 'storage' | 'guide' | 'memory' | 'about') => void;
   onClearDemo: () => void;
@@ -52,6 +53,7 @@ export const Sidebar = React.memo(function Sidebar({
   hasUpdate,
   filters,
   theme,
+  fxMode = 'smooth',
   onThemeChange,
   onUpdateFilters,
   onOpenCreatorZone,
@@ -83,10 +85,11 @@ export const Sidebar = React.memo(function Sidebar({
     } catch {}
   };
 
+  const isBasicFx = fxMode === 'basic';
   const c = stats?.counts ?? { all: 0, inbox: 0, todo: 0, done: 0, trash: 0, starred: 0, high_rating: 0, demo: 0 };
   const followedCreators = stats?.followed_creators ?? [];
   const followedSet = React.useMemo(
-    () => new Set(followedCreators.map((fc) => fc.nickname.toLowerCase())),
+    () => new Set(followedCreators.map((fc) => `${(fc.platform || 'douyin').toLowerCase()}:${fc.nickname.toLowerCase()}`)),
     [followedCreators]
   );
 
@@ -160,14 +163,15 @@ export const Sidebar = React.memo(function Sidebar({
       </div>
 
       {/* Scrollable Nav */}
-      <div className="cv-scroller flex-1 min-h-0 overflow-y-auto px-2.5 py-3 space-y-4">
+      <div data-motion-target="sidebar-nav" className="cv-scroller flex-1 min-h-0 overflow-y-auto px-2.5 py-3 space-y-4">
         {/* VIP Creator Zone Featured Entry (iOS Stacked Deck Stage) */}
         <motion.button
           type="button"
           data-tour="creator-zone"
-          whileHover={{ y: -2, scale: 1.015 }}
-          whileTap={{ scale: 0.965 }}
-          transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+          data-motion-target="creator-zone"
+          whileHover={isBasicFx ? undefined : { y: -2, scale: 1.015 }}
+          whileTap={isBasicFx ? undefined : { scale: 0.96 }}
+          transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
           onClick={() => onOpenCreatorZone(null)}
           className="cv-prism-rim group w-full p-2.5 rounded-[12px] border border-[var(--cv-accent)]/35 bg-gradient-to-br from-[var(--cv-accent-soft)] to-[var(--cv-surface)] hover:border-[var(--cv-accent)] text-left transition-colors cursor-pointer shadow-xs"
         >
@@ -214,9 +218,10 @@ export const Sidebar = React.memo(function Sidebar({
         <motion.button
           type="button"
           data-tour="compound-studio"
-          whileHover={{ y: -2, scale: 1.015 }}
-          whileTap={{ scale: 0.965 }}
-          transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+          data-motion-target="benchmark"
+          whileHover={isBasicFx ? undefined : { y: -2, scale: 1.015 }}
+          whileTap={isBasicFx ? undefined : { scale: 0.96 }}
+          transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
           onClick={onOpenCompoundStudio}
           className="group w-full p-2.5 rounded-[12px] border border-amber-500/35 bg-gradient-to-br from-amber-500/12 via-fuchsia-500/8 to-[var(--cv-surface)] hover:border-amber-500 text-left transition-colors cursor-pointer shadow-xs"
         >
@@ -246,9 +251,10 @@ export const Sidebar = React.memo(function Sidebar({
         <motion.button
           type="button"
           data-tour="distillery-pool"
-          whileHover={{ y: -2, scale: 1.015 }}
-          whileTap={{ scale: 0.965 }}
-          transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+          data-motion-target="distillery"
+          whileHover={isBasicFx ? undefined : { y: -2, scale: 1.015 }}
+          whileTap={isBasicFx ? undefined : { scale: 0.96 }}
+          transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
           onClick={() => onOpenDistillery(null)}
           className="group w-full p-2.5 rounded-[12px] border border-emerald-500/35 bg-gradient-to-br from-emerald-500/12 via-cyan-500/8 to-[var(--cv-surface)] hover:border-emerald-500 text-left transition-colors cursor-pointer shadow-xs"
         >
@@ -276,9 +282,10 @@ export const Sidebar = React.memo(function Sidebar({
           <motion.button
             type="button"
             data-tour="ai-editing-entry"
-            whileHover={{ y: -1.5, scale: 1.01 }}
-            whileTap={{ scale: 0.97 }}
-            transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+            data-motion-target="ai-editing"
+            whileHover={isBasicFx ? undefined : { y: -1.5, scale: 1.01 }}
+            whileTap={isBasicFx ? undefined : { scale: 0.965 }}
+            transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
             onClick={onOpenAiEditing}
             className="group w-full px-2.5 py-2 rounded-[11px] border border-violet-500/35 bg-gradient-to-r from-violet-500/10 via-fuchsia-500/6 to-[var(--cv-surface)] hover:border-violet-500 text-left transition-colors cursor-pointer shadow-xs"
           >
@@ -320,8 +327,8 @@ export const Sidebar = React.memo(function Sidebar({
               >
                 {isModeActive && (
                   <motion.span
-                    layoutId="cv-sidebar-density-pill"
-                    transition={{ type: 'spring', stiffness: 430, damping: 24, mass: 0.72 }}
+                    layoutId={isBasicFx ? undefined : 'cv-sidebar-density-pill'}
+                    transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 430, damping: 24, mass: 0.72 }}
                     className="absolute inset-0 -z-10 rounded-[7px] bg-[var(--cv-surface-elevated)] shadow-xs"
                   />
                 )}
@@ -332,7 +339,7 @@ export const Sidebar = React.memo(function Sidebar({
         </div>
 
         {/* Work Queues */}
-        <nav aria-label="阅览队列" className="space-y-0.5">
+        <nav aria-label="阅览队列" data-motion-target="queues" className="space-y-0.5">
           <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
             阅览队列
           </div>
@@ -342,6 +349,7 @@ export const Sidebar = React.memo(function Sidebar({
               <button
                 key={q.id}
                 type="button"
+                data-motion-target={q.id === 'trash' ? 'trash' : undefined}
                 onClick={() => onUpdateFilters({ status: q.id })}
                 className={cn(
                   'relative z-10 w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[9px] text-[13px] transition-colors duration-150 cursor-pointer border border-transparent',
@@ -352,8 +360,8 @@ export const Sidebar = React.memo(function Sidebar({
               >
                 {active && (
                   <motion.span
-                    layoutId="cv-sidebar-queue-pill"
-                    transition={{ type: 'spring', stiffness: 420, damping: 25, mass: 0.74 }}
+                    layoutId={isBasicFx ? undefined : 'cv-sidebar-queue-pill'}
+                    transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 25, mass: 0.74 }}
                     className="absolute inset-0 -z-10 rounded-[9px] bg-[var(--cv-surface-elevated)] border border-[var(--cv-border)] shadow-xs"
                   />
                 )}
@@ -518,13 +526,14 @@ export const Sidebar = React.memo(function Sidebar({
           ) : (
             visibleAuthors.map((a) => {
               const active = filters.author === a.name;
-              const isFollowed = followedSet.has(a.name.toLowerCase());
+              const authorPlat = (a.platform || 'douyin').toLowerCase();
+              const isFollowed = followedSet.has(`${authorPlat}:${a.name.toLowerCase()}`);
               const isAuthorSnoozed = Boolean(
                 viewingFocus?.snoozedAuthors.some((x) => x.toLowerCase() === a.name.toLowerCase())
               );
               return (
                 <div
-                  key={a.name}
+                  key={`${authorPlat}:${a.name}`}
                   className={cn(
                     'group w-full flex items-center justify-between gap-1 px-2 py-1 rounded-[8px] text-[12.5px] border transition-all',
                     active
@@ -569,10 +578,14 @@ export const Sidebar = React.memo(function Sidebar({
                     onClick={(e) => {
                       e.stopPropagation();
                       if (isFollowed) {
-                        const found = followedCreators.find((fc) => fc.nickname.toLowerCase() === a.name.toLowerCase());
+                        const found = followedCreators.find(
+                          (fc) =>
+                            (fc.platform || 'douyin').toLowerCase() === authorPlat &&
+                            fc.nickname.toLowerCase() === a.name.toLowerCase()
+                        );
                         onOpenCreatorZone(found?.id ?? null);
                       } else {
-                        onFollowAuthor(a.name);
+                        onFollowAuthor(a.name, authorPlat);
                       }
                     }}
                     title={isFollowed ? `已重点关注 @${a.name}（点击进入博主专区）` : `将 @${a.name} 设为重点关注博主`}
@@ -659,6 +672,7 @@ export const Sidebar = React.memo(function Sidebar({
         <button
           type="button"
           data-tour="agent-setup"
+          data-motion-target="settings"
           onClick={() =>
             onOpenSettings(
               storage?.over_limit
@@ -688,7 +702,7 @@ export const Sidebar = React.memo(function Sidebar({
                 ? 'GitHub 发现新版本，点击查看更新'
                 : storage
                   ? `软件+视频+知识库共占 ${storage.total_label} / 上限 ${storage.max_limit_gb}G`
-                  : 'ClipVault v3.3'
+                  : 'ClipVault v3.5'
             }
             className={cn(
               'font-mono-num text-[10.5px] px-1.5 py-0.5 rounded border truncate',
@@ -701,7 +715,7 @@ export const Sidebar = React.memo(function Sidebar({
                     : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
             )}
           >
-            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v3.3'}
+            {hasUpdate ? '有更新' : storage ? `${storage.total_label}/${storage.max_limit_gb}G` : 'v3.5'}
           </span>
         </button>
       </footer>

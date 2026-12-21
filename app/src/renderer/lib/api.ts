@@ -98,6 +98,10 @@ export interface DistilledNoteSourceVideo {
   collected_at: string;
   released?: boolean;
   released_at?: string;
+  media_released?: boolean;
+  media_released_at?: string;
+  video_deleted?: boolean;
+  release_state?: 'cached' | 'card_only' | 'media_released' | 'video_deleted';
   still_exists?: boolean;
   has_local_video?: boolean;
 }
@@ -232,6 +236,7 @@ export interface VideoItem {
   duration: string;
   cover_url: string;
   local_video_path?: string;
+  media_released?: boolean;
   source_list: string;
   digg_count: number;
   comment_count: number;
@@ -286,14 +291,19 @@ export interface VideoItem {
 export interface AppConfig {
   platforms: string[];
   scopes: Array<'favorite' | 'like'>;
+  platform_scopes?: Record<string, Array<'favorite' | 'like'>>;
   scope_confirmed?: boolean;
   initial_top_n: number;
   incremental_only_after_init: boolean;
   initial_completed: boolean;
+  initialized_scopes?: string[];
   schedule: {
     enabled: boolean;
+    frequency?: 'daily' | 'every_3_days' | 'weekly' | 'manual';
     time: string;
     catch_up_on_boot: boolean;
+    inbox_backlog_ask_threshold?: number;
+    large_batch_ask_threshold?: number;
   };
   penetration: {
     max_keyframes: number;
@@ -570,6 +580,7 @@ export interface RepairSummary {
     weak_keyframes: number;
     missing_comments: number;
     checked_empty_skipped?: number;
+    released_media_skipped?: number;
   };
   missing_comments_sample?: Array<{ id: number; platform: string; title: string; author: string }>;
   missing_video_sample?: Array<{ id: number; platform: string; title: string; duration: string }>;
@@ -679,7 +690,7 @@ export interface UpdateCheckResult {
   release_url: string;
   repo_url: string;
   published_at: string;
-  assets: Array<{ name: string; size: number; url: string; sha256?: string }>;
+  assets: Array<{ name: string; size: number; url: string; sha256?: string; mirror_url?: string }>;
   checked_at: string;
   error?: string;
 }

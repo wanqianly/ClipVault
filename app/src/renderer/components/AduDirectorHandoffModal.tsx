@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Dialog } from 'radix-ui';
+import { AnimatePresence } from 'motion/react';
 import {
   Bot,
   Check,
@@ -16,8 +17,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, type AiEditingHandoff, type AiEditingToolMeta } from '@/lib/api';
-import { cn, copyToClipboard } from '@/lib/utils';
+import { cn, copyToClipboard, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import { useParticleSurface } from '@/lib/useParticleSurface';
 
 export type AiEditingContext =
   | { kind: 'setup' }
@@ -26,6 +30,8 @@ export type AiEditingContext =
 
 interface AiEditingHandoffModalProps {
   open: boolean;
+  fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   context?: AiEditingContext;
   /** Optional pre-fetched handoff for backwards compatibility */
   handoff?: AiEditingHandoff | null;
@@ -59,6 +65,8 @@ function renderToolIcon(toolId: string) {
 
 export function AiEditingHandoffModal({
   open,
+  fxMode = 'smooth',
+  onParticleTrigger,
   context = { kind: 'setup' },
   handoff: externalHandoff = null,
   loading: externalLoading = false,
@@ -157,15 +165,41 @@ export function AiEditingHandoffModal({
     window.setTimeout(() => setCopied(false), 2600);
   };
 
+  const isBasicFx = fxMode === 'basic';
+  const { shellRef, requestCloseWithParticles, surfaceVariants, overlayTransition } = useParticleSurface<HTMLDivElement>({
+    open,
+    originKey: 'ai-editing',
+    targetKey: 'ai-editing',
+    fxMode,
+    onParticleTrigger,
+    radius: 20,
+    layout: 'modal',
+    accentHex: '#8B5CF6',
+  });
+
+  const handleCloseWithMotion = React.useCallback(() => {
+    requestCloseWithParticles(onClose);
+  }, [requestCloseWithParticles, onClose]);
+
   return (
-    <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-[72] bg-black/52 backdrop-blur-[4px]" />
-        <Dialog.Content
-          aria-describedby={undefined}
-          data-ai-editing-modal="open"
-          className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[73] w-[min(860px,95vw)] max-h-[88dvh] flex flex-col rounded-[20px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
-        >
+    <Dialog.Root open={open} onOpenChange={(o) => !o && handleCloseWithMotion()}>
+      <AnimatePresence>
+        {open && (
+          <Dialog.Portal forceMount>
+            <MotionDialogBackdrop
+              transition={overlayTransition}
+              className={cn('fixed inset-0 z-[72]', isBasicFx ? 'bg-black/54' : 'bg-black/52 backdrop-blur-[4px]')}
+            />
+            <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={(e) => e.preventDefault()}>
+              <MotionDialogShell
+                ref={shellRef}
+                data-ai-editing-modal="open"
+                variants={surfaceVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[73] w-[min(860px,95vw)] max-h-[88dvh] flex flex-col rounded-[20px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
+              >
           <div className="h-[3px] w-full bg-gradient-to-r from-violet-500 via-[var(--cv-accent)] to-amber-500" />
 
           {/* Header */}
@@ -185,7 +219,7 @@ export function AiEditingHandoffModal({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCloseWithMotion}
               aria-label="关闭弹窗"
               className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] hover:bg-[var(--cv-hover)] cursor-pointer shrink-0"
             >
@@ -396,8 +430,11 @@ export function AiEditingHandoffModal({
               </Button>
             </div>
           </footer>
-        </Dialog.Content>
-      </Dialog.Portal>
+              </MotionDialogShell>
+            </Dialog.Content>
+          </Dialog.Portal>
+        )}
+      </AnimatePresence>
     </Dialog.Root>
   );
 }

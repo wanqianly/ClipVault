@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Dialog } from 'radix-ui';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, type Variants } from 'motion/react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -74,7 +74,20 @@ import {
   type VisualEffectsMode,
 } from '@/lib/utils';
 import { Button } from './ui/button';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
 import type { CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './CinemaParticleField';
+import {
+  captureRectBitmap,
+  computeAppleZoomDelta,
+  findMotionTarget,
+  getLastPointerOrigin,
+  isElementInViewport,
+  measureFinalLayoutRect,
+  peekMotionOrigin,
+  pulseMotionElement,
+  resolveLiveMotionOrigin,
+} from '@/lib/motionOrigin';
+import { resolveSceneFx, useFxPreferencesValue } from '@/lib/fxPreferences';
 import { ConfirmDialog } from './ConfirmDialog';
 import {
   buildInitialEditForm,
@@ -174,6 +187,10 @@ export function ReadingDrawer({
   onHardDelete,
   onJumpRelated,
 }: ReadingDrawerProps) {
+  const fxPrefs = useFxPreferencesValue();
+  const drawerFx = resolveSceneFx(fxMode, fxPrefs, 'drawer');
+  const actionFx = resolveSceneFx(fxMode, fxPrefs, 'actions');
+
   const [activeTab, setActiveTab] = React.useState<'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript'>('highlights');
   const [deconstructing, setDeconstructing] = React.useState(false);
   const [notesDraft, setNotesDraft] = React.useState('');
@@ -190,6 +207,9 @@ export function ReadingDrawer({
   const closeSnapshotCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const closeAlreadyFiredRef = React.useRef(false);
   const closingInFlightRef = React.useRef(false);
+  const closeTokenRef = React.useRef(0);
+  const smoothPulseTimerRef = React.useRef<number | null>(null);
+  const lastFrameScrollSkippedRef = React.useRef(false);
   const closeHandlerRef = React.useRef<() => void>(onClose);
   const lastOpenMetaRef = React.useRef<{ rect: ParticleRect | null; accentHex: string; coverSrc: string }>({
     rect: null,
@@ -411,6 +431,7 @@ export function ReadingDrawer({
     resumedForKeyRef.current = '';
     lastScrolledChapterRef.current = -1;
     lastScrolledLyricRef.current = -1;
+    lastFrameScrollSkippedRef.current = false;
   }, [item?.id]);
 
   React.useEffect(() => {
@@ -419,31 +440,48 @@ export function ReadingDrawer({
         window.clearTimeout(saveTimer.current);
         saveTimer.current = null;
       }
+      if (smoothPulseTimerRef.current !== null) {
+        window.clearTimeout(smoothPulseTimerRef.current);
+        smoothPulseTimerRef.current = null;
+      }
     };
   }, []);
 
-  // Auto-follow scroll in right companion panel (also syncs immediately on tab switch or seek even while paused!)
+  // Auto-follow scroll in right companion panel (skip initial index 0 jump while paused so user can scroll freely)
   React.useEffect(() => {
     if (!autoFollow) return;
-    if (activeTab === 'highlights' && activeChapterIdx >= 0 && (isPlaying || activeChapterIdx !== lastScrolledChapterRef.current)) {
-      lastScrolledChapterRef.current = activeChapterIdx;
-      chapterRefs.current[activeChapterIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (activeTab === 'highlights' && activeChapterIdx >= 0) {
+      if (lastScrolledChapterRef.current === -1 && !isPlaying && activeChapterIdx === 0) {
+        lastScrolledChapterRef.current = 0;
+      } else if (isPlaying || activeChapterIdx !== lastScrolledChapterRef.current) {
+        lastScrolledChapterRef.current = activeChapterIdx;
+        chapterRefs.current[activeChapterIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     }
-    if (activeTab === 'transcript' && activeTranscriptIdx >= 0 && (isPlaying || activeTranscriptIdx !== lastScrolledLyricRef.current)) {
-      lastScrolledLyricRef.current = activeTranscriptIdx;
-      lyricRefs.current[activeTranscriptIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (activeTab === 'transcript' && activeTranscriptIdx >= 0) {
+      if (lastScrolledLyricRef.current === -1 && !isPlaying && activeTranscriptIdx === 0) {
+        lastScrolledLyricRef.current = 0;
+      } else if (isPlaying || activeTranscriptIdx !== lastScrolledLyricRef.current) {
+        lastScrolledLyricRef.current = activeTranscriptIdx;
+        lyricRefs.current[activeTranscriptIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     }
   }, [autoFollow, isPlaying, activeTab, activeChapterIdx, activeTranscriptIdx]);
 
-  // Keep active keyframe visible inside horizontal filmstrip as playback progresses
+  // Keep active keyframe visible inside horizontal filmstrip as playback progresses (skip initial frame 0 jump)
   React.useEffect(() => {
     if (activeFrameIdx < 0 || showSheetMode) return;
+    if (!lastFrameScrollSkippedRef.current && !isPlaying && activeFrameIdx === 0) {
+      lastFrameScrollSkippedRef.current = true;
+      return;
+    }
+    lastFrameScrollSkippedRef.current = true;
     frameRefs.current[activeFrameIdx]?.scrollIntoView({
       behavior: 'smooth',
       block: 'nearest',
       inline: 'center',
     });
-  }, [activeFrameIdx, showSheetMode]);
+  }, [activeFrameIdx, showSheetMode, isPlaying]);
 
   const flashHud = React.useCallback((label: string, durationMs = 700) => {
     setHudBadge(label);
@@ -717,13 +755,15 @@ export function ReadingDrawer({
     setDeletingItem(true);
     setConfirmDeleteOpen(false);
     try {
-      if (videoRef.current && !videoRef.current.paused) {
+      if (videoRef.current) {
         try {
           videoRef.current.pause();
+          videoRef.current.removeAttribute('src');
+          videoRef.current.load();
         } catch {}
       }
-      // Special Ember Vortex Incineration Particle FX for Deletion (active in smooth & particle modes!)
-      if (fxMode !== 'basic' && onParticleTrigger) {
+      // Special Ember Vortex Incineration Particle FX for Deletion (when actions scene uses particle tier)
+      if (actionFx.mode === 'particle' && onParticleTrigger) {
         const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
         const shell = dialogShellRef.current;
         const r = shell?.getBoundingClientRect();
@@ -731,14 +771,7 @@ export function ReadingDrawer({
           r && r.width > 40 && r.height > 40
             ? { left: r.left, top: r.top, width: r.width, height: r.height }
             : lastOpenMetaRef.current.rect;
-        const desktopCap = (window as unknown as { clipvaultDesktop?: CaptureDesktopBridge }).clipvaultDesktop?.captureRect;
-        let rawBitmap: RawBgraBitmap | null = null;
-        if (desktopCap && rect) {
-          rawBitmap = await Promise.race([
-            desktopCap(rect).catch(() => null),
-            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 110)),
-          ]);
-        }
+        const rawBitmap = await captureRectBitmap(rect);
         const liveFrame = rawBitmap ? null : captureLiveVideoFrame();
         const fallbackCover =
           safeMediaSrc(item.cover_url) ||
@@ -758,6 +791,9 @@ export function ReadingDrawer({
         });
       }
       await onHardDelete(item.id);
+    } catch (err) {
+      closeAlreadyFiredRef.current = false;
+      toast.error(err instanceof Error ? err.message : '彻底删除失败，请重试');
     } finally {
       setDeletingItem(false);
     }
@@ -955,14 +991,16 @@ export function ReadingDrawer({
 
   const matchedCreator = React.useMemo(() => {
     if (!item?.author) return null;
+    const itemPlat = (item.platform || 'douyin').toLowerCase();
     return (
       followedCreators.find(
         (c) =>
-          (item.author_sec_uid && c.sec_uid && c.sec_uid === item.author_sec_uid) ||
-          c.nickname.toLowerCase() === item.author.toLowerCase()
+          (c.platform || 'douyin').toLowerCase() === itemPlat &&
+          ((item.author_sec_uid && c.sec_uid && c.sec_uid === item.author_sec_uid) ||
+            c.nickname.toLowerCase() === item.author.toLowerCase())
       ) || null
     );
-  }, [followedCreators, item?.author, item?.author_sec_uid]);
+  }, [followedCreators, item?.platform, item?.author, item?.author_sec_uid]);
 
   const progressPct = totalDurationSec > 0 ? Math.max(0, Math.min(100, (effectiveTimeSec / totalDurationSec) * 100)) : 0;
   const currentChapter = activeChapterIdx >= 0 ? parsedChapters[activeChapterIdx] : null;
@@ -1007,7 +1045,7 @@ export function ReadingDrawer({
   }, []);
 
   const handleCloseWithParticles = React.useCallback(() => {
-    if (closingInFlightRef.current) return;
+    if (!open || closingInFlightRef.current) return;
 
     // Guard unsaved edits or unconfirmed personal distillation notes before closing!
     if (editMode && editHasDirty) {
@@ -1034,7 +1072,18 @@ export function ReadingDrawer({
       return;
     }
 
-    if (fxMode !== 'particle' || !onParticleTrigger || !item) {
+    if (drawerFx.mode !== 'particle' || !onParticleTrigger || !item) {
+      if (drawerFx.mode === 'smooth' && drawerFx.smoothStyle === 'apple' && item) {
+        const closedId = item.id;
+        if (smoothPulseTimerRef.current !== null) window.clearTimeout(smoothPulseTimerRef.current);
+        smoothPulseTimerRef.current = window.setTimeout(() => {
+          smoothPulseTimerRef.current = null;
+          const live = findMotionTarget(`video:${closedId}`)?.el;
+          if (live && isElementInViewport(live)) {
+            pulseMotionElement(live, 'reassemble');
+          }
+        }, 185);
+      }
       onClose();
       return;
     }
@@ -1049,26 +1098,20 @@ export function ReadingDrawer({
     const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
     const accentHex = getCategoryAccentHex(getCategorySlot(item.category), isDark);
     const shell = dialogShellRef.current;
-    const r = shell?.getBoundingClientRect();
-    const rect =
-      r && r.width > 40 && r.height > 40
-        ? { left: r.left, top: r.top, width: r.width, height: r.height }
-        : lastOpenMetaRef.current.rect;
+    const rect = measureFinalLayoutRect(shell) || lastOpenMetaRef.current.rect;
     const liveFrame = captureLiveVideoFrame();
     const fallbackCover =
       safeMediaSrc(item.cover_url) ||
       (item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '');
+    const targetKey = `video:${item.id}`;
+    const cardTarget = findMotionTarget(targetKey);
+    const savedOrigin = peekMotionOrigin('drawer');
+    const returnPt = cardTarget?.point ?? (savedOrigin ? { x: savedOrigin.x, y: savedOrigin.y } : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.85 });
 
-    const desktopCap = (window as unknown as { clipvaultDesktop?: CaptureDesktopBridge }).clipvaultDesktop?.captureRect;
-
-    if (desktopCap && rect) {
-      closingInFlightRef.current = true;
-      void Promise.race([
-        desktopCap(rect).catch(() => null),
-        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 110)),
-      ]).then((rawBitmap) => {
-        closingInFlightRef.current = false;
-        closeAlreadyFiredRef.current = true;
+    const fireReturn = (rawBitmap: RawBgraBitmap | null, token: number) => {
+      if (token !== closeTokenRef.current) return;
+      closeAlreadyFiredRef.current = true;
+      if (drawerFx.particleStyle === 'classic') {
         onParticleTrigger({
           mode: 'close',
           rect,
@@ -1081,28 +1124,80 @@ export function ReadingDrawer({
           coverSrc: rawBitmap || liveFrame ? undefined : fallbackCover,
           layout: 'cinema',
         });
-        onClose();
-      });
+      } else {
+        onParticleTrigger({
+          mode: 'return',
+          rect,
+          radius: 20,
+          accentHex,
+          isDark,
+          target: returnPt,
+          targetEl: cardTarget?.el,
+          targetKey,
+          rawBitmap: rawBitmap || undefined,
+          domShell: rawBitmap ? undefined : shell,
+          mediaSource: rawBitmap ? undefined : liveFrame,
+          coverSrc: rawBitmap || liveFrame ? undefined : fallbackCover,
+          layout: 'cinema',
+          onImpact: () => {
+            const live = cardTarget?.el && cardTarget.el.isConnected ? cardTarget.el : findMotionTarget(targetKey)?.el;
+            if (live && isElementInViewport(live)) pulseMotionElement(live, 'reassemble');
+          },
+        });
+      }
+      onClose();
+    };
+
+    const desktopCap = (window as unknown as { clipvaultDesktop?: CaptureDesktopBridge }).clipvaultDesktop?.captureRect;
+    const token = ++closeTokenRef.current;
+
+    if (desktopCap && rect) {
+      closingInFlightRef.current = true;
+      void captureRectBitmap(rect)
+        .catch(() => null)
+        .then((rawBitmap) => {
+          closingInFlightRef.current = false;
+          fireReturn(rawBitmap, token);
+        });
       return;
     }
 
-    closeAlreadyFiredRef.current = true;
-    onParticleTrigger({
-      mode: 'close',
-      rect,
-      radius: 20,
-      accentHex,
-      isDark,
-      domShell: shell,
-      mediaSource: liveFrame,
-      coverSrc: liveFrame ? undefined : fallbackCover,
-      layout: 'cinema',
-    });
-    onClose();
-  }, [fxMode, onParticleTrigger, item, captureLiveVideoFrame, onClose, editMode, editHasDirty, distillMode, distillDirty]);
+    fireReturn(null, token);
+  }, [open, drawerFx.mode, drawerFx.particleStyle, drawerFx.smoothStyle, onParticleTrigger, item, captureLiveVideoFrame, onClose, editMode, editHasDirty, distillMode, distillDirty]);
   closeHandlerRef.current = handleCloseWithParticles;
 
-  // Capture cinema shell geometry + cover/frame so HarmonyOS-style Fluid Micro-Sand Particle FX
+  const handleFlowAction = React.useCallback(
+    async (targetKey: 'trash' | 'benchmark' | 'distillery', accentHex: string, variant: 'trash' | 'amber' | 'emerald', after?: () => void) => {
+      const targetHit = findMotionTarget(targetKey);
+      if (actionFx.mode === 'particle' && actionFx.particleStyle === 'experimental' && onParticleTrigger && dialogShellRef.current && item) {
+        const r = dialogShellRef.current.getBoundingClientRect();
+        const rect = r.width > 40 && r.height > 40 ? { left: r.left, top: r.top, width: r.width, height: r.height } : lastOpenMetaRef.current.rect;
+        const rawBitmap = await captureRectBitmap(rect);
+        const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
+        const fallbackPt = targetKey === 'trash' ? { x: 112, y: 420 } : { x: 120, y: 200 };
+        onParticleTrigger({
+          mode: targetKey === 'trash' ? 'trash' : 'flow',
+          rect,
+          radius: 20,
+          accentHex,
+          isDark,
+          target: targetHit?.point ?? fallbackPt,
+          targetEl: targetHit?.el,
+          targetKey,
+          rawBitmap: rawBitmap || undefined,
+          domShell: rawBitmap ? undefined : dialogShellRef.current,
+          layout: 'cinema',
+          onImpact: () => pulseMotionElement(targetHit?.el ?? targetKey, variant),
+        });
+      } else if (actionFx.mode !== 'basic') {
+        pulseMotionElement(targetHit?.el ?? targetKey, variant);
+      }
+      after?.();
+    },
+    [actionFx.mode, actionFx.particleStyle, onParticleTrigger, item]
+  );
+
+  // Capture cinema shell geometry + cover/frame so v3.5 Dual-Pass Fluid Micro-Sand Particle FX
   // triggers seamlessly whether opened/closed via click, Esc, overlay, or programmatic close.
   React.useLayoutEffect(() => {
     const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
@@ -1110,16 +1205,14 @@ export function ReadingDrawer({
     const activeCoverSrc =
       coverUrl || (keyframes.length > 0 ? safeMediaSrc(keyframes[0]?.src) : '');
     const shell = dialogShellRef.current;
-    const readRect = (): ParticleRect | null => {
-      const r = shell?.getBoundingClientRect();
-      return r && r.width > 40 && r.height > 40
-        ? { left: r.left, top: r.top, width: r.width, height: r.height }
-        : null;
-    };
+    const readRect = (): ParticleRect | null => measureFinalLayoutRect(shell);
 
     if (open) {
-      closeAlreadyFiredRef.current = false;
-      closingInFlightRef.current = false;
+      if (!prevOpenRef.current) {
+        closeTokenRef.current += 1;
+        closeAlreadyFiredRef.current = false;
+        closingInFlightRef.current = false;
+      }
       const rect = readRect();
       lastOpenMetaRef.current = {
         rect: rect || lastOpenMetaRef.current.rect,
@@ -1129,62 +1222,180 @@ export function ReadingDrawer({
     }
 
     if (open && !prevOpenRef.current) {
-      if (fxMode === 'particle' && onParticleTrigger) {
+      if (drawerFx.mode === 'particle' && onParticleTrigger) {
         const cachedCover = findCachedLoadedImage(activeCoverSrc);
-        onParticleTrigger({
-          mode: 'open',
-          rect: readRect(),
-          radius: 20,
-          accentHex,
-          isDark,
-          domShell: shell,
-          revealEl: shell,
-          mediaSource: cachedCover,
-          coverSrc: cachedCover ? undefined : activeCoverSrc,
-          layout: 'cinema',
-        });
+        if (drawerFx.particleStyle === 'classic') {
+          onParticleTrigger({
+            mode: 'classic-open',
+            rect: readRect(),
+            radius: 20,
+            accentHex,
+            isDark,
+            domShell: shell,
+            revealEl: shell,
+            mediaSource: cachedCover,
+            coverSrc: cachedCover ? undefined : activeCoverSrc,
+            layout: 'cinema',
+          });
+        } else {
+          const clickOrigin = peekMotionOrigin('drawer') || getLastPointerOrigin();
+          onParticleTrigger({
+            mode: 'open',
+            rect: readRect(),
+            radius: 20,
+            accentHex,
+            isDark,
+            origin: { x: clickOrigin.x, y: clickOrigin.y },
+            domShell: shell,
+            revealEl: shell,
+            mediaSource: cachedCover,
+            coverSrc: cachedCover ? undefined : activeCoverSrc,
+            layout: 'cinema',
+          });
+        }
       }
     } else if (!open && prevOpenRef.current) {
-      if (!closeAlreadyFiredRef.current && fxMode === 'particle' && onParticleTrigger) {
-        onParticleTrigger({
-          mode: 'close',
-          rect: lastOpenMetaRef.current.rect,
-          radius: 20,
-          accentHex: lastOpenMetaRef.current.accentHex,
-          isDark,
-          coverSrc: lastOpenMetaRef.current.coverSrc,
-          layout: 'cinema',
-        });
+      if (!closeAlreadyFiredRef.current && drawerFx.mode === 'particle' && onParticleTrigger) {
+        if (drawerFx.particleStyle === 'classic') {
+          onParticleTrigger({
+            mode: 'close',
+            rect: lastOpenMetaRef.current.rect,
+            radius: 20,
+            accentHex: lastOpenMetaRef.current.accentHex,
+            isDark,
+            coverSrc: lastOpenMetaRef.current.coverSrc,
+            layout: 'cinema',
+          });
+        } else {
+          const savedOrigin = peekMotionOrigin('drawer');
+          onParticleTrigger({
+            mode: 'return',
+            rect: lastOpenMetaRef.current.rect,
+            radius: 20,
+            accentHex: lastOpenMetaRef.current.accentHex,
+            isDark,
+            target: savedOrigin ? { x: savedOrigin.x, y: savedOrigin.y } : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.85 },
+            coverSrc: lastOpenMetaRef.current.coverSrc,
+            layout: 'cinema',
+          });
+        }
       }
       closeAlreadyFiredRef.current = false;
     }
     prevOpenRef.current = open;
-  }, [open, catSlot, coverUrl, keyframes, fxMode, onParticleTrigger]);
+  }, [open, catSlot, coverUrl, keyframes, drawerFx.mode, drawerFx.particleStyle, onParticleTrigger]);
 
-  const isBasicFx = fxMode === 'basic';
-  const isParticleFx = fxMode === 'particle';
+  const isBasicFx = drawerFx.mode === 'basic';
+  const isParticleFx = drawerFx.mode === 'particle';
+  const currentItemIdRef = React.useRef<number | null>(null);
+  currentItemIdRef.current = item?.id ?? null;
+
+  const drawerVariants = React.useMemo<Variants>(() => {
+    if (isBasicFx) {
+      return {
+        hidden: { opacity: 0 },
+        visible: { opacity: 1, transition: { duration: 0.085, ease: 'easeOut' } },
+        exit: { opacity: 0, transition: { duration: 0.08, ease: 'easeOut' } },
+      };
+    }
+    if (isParticleFx) {
+      if (drawerFx.particleStyle === 'classic') {
+        return {
+          hidden: { opacity: 1 },
+          visible: { opacity: 1, transition: { duration: 0.01 } },
+          exit: { opacity: 0, transition: { duration: 0.015 } },
+        };
+      }
+      return {
+        hidden: { opacity: 1, scale: 0.945 },
+        visible: {
+          opacity: 1,
+          scale: 1,
+          transition: { type: 'spring', stiffness: 360, damping: 26, mass: 0.78 },
+        },
+        exit: { opacity: 0, transition: { duration: 0.015 } },
+      };
+    }
+    if (drawerFx.smoothStyle === 'classic') {
+      return {
+        hidden: { opacity: 0, scale: 0.965, y: 12 },
+        visible: {
+          opacity: 1,
+          scale: 1,
+          y: 0,
+          transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+        },
+        exit: {
+          opacity: 0,
+          scale: 0.965,
+          y: 10,
+          transition: { duration: 0.18, ease: 'easeOut' },
+        },
+      };
+    }
+    return {
+      hidden: () => {
+        const tKey = currentItemIdRef.current !== null ? `video:${currentItemIdRef.current}` : undefined;
+        const { origin } = resolveLiveMotionOrigin(tKey, 'drawer');
+        const d = computeAppleZoomDelta(null, origin, 'drawer');
+        return { opacity: 0.14, x: d.dx, y: d.dy, scale: d.scale };
+      },
+      visible: {
+        opacity: 1,
+        x: 0,
+        y: 0,
+        scale: 1,
+        transition: {
+          type: 'spring',
+          stiffness: 330,
+          damping: 28,
+          mass: 0.82,
+          opacity: { duration: 0.14, ease: 'easeOut' },
+        },
+      },
+      exit: () => {
+        const tKey = currentItemIdRef.current !== null ? `video:${currentItemIdRef.current}` : undefined;
+        const { origin } = resolveLiveMotionOrigin(tKey, 'drawer');
+        const d = computeAppleZoomDelta(lastOpenMetaRef.current.rect, origin, 'drawer');
+        return {
+          opacity: 0,
+          x: d.dx,
+          y: d.dy,
+          scale: d.scale,
+          transition: {
+            duration: 0.24,
+            ease: [0.32, 0.72, 0, 1],
+            opacity: { duration: 0.2, ease: [0.4, 0, 1, 1] },
+          },
+        };
+      },
+    };
+  }, [isBasicFx, isParticleFx, drawerFx.particleStyle, drawerFx.smoothStyle]);
+
+  const stableModalRef = React.useRef(!tourActive);
+  if (open) {
+    stableModalRef.current = !tourActive;
+  }
 
   return (
-    <Dialog.Root open={open} modal={!tourActive} onOpenChange={(o) => !o && handleCloseWithParticles()}>
+    <Dialog.Root open={open} modal={stableModalRef.current} onOpenChange={(o) => !o && handleCloseWithParticles()}>
       <AnimatePresence>
         {item && (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: isBasicFx ? 0.1 : isParticleFx ? 0.36 : 0.18 }}
+            {!tourActive && (
+              <MotionDialogBackdrop
+                transition={{ duration: isBasicFx ? 0.1 : isParticleFx ? 0.28 : 0.2 }}
                 className={cn(
                   'fixed inset-0 z-50',
                   isBasicFx ? 'bg-black/56' : 'bg-black/50 backdrop-blur-[4px]'
                 )}
               />
-            </Dialog.Overlay>
+            )}
 
             <Dialog.Content
               asChild
               aria-describedby={undefined}
+              onCloseAutoFocus={(e) => e.preventDefault()}
               onPointerDownOutside={preventOnboardingDismiss}
               onInteractOutside={preventOnboardingDismiss}
               onFocusOutside={preventOnboardingDismiss}
@@ -1204,38 +1415,14 @@ export function ReadingDrawer({
                 }
               }}
             >
-              <motion.div
+              <MotionDialogShell
                 ref={dialogShellRef}
                 data-cat={item.category}
                 data-cat-slot={catSlot}
-                initial={
-                  isBasicFx
-                    ? { opacity: 0 }
-                    : isParticleFx
-                      ? { opacity: 1 }
-                      : { opacity: 0, scale: 0.952, y: 12 }
-                }
-                animate={
-                  isBasicFx
-                    ? { opacity: 1 }
-                    : isParticleFx
-                      ? { opacity: 1 }
-                      : { opacity: 1, scale: 1, y: 0 }
-                }
-                exit={
-                  isBasicFx
-                    ? { opacity: 0 }
-                    : isParticleFx
-                      ? { opacity: 0, transition: { duration: 0.01 } }
-                      : { opacity: 0, scale: 0.965, y: 10, transition: { duration: 0.18 } }
-                }
-                transition={
-                  isBasicFx
-                    ? { duration: 0.1 }
-                    : isParticleFx
-                      ? { duration: 0.01 }
-                      : { type: 'spring', stiffness: 390, damping: 26, mass: 0.8 }
-                }
+                variants={drawerVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
                 className="cat-tone cv-dialog-contain fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[min(1480px,95vw)] h-[min(92dvh,940px)] flex flex-col rounded-[20px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <ReadingDrawerHeader
@@ -1251,15 +1438,55 @@ export function ReadingDrawer({
                   editMode={editMode}
                   isSnoozed={isSnoozed}
                   onCloseWithParticles={handleCloseWithParticles}
-                  onCloseDirect={onClose}
                   onSafeStep={safeStep}
                   onToggleFollowCreator={onToggleFollowCreator}
-                  onOpenCreatorZone={onOpenCreatorZone}
+                  onNavigateToCreatorZone={(creatorId) => {
+                    if (editMode && editHasDirty) {
+                      setPendingDiscardAction({
+                        title: '放弃未保存的卡片修改并跳转专区？',
+                        description: '卡片编辑区还有未保存改动，离开将会丢失本次修改。',
+                        run: () => {
+                          setEditMode(false);
+                          onClose();
+                          onOpenCreatorZone?.(creatorId);
+                        },
+                      });
+                      return;
+                    }
+                    if (distillMode && distillDirty) {
+                      setPendingDiscardAction({
+                        title: '跳转专区前确认：沉淀笔记尚未入池',
+                        description: '右侧个人沉淀笔记有尚未确认写入的改动（新草稿会本地暂存）。确认离开吗？',
+                        run: () => {
+                          setDistillMode(false);
+                          setDistillDirty(false);
+                          onClose();
+                          onOpenCreatorZone?.(creatorId);
+                        },
+                      });
+                      return;
+                    }
+                    onClose();
+                    onOpenCreatorZone?.(creatorId);
+                  }}
                   onPatch={onPatch}
                   onCopyCoreIdea={() => void handleCopyCoreIdea()}
                   onToggleDistillMode={toggleDistillMode}
                   onToggleEditMode={() => (editMode ? requestExitEdit() : openEditMode(item, 'basic'))}
-                  onMoveToBenchmark={onMoveToBenchmark}
+                  onMoveToBenchmark={
+                    onMoveToBenchmark
+                      ? (target) => {
+                          void handleFlowAction('benchmark', '#F59E0B', 'amber');
+                          void onMoveToBenchmark(target);
+                        }
+                      : undefined
+                  }
+                  onTrashWithMotion={(target) => {
+                    void handleFlowAction('trash', '#F43F5E', 'trash', () => {
+                      void onPatch(target.id, { status: 'trash' });
+                      toast.success('已移入低质回收站');
+                    });
+                  }}
                   onToggleSnoozeVideo={onToggleSnoozeVideo}
                 />
 
@@ -1399,7 +1626,10 @@ export function ReadingDrawer({
                           (activeFrameIdx >= 0 && keyframes[activeFrameIdx]) || currentSlide || keyframes[0] || null
                         }
                         allNotes={distilledNotes}
-                        onNoteSaved={(saved) => onDistilledNoteSaved?.(saved)}
+                        onNoteSaved={(saved) => {
+                          void handleFlowAction('distillery', '#10B981', 'emerald');
+                          return onDistilledNoteSaved?.(saved);
+                        }}
                         onOpenDistillery={(noteId) => {
                           setDistillMode(false);
                           onClose();
@@ -1472,7 +1702,7 @@ export function ReadingDrawer({
                   onClose={() => setLightboxFrame(null)}
                   onSetCover={(fr) => void handleSetCoverFrame(fr)}
                 />
-              </motion.div>
+              </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>
         )}

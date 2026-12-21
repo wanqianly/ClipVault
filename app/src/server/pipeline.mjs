@@ -36,13 +36,18 @@ import {
   validateEditorialBatch,
 } from './editorial-gate.mjs';
 import {
+  buildAgentQuestions,
+  classifySyncScopes,
   evaluateCatalogHealth,
   filterIncrementalCreatorPosts,
+  formatPlatformScopesSummary,
+  getItemScopeKeys,
+  getPlatformEffectiveScopes,
   pickReusablePreparedPack,
   resolveScheduledRunDate,
   shouldSkipColdArchive,
 } from './sync-policy.mjs';
-import { backfillMissingComments, scanRepairQueue as scanRepairQueueEngine } from './repair-engine.mjs';
+import { backfillMissingComments, extractVideoIdForBackfill, scanRepairQueue as scanRepairQueueEngine } from './repair-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -358,15 +363,48 @@ async function cmdPlan(args) {
   const platforms = args.platform
     ? String(args.platform).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
     : config.platforms;
-  const scopes = args.scopes
+  const cliScopeOverride = args.scopes
     ? String(args.scopes).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
-    : config.scopes;
+    : null;
+  const effectivePlatformScopes = {};
+  if (cliScopeOverride && cliScopeOverride.length > 0) {
+    const perPlatArg = {};
+    const flatScopes = [];
+    for (const tok of cliScopeOverride) {
+      if (tok.includes(':')) {
+        const [pk, sv] = tok.split(':');
+        const pName = String(pk || '').trim().toLowerCase();
+        const sVals = String(sv || '').split('+').map((x) => x.trim().toLowerCase()).filter((x) => x === 'favorite' || x === 'like');
+        if (pName && sVals.length > 0) perPlatArg[pName] = sVals;
+      } else if (tok === 'favorite' || tok === 'like') {
+        flatScopes.push(tok);
+      }
+    }
+    const baseFallback = flatScopes.length > 0 ? flatScopes : config.scopes;
+    for (const p of platforms) {
+      effectivePlatformScopes[p] = getPlatformEffectiveScopes(p, baseFallback, Object.keys(perPlatArg).length > 0 ? perPlatArg : null);
+    }
+  } else {
+    for (const p of platforms) {
+      effectivePlatformScopes[p] = getPlatformEffectiveScopes(p, config.scopes, config.platform_scopes);
+    }
+  }
+  const unionScopes = ['favorite', 'like'].filter((s) => platforms.some((p) => (effectivePlatformScopes[p] || []).includes(s)));
+  const scopes = unionScopes.length > 0 ? unionScopes : ['favorite'];
   const topN = Math.max(1, Math.min(100, Number(args['top-n'] || config.initial_top_n) || 15));
   const maxItems = Math.max(20, Math.min(2000, Number(args['max-items']) || 500));
   const maxScrolls = Math.max(10, Math.min(80, Number(args['max-scrolls']) || 35));
 
-  const forceMode = args.mode;
-  const mode = forceMode || (config.initial_completed && config.incremental_only_after_init ? 'incremental' : 'initial_top15');
+  const forceMode = args.mode || '';
+  const scopeClass = classifySyncScopes({
+    platforms,
+    scopes,
+    platformScopes: effectivePlatformScopes,
+    initializedScopes: config.initialized_scopes || [],
+    forceMode: forceMode || (!config.incremental_only_after_init ? 'initial_top15' : ''),
+  });
+  const coldStartScopeSet = new Set(scopeClass.coldStartScopeKeys);
+  const mode = scopeClass.effectiveMode;
 
   const rawEntries = [];
   const platformErrors = [];
@@ -383,9 +421,10 @@ async function cmdPlan(args) {
   } else {
     for (const p of platforms) {
       const authFile = path.join(AUTH_DIR, `${p}_cookies.json`);
+      const pScopes = effectivePlatformScopes[p] || ['favorite'];
       const res = await runAdapter(
         p,
-        ['--action', 'catalog', '--auth-file', authFile, '--scopes', scopes.join(','), '--max-items', String(maxItems), '--max-scrolls', String(maxScrolls)],
+        ['--action', 'catalog', '--auth-file', authFile, '--scopes', pScopes.join(','), '--max-items', String(maxItems), '--max-scrolls', String(maxScrolls)],
         300_000
       );
       if (res.scope_counts && typeof res.scope_counts === 'object') {
@@ -398,7 +437,7 @@ async function cmdPlan(args) {
         for (const w of res.scope_warnings) scopeWarnings.push(`[${p}] ${w}`);
       }
       const health = evaluateCatalogHealth({
-        requestedScopes: scopes,
+        requestedScopes: pScopes,
         scopeCounts: res.scope_counts || {},
         scopeStatus: res.scope_status || {},
         scopeWarnings: res.scope_warnings || [],
@@ -832,9 +871,10 @@ async function cmdPlan(args) {
       continue;
     }
     const coldCheck = shouldSkipColdArchive({
-      mode,
+      mode: mode === 'mixed' ? 'incremental' : mode,
       item,
       coldSources: known.coldSources,
+      userDeletedKeys: known.userDeleted,
       creatorSelectedKeys,
     });
     if (coldCheck.skip) {
@@ -849,7 +889,9 @@ async function cmdPlan(args) {
     newCandidates.push(item);
   }
 
-  // If no new candidates require prepare/commit, still safely archive old creator spillover & update incremental creator sync timestamps
+  // If no new candidates require prepare/commit, still safely archive old creator spillover,
+  // mark BOTH synced and newly-initialized creators, initialize any empty cold-start scopes,
+  // and record last_scheduled_run_date so an empty day never triggers a false "missed yesterday" alert!
   if (newCandidates.length === 0) {
     if (incrementalCreatorColdArchive.length > 0) {
       store.archiveColdItems(incrementalCreatorColdArchive);
@@ -857,25 +899,113 @@ async function cmdPlan(args) {
     for (const cid of creatorSyncedIds) {
       store.markCreatorSynced(cid, false);
     }
+    for (const cid of creatorInitIds) {
+      store.markCreatorSynced(cid, true);
+    }
+    if (platformErrors.length === 0 && !args['catalog-file']) {
+      if (scopeClass.coldStartScopeKeys.length > 0) {
+        const mergedInit = [...new Set([...(config.initialized_scopes || []), ...scopeClass.coldStartScopeKeys])].sort();
+        store.saveConfig({ initialized_scopes: mergedInit, initial_completed: true });
+      }
+      store.setSetting('last_scheduled_run_date', getBeijingDateString());
+      store.setSetting('last_scheduled_run_at', new Date().toISOString());
+    }
+  }
+
+  // Partition candidates independently so:
+  // 1) Followed creator picks (48h + curated 15) NEVER get clipped by the normal Top N cap
+  // 2) Already-initialized incremental scopes pass ALL new items through
+  // 3) Newly-enabled cold-start scopes (e.g. adding Bilibili or 'like') each get their OWN Top N cap
+  const creatorPicks = [];
+  const incrementalPicks = [];
+  const coldByScope = new Map();
+  const coldCountsByScope = {};
+
+  for (const item of newCandidates) {
+    if (creatorSelectedKeys.has(item.video_key)) {
+      item._selection_bucket = 'creator';
+      creatorPicks.push(item);
+      continue;
+    }
+    if (item.source_list === '关注博主') {
+      item._selection_bucket = 'creator_pool';
+      continue;
+    }
+    const itemScopes = getItemScopeKeys(item);
+    const matchingCold = itemScopes.filter((sk) => coldStartScopeSet.has(sk));
+    const isColdOnly =
+      mode === 'initial_top15' ||
+      (matchingCold.length > 0 && matchingCold.length === itemScopes.length);
+    if (isColdOnly) {
+      item._selection_bucket = 'cold_start';
+      item._cold_archive_eligible = true;
+      const bucketKey = matchingCold[0] || itemScopes[0] || `${item.platform}:favorite`;
+      if (!coldByScope.has(bucketKey)) coldByScope.set(bucketKey, []);
+      coldByScope.get(bucketKey).push(item);
+      coldCountsByScope[bucketKey] = (coldCountsByScope[bucketKey] || 0) + 1;
+    } else {
+      item._selection_bucket = 'incremental';
+      incrementalPicks.push(item);
+    }
+  }
+
+  const recommendedSet = new Set();
+  for (const x of creatorPicks) recommendedSet.add(x.video_key);
+  incrementalPicks.sort((a, b) => a.list_order - b.list_order);
+  for (const x of incrementalPicks) recommendedSet.add(x.video_key);
+  for (const [, list] of coldByScope.entries()) {
+    list.sort((a, b) => (b.base_score - a.base_score) || (b.digg_count - a.digg_count));
+    for (const x of list.slice(0, topN)) {
+      recommendedSet.add(x.video_key);
+    }
   }
 
   if (mode === 'initial_top15') {
     newCandidates.sort((a, b) => (b.base_score - a.base_score) || (b.digg_count - a.digg_count));
   } else {
-    // 增量模式保留原平台“最新收藏/点赞在前”的顺序，方便先穿透今天刚藏的视频
+    // 增量/混合模式保留“重点博主优先 + 最新收藏在前”的顺序
     newCandidates.sort((a, b) => (a.list_order - b.list_order));
   }
 
-  const targetLimit = mode === 'initial_top15' ? topN : newCandidates.length;
-  const recommendedIds = mode === 'initial_top15'
-    ? newCandidates.slice(0, targetLimit).map((x) => x.video_key)
-    : newCandidates
-        .filter((x) => x.source_list !== '关注博主' || creatorSelectedKeys.has(x.video_key))
-        .map((x) => x.video_key);
+  const recommendedIds = newCandidates
+    .filter((x) => recommendedSet.has(x.video_key))
+    .map((x) => x.video_key);
+
+  let inboxBacklogCount = 0;
+  try {
+    const bRow = store.db
+      .prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM videos v
+        LEFT JOIN user_state u ON u.video_key = v.video_key
+        WHERE v.is_demo = 0
+          AND COALESCE(v.workspace_scope, 'vault') != 'benchmark'
+          AND COALESCE(u.status, 'inbox') = 'inbox'
+      `)
+      .get();
+    inboxBacklogCount = Number(bRow?.cnt || 0);
+  } catch {}
+  const storageSnapshot = computeStorageStatus({ appRoot: APP_ROOT, dataDir: DATA_DIR, mediaDir: MEDIA_DIR, store });
 
   const scopeConfirmed = Boolean(config.scope_confirmed || config.initial_completed);
-  const scopeConfirmPrefix = !scopeConfirmed && !args.scopes
-    ? `【首次范围确认提醒】当前默认仅抓取「${scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join('+')}」。开始首次穿透前请用 1 句大白话向主人确认：① 收哪个平台（默认抖音）；② 只收收藏 / 只收喜爱 / 还是都要；③ 每晚几点定时，确认后写入 config 再穿透。`
+  const agentQuestionsForUser = buildAgentQuestions({
+    scopeConfirmed,
+    platforms,
+    scopes,
+    platformScopes: effectivePlatformScopes,
+    schedule: config.schedule || {},
+    topN,
+    coldStartScopeKeys: scopeClass.coldStartScopeKeys,
+    coldStartCounts: coldCountsByScope,
+    incrementalNewCount: incrementalPicks.length,
+    creatorSelectionPools,
+    creatorsNeedingAction: creatorsNeedingAgentAction,
+    inboxBacklogCount,
+    storageStatus: storageSnapshot,
+  });
+  const requiresUserConfirmation = agentQuestionsForUser.length > 0;
+  const scopeConfirmPrefix = requiresUserConfirmation
+    ? `【请先用大白话问主人（共 ${agentQuestionsForUser.length} 个确认项，合并发一次即可）】${agentQuestionsForUser.map((q, idx) => `${idx + 1}) ${q.question}`).join(' ')} `
     : '';
   const repairSummary = scanRepairQueue(store);
   const compoundOverview = store.getCompoundStudioOverview();
@@ -897,7 +1027,15 @@ async function cmdPlan(args) {
     mode,
     platforms,
     scopes,
+    platform_scopes: effectivePlatformScopes,
     scope_confirmed: scopeConfirmed,
+    cold_start_scopes: scopeClass.coldStartScopeKeys,
+    incremental_scopes: scopeClass.incrementalScopeKeys,
+    cold_start_counts: coldCountsByScope,
+    inbox_backlog_count: inboxBacklogCount,
+    large_batch_ask_threshold: Number(config.schedule?.large_batch_ask_threshold ?? 25),
+    requires_user_confirmation: requiresUserConfirmation,
+    agent_questions_for_user: agentQuestionsForUser,
     initial_top_n: topN,
     scanned_count: allScanned.length,
     scope_counts: platformScopeCounts,
@@ -923,7 +1061,7 @@ async function cmdPlan(args) {
       scopeConfirmPrefix +
       (mode === 'initial_top15'
         ? `当前为首次冷启动，共发现 ${newCandidates.length} 条未穿透视频。若你（Agent）拥有关于主人的长期记忆与兴趣偏好，请优先结合主人记忆从 candidates 中自选最有价值的 ${topN} 条 video_key 传给 prepare --ids；若无记忆，直接运行 prepare 即可使用客观综合分 Top ${topN}。其余历史条目将在 commit 时自动归入冷库，后续将全量穿透所有新增视频。`
-        : `当前为全量增量模式（不设上限），已配置的抓取范围（${scopes.map((s) => (s === 'favorite' ? '收藏' : '喜爱')).join('+')}）新增全量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。如 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，请顺手跑 node pipeline.mjs repair 自动补录！`),
+        : `当前为全量增量模式（不设上限），已按各平台独立配置（${formatPlatformScopesSummary(platforms, scopes, effectivePlatformScopes)}）增量穿透；重点关注博主首次穿透按「近 1 年内 15 个历史精品（由你结合主人记忆从 creator_selection_pools 自主判断，拿不准时用大白话问主人）+ 最近 48 小时全部新作」执行。如 repair_queue_summary 显示有下载失败/时长错配/弱关键帧视频，请顺手跑 node pipeline.mjs repair 自动补录！`),
     candidates: newCandidates,
   };
 
@@ -939,7 +1077,13 @@ async function cmdPlan(args) {
         plan_path: planOut,
         mode: plan.mode,
         configured_scopes: scopes,
+        platform_scopes: effectivePlatformScopes,
         scope_confirmed: scopeConfirmed,
+        cold_start_scopes: plan.cold_start_scopes,
+        incremental_scopes: plan.incremental_scopes,
+        inbox_backlog_count: plan.inbox_backlog_count,
+        requires_user_confirmation: plan.requires_user_confirmation,
+        agent_questions_for_user: plan.agent_questions_for_user,
         scanned_count: plan.scanned_count,
         scope_counts: plan.scope_counts,
         scope_status: plan.scope_status,
@@ -994,7 +1138,15 @@ async function cmdPrepare(args) {
   }
 
   const targets = candidates.filter((c) => selectedSet.has(c.video_key) || (c.video_id && selectedSet.has(c.video_id)));
-  const coldCandidates = candidates.filter((c) => !targets.includes(c));
+  const planColdScopeSet = new Set(Array.isArray(plan.cold_start_scopes) ? plan.cold_start_scopes : []);
+  // Only cold-archive unselected items that truly came from a cold-start scope or followed-creator selection pool.
+  // Never accidentally cold-archive fresh incremental favorites just because the Agent selected a subset with --ids!
+  const coldCandidates = candidates.filter((c) => {
+    if (targets.includes(c)) return false;
+    if (c._cold_archive_eligible || c.source_list === '关注博主' || plan.mode === 'initial_top15') return true;
+    const itemScopes = getItemScopeKeys(c);
+    return itemScopes.some((sk) => planColdScopeSet.has(sk));
+  });
 
   // Optional local file map for deterministic offline testing: { "<video_key_or_id>": "<local_mp4_path>" }
   let localMap = null;
@@ -1052,6 +1204,8 @@ async function cmdPrepare(args) {
       mode: plan.mode,
       platforms: plan.platforms || ['douyin'],
       scopes: plan.scopes || ['favorite'],
+      platform_scopes: plan.platform_scopes || {},
+      cold_start_scopes: Array.isArray(plan.cold_start_scopes) ? plan.cold_start_scopes : [],
       scanned_count: plan.scanned_count || candidates.length,
       already_known_count: plan.already_known_count || 0,
       target_count: targets.length,
@@ -1764,7 +1918,11 @@ async function cmdCommit(args) {
 
   if (shouldFinalizeRun) {
     const knownAfterCommit = store.getKnownVideoKeys();
-    const shouldArchiveRest = meta.mode === 'initial_top15' || Boolean(args['archive-rest']);
+    const coldStartScopesMeta = Array.isArray(meta.cold_start_scopes) ? meta.cold_start_scopes : [];
+    const shouldArchiveRest =
+      meta.mode === 'initial_top15' ||
+      coldStartScopesMeta.length > 0 ||
+      Boolean(args['archive-rest']);
     if (shouldArchiveRest && Array.isArray(meta.cold_archive_candidates) && meta.cold_archive_candidates.length > 0) {
       const cleanCold = meta.cold_archive_candidates.filter((x) => x?.video_key && !knownAfterCommit.penetrated.has(x.video_key));
       coldArchived += store.archiveColdItems(cleanCold);
@@ -1789,8 +1947,10 @@ async function cmdCommit(args) {
     if (Array.isArray(meta.creator_synced_ids) && meta.creator_synced_ids.length > 0) {
       for (const cid of meta.creator_synced_ids) store.markCreatorSynced(cid, false);
     }
-    if (meta.mode === 'initial_top15' && aggSuccessCount > 0) {
-      store.saveConfig({ initial_completed: true });
+    if ((meta.mode === 'initial_top15' || coldStartScopesMeta.length > 0) && aggSuccessCount > 0) {
+      const curCfg = store.getConfig();
+      const nextInitScopes = [...new Set([...(curCfg.initialized_scopes || []), ...coldStartScopesMeta])].sort();
+      store.saveConfig({ initial_completed: true, initialized_scopes: nextInitScopes });
     }
 
     const finishedAt = new Date().toISOString();
@@ -2072,6 +2232,7 @@ async function cmdCacheVideo(args) {
         }
       }
       if (/图文轮播|长图文|文章/.test(it.penetration_note || '')) continue;
+      if (it.media_released) continue;
       targets.push(it);
     }
   } else {
@@ -2087,9 +2248,7 @@ async function cmdCacheVideo(args) {
     if (i > 0) await sleep(2200 + Math.floor(Math.random() * 1800));
     const platformId = String(item.platform || 'douyin').toLowerCase();
     const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
-    const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
-    const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
-    const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
+    const videoId = extractVideoIdForBackfill(item);
     const safeFolder = String(item.video_key || `item_${item.id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
     const tmpMp4 = path.join(TMP_VIDEO_DIR, `cache_cli_${item.id}_${Date.now()}.mp4`);
     const tmpMeta = path.join(TMP_VIDEO_DIR, `cache_cli_${item.id}_${Date.now()}_meta.json`);
@@ -2297,9 +2456,7 @@ async function cmdRepair(args) {
 
     const platformId = String(item.platform || 'douyin').toLowerCase();
     const authFile = path.join(AUTH_DIR, `${platformId}_cookies.json`);
-    const vidFromKey = String(item.video_key || '').includes(':') ? String(item.video_key).split(':').slice(1).join(':') : '';
-    const vidFromUrl = (String(item.url || '').match(/\/(?:video|note|slides)\/(\d+)/) || [])[1] || '';
-    const videoId = /^\d{8,}$/.test(vidFromKey) ? vidFromKey : vidFromUrl;
+    const videoId = extractVideoIdForBackfill(item);
     const safeFolder = String(item.video_key || `item_${item.id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
     const tmpMp4 = path.join(TMP_VIDEO_DIR, `repair_${item.id}_${Date.now()}.mp4`);
     const tmpMeta = path.join(TMP_VIDEO_DIR, `repair_${item.id}_${Date.now()}_meta.json`);

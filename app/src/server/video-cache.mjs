@@ -312,10 +312,31 @@ export function enforceStorageGuard({ appRoot, dataDir, mediaDir, store, clearAl
 
   const protectSet = new Set(protectVideoKeys);
   const followed = store.listFollowedCreators();
-  const vipSecSet = new Set(followed.map((c) => c.sec_uid).filter(Boolean));
-  const vipNickSet = new Set(followed.map((c) => c.nickname.toLowerCase()).filter(Boolean));
+  const vipSecSet = new Set(
+    followed
+      .filter((c) => c.sec_uid)
+      .map((c) => `${String(c.platform || 'douyin').trim().toLowerCase()}:${String(c.sec_uid).trim()}`)
+  );
+  const vipNickSet = new Set(
+    followed
+      .filter((c) => c.nickname)
+      .map((c) => `${String(c.platform || 'douyin').trim().toLowerCase()}:${String(c.nickname).trim().toLowerCase()}`)
+  );
 
-  const allItems = store.listItems({ status: 'all_inc_trash', sort: 'updated_desc' }).reverse(); // oldest touched first
+  // Priority order when pruning (lowest rank pruned first):
+  // 0: trash (回收站) -> 1: done (已吸收) -> 2: inbox (未看，最后不得已才清)
+  // Always protects: protectSet, starred, VIP followed creators, and todo (待实操)
+  const prunePriority = (st) => (st === 'trash' ? 0 : st === 'done' ? 1 : 2);
+  const allItems = store
+    .listItems({ status: 'all_inc_trash', sort: 'updated_desc' })
+    .reverse()
+    .sort((a, b) => {
+      if (clearAll) return 0;
+      const pa = prunePriority(a.status);
+      const pb = prunePriority(b.status);
+      if (pa !== pb) return pa - pb;
+      return String(a.updated_at || '').localeCompare(String(b.updated_at || ''));
+    });
   let curTotal = statusBefore.total_bytes;
   let prunedCount = 0;
   let freedBytes = 0;
@@ -326,11 +347,12 @@ export function enforceStorageGuard({ appRoot, dataDir, mediaDir, store, clearAl
     if (protectSet.has(item.video_key)) continue;
 
     if (!clearAll) {
+      const itemPlat = String(item.platform || 'douyin').trim().toLowerCase();
       const isVip =
         Boolean(item.creator_zone) ||
-        (item.author_sec_uid && vipSecSet.has(item.author_sec_uid)) ||
-        (item.author && vipNickSet.has(item.author.toLowerCase()));
-      if (item.starred || isVip) continue;
+        (item.author_sec_uid && vipSecSet.has(`${itemPlat}:${String(item.author_sec_uid).trim()}`)) ||
+        (item.author && vipNickSet.has(`${itemPlat}:${String(item.author).trim().toLowerCase()}`));
+      if (item.starred || isVip || item.status === 'todo') continue;
     }
 
     const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');

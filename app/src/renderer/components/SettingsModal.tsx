@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Dialog, Tabs } from 'radix-ui';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import {
   Activity,
   AlertTriangle,
@@ -47,14 +47,34 @@ import {
   type StyleMemory,
   type UpdateCheckResult,
 } from '@/lib/api';
-import { cn, copyToClipboard, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
+import {
+  cn,
+  copyToClipboard,
+  formatPlatformScopesBrief,
+  getPlatformScopeMode,
+  PLATFORM_META,
+  PLATFORM_SCOPE_LABELS,
+  type ThemeId,
+  type VisualEffectsMode,
+} from '@/lib/utils';
 import { Button } from './ui/button';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
 import { VaultBackupAndRepairPanel } from './VaultBackupAndRepairPanel';
 import { AgentHelpPromptsCard } from './AgentHelpPromptsCard';
 import { EnvSetupWizardCard } from './EnvSetupWizardCard';
 import { AdapterUrlProbeCard } from './AdapterUrlProbeCard';
 import { ConfirmDialog } from './ConfirmDialog';
-import type { ParticleRect } from './CinemaParticleField';
+import type { CinemaParticleTrigger, ParticleRect } from './CinemaParticleField';
+import { useParticleSurface } from '@/lib/useParticleSurface';
+import {
+  applyFxPreset,
+  detectFxPreset,
+  updateSceneFx,
+  updateSmoothStyle,
+  useFxPreferencesValue,
+  type SceneFxChoice,
+  type SceneFxKey,
+} from '@/lib/fxPreferences';
 
 interface DesktopBridge {
   isDesktop?: boolean;
@@ -80,7 +100,8 @@ interface SettingsModalProps {
   onThemeChange: (t: ThemeId) => void;
   fxMode: VisualEffectsMode;
   onFxModeChange: (m: VisualEffectsMode) => void;
-  onPreviewParticles?: (rect?: ParticleRect | null, shellEl?: HTMLElement | null) => void;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
+  onPreviewParticles?: (rect?: ParticleRect | null, shellEl?: HTMLElement | null, styleOverride?: 'classic' | 'experimental') => void;
   config: AppConfig | null;
   storage: StorageStatus | null;
   onSaveConfig: (next: AppConfig) => Promise<void>;
@@ -134,23 +155,75 @@ const FX_MODES: Array<{
   {
     id: 'basic',
     name: '普通效果',
-    badge: '快速 · 低负载',
-    subtitle: '关闭透明模糊、背景光波与弹簧动画，响应最快，电脑资源紧张时丝毫不卡。',
+    badge: '极速 · 零闪屏',
+    subtitle: '关闭模糊、背景光波与弹簧过冲，切换稳态零闪屏，低配或资源紧张时丝毫不卡。',
     icon: 'zap',
   },
   {
     id: 'smooth',
     name: '流畅效果',
-    badge: '均衡 · 推荐',
-    subtitle: '保留柔和 Q 弹手感、玻璃顶栏与 120Hz 博主堆叠滑轨，兼顾高级感与流畅度。',
+    badge: '苹果缩放 · 推荐',
+    subtitle: '点开从点击处一点点放大展开，关闭缩回原位并轻弹回位，叠加毛玻璃与 120Hz 堆叠滑轨。',
     icon: 'wind',
   },
   {
     id: 'particle',
     name: '粒子特效',
-    badge: '最高 · 流沙聚散',
-    subtitle: '双栏放映室实帧万级微粒流沙聚拢合成与流体旋涡消散（鸿蒙 7 / 苹果风）+ 完整棱镜光波。',
+    badge: '满配 · 粒子+Q弹',
+    subtitle: '完整保留全部 Q 弹手感，叠加零马赛克点击涌入、实时追随回流重组、流入回收站与熔金消散。',
     icon: 'sparkles',
+  },
+];
+
+const FX_SCENES: Array<{
+  key: SceneFxKey;
+  label: string;
+  desc: string;
+  choices: Array<{ id: SceneFxChoice; label: string }>;
+}> = [
+  {
+    key: 'drawer',
+    label: '双栏放映室',
+    desc: '打开/关闭视频详情',
+    choices: [
+      { id: 'off', label: '关闭' },
+      { id: 'smooth', label: '流畅' },
+      { id: 'classic', label: '经典整页' },
+      { id: 'experimental', label: '点击聚散' },
+    ],
+  },
+  {
+    key: 'studios',
+    label: '全屏专区',
+    desc: '重点博主 / 复利 / 沉淀池',
+    choices: [
+      { id: 'off', label: '关闭' },
+      { id: 'smooth', label: '流畅' },
+      { id: 'classic', label: '经典整页' },
+      { id: 'experimental', label: '点击聚散' },
+    ],
+  },
+  {
+    key: 'modals',
+    label: '普通弹窗',
+    desc: '设置 / 平台 / 速览 / 补录 / 命令',
+    choices: [
+      { id: 'off', label: '关闭' },
+      { id: 'smooth', label: '流畅' },
+      { id: 'classic', label: '经典整页' },
+      { id: 'experimental', label: '点击聚散' },
+    ],
+  },
+  {
+    key: 'actions',
+    label: '删除与流向',
+    desc: '彻底删除 / 回收 / 复利 / 沉淀',
+    choices: [
+      { id: 'off', label: '关闭' },
+      { id: 'smooth', label: '轻弹' },
+      { id: 'classic', label: '经典熔金' },
+      { id: 'experimental', label: '全流向粒子' },
+    ],
   },
 ];
 
@@ -168,6 +241,7 @@ export function SettingsModal({
   onThemeChange,
   fxMode,
   onFxModeChange,
+  onParticleTrigger,
   onPreviewParticles,
   config,
   storage,
@@ -189,7 +263,7 @@ export function SettingsModal({
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('3.3.0');
+  const [appVersion, setAppVersion] = React.useState('3.5.0');
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
@@ -201,7 +275,20 @@ export function SettingsModal({
   const [busyAdapter, setBusyAdapter] = React.useState<string | null>(null);
   const [platformDraft, setPlatformDraft] = React.useState<AppConfig | null>(config);
   const [savingPlatforms, setSavingPlatforms] = React.useState(false);
-  const modalShellRef = React.useRef<HTMLDivElement | null>(null);
+  const {
+    shellRef: modalShellRef,
+    requestCloseWithParticles,
+    surfaceVariants,
+    overlayTransition,
+  } = useParticleSurface<HTMLDivElement>({
+    open,
+    originKey: 'settings',
+    targetKey: 'settings',
+    fxMode,
+    onParticleTrigger,
+    radius: 18,
+    layout: 'modal',
+  });
 
   const desktop = (window as unknown as { clipvaultDesktop?: DesktopBridge }).clipvaultDesktop;
   const isDesktop = Boolean(desktop?.isDesktop);
@@ -279,7 +366,42 @@ export function SettingsModal({
   const setDraftScopeMode = (mode: 'favorite' | 'like' | 'both') => {
     if (!platformDraft) return;
     const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
-    setPlatformDraft({ ...platformDraft, scopes, scope_confirmed: true });
+    const nextMap: Record<string, Array<'favorite' | 'like'>> = { ...(platformDraft.platform_scopes || {}) };
+    for (const pid of platformDraft.platforms) {
+      nextMap[pid] = pid === 'channels' ? ['favorite'] : [...scopes];
+    }
+    const union = ['favorite', 'like'].filter((s) =>
+      platformDraft.platforms.some((pid) => (nextMap[pid] || []).includes(s as 'favorite' | 'like'))
+    ) as Array<'favorite' | 'like'>;
+    setPlatformDraft({
+      ...platformDraft,
+      scopes: union.length ? union : ['favorite'],
+      platform_scopes: nextMap,
+      scope_confirmed: true,
+    });
+  };
+
+  const setPlatformDraftScope = (platformId: string, mode: 'favorite' | 'like' | 'both') => {
+    if (!platformDraft) return;
+    const pid = String(platformId || '').trim().toLowerCase();
+    const scopes: Array<'favorite' | 'like'> =
+      pid === 'channels' ? ['favorite'] : mode === 'both' ? ['favorite', 'like'] : [mode];
+    const nextMap: Record<string, Array<'favorite' | 'like'>> = {
+      ...(platformDraft.platform_scopes || {}),
+      [pid]: scopes,
+    };
+    const union = ['favorite', 'like'].filter((s) =>
+      platformDraft.platforms.some((p) => {
+        const eff = nextMap[p] && nextMap[p].length > 0 ? nextMap[p] : platformDraft.scopes;
+        return p === 'channels' ? s === 'favorite' : eff.includes(s as 'favorite' | 'like');
+      })
+    ) as Array<'favorite' | 'like'>;
+    setPlatformDraft({
+      ...platformDraft,
+      scopes: union.length ? union : ['favorite'],
+      platform_scopes: nextMap,
+      scope_confirmed: true,
+    });
   };
 
   const handleSavePlatformDraft = async () => {
@@ -452,32 +574,33 @@ export function SettingsModal({
     );
   }, [integration?.mcp_server]);
 
+  const fxPrefs = useFxPreferencesValue();
+  const fxPreset = detectFxPreset(fxPrefs);
+  const previewParticleStyle: 'classic' | 'experimental' =
+    fxPrefs.scenes.drawer === 'experimental' || fxPrefs.scenes.modals === 'experimental'
+      ? 'experimental'
+      : 'classic';
   const isBasicFx = fxMode === 'basic';
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestCloseWithParticles(() => onOpenChange(false)))}>
       <AnimatePresence>
         {open && (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: isBasicFx ? 0.08 : 0.16 }}
-                className={cn(
-                  'fixed inset-0 z-50',
-                  isBasicFx ? 'bg-black/48' : 'bg-black/40 backdrop-blur-[5px]'
-                )}
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
-              <motion.div
+            <MotionDialogBackdrop
+              transition={overlayTransition}
+              className={cn(
+                'fixed inset-0 z-50',
+                isBasicFx ? 'bg-black/48' : 'bg-black/40 backdrop-blur-[5px]'
+              )}
+            />
+            <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={(e) => e.preventDefault()}>
+              <MotionDialogShell
                 ref={modalShellRef}
-                initial={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 16 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={isBasicFx ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 10 }}
-                transition={isBasicFx ? { duration: 0.09 } : { type: 'spring', stiffness: 400, damping: 24, mass: 0.8 }}
+                variants={surfaceVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
                 className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(760px,94vw)] max-h-[86dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">
@@ -585,13 +708,20 @@ export function SettingsModal({
                               const r = el?.getBoundingClientRect();
                               onPreviewParticles(
                                 r ? { left: r.left, top: r.top, width: r.width, height: r.height } : null,
-                                el
+                                el,
+                                previewParticleStyle
                               );
                             }}
-                            title="预览双栏放映室的彩色粒子聚拢与消散特效"
+                            title={
+                              previewParticleStyle === 'classic'
+                                ? '预览 v3.3.0 经典整页斜向流沙聚散特效'
+                                : '预览实验版点击位置涌入与旋涡回流粒子特效'
+                            }
                           >
                             <Sparkles className="w-3.5 h-3.5 text-pink-500" />
-                            <span>预览粒子聚散</span>
+                            <span>
+                              {previewParticleStyle === 'classic' ? '预览经典整页' : '预览点击聚散'}
+                            </span>
                           </Button>
                         )}
                       </div>
@@ -643,6 +773,174 @@ export function SettingsModal({
                           );
                         })}
                       </div>
+                      <div
+                        data-fx-customizer="true"
+                        className={cn(
+                          'mt-3 p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3.5 transition-opacity',
+                          isBasicFx && 'opacity-60'
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="text-[12px] font-semibold text-[var(--cv-ink)]">
+                            动效引擎预设与分场景自定义
+                          </div>
+                          {fxPreset === 'custom' && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                              已自定义
+                            </span>
+                          )}
+                        </div>
+
+                        {isBasicFx && (
+                          <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0">
+                            当前为极速普通档，切至「流畅效果」或「粒子特效」即可启用以下自定义。
+                          </p>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            data-fx-preset-btn="classic"
+                            onClick={() => {
+                              applyFxPreset('classic');
+                              if (isBasicFx) onFxModeChange('particle');
+                            }}
+                            className={cn(
+                              'p-3 rounded-[10px] border text-left transition-colors cursor-pointer space-y-1',
+                              fxPreset === 'classic'
+                                ? 'border-[var(--cv-done)] bg-[var(--cv-done-soft)]/55'
+                                : 'border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-border-strong)]'
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                                经典整页 · 稳定
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--cv-done-soft)] text-[var(--cv-done)]">
+                                稳定
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
+                              整页斜向流沙开合 + 仅彻底删除熔金，无点击点涌入与旋涡回流。
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            data-fx-preset-btn="experimental"
+                            onClick={() => {
+                              applyFxPreset('experimental');
+                              if (isBasicFx) onFxModeChange('particle');
+                            }}
+                            className={cn(
+                              'p-3 rounded-[10px] border text-left transition-colors cursor-pointer space-y-1',
+                              fxPreset === 'experimental'
+                                ? 'border-pink-500/70 bg-pink-500/10'
+                                : 'border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-border-strong)]'
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                                点击聚散 · 实验
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-pink-500/15 text-pink-600 dark:text-pink-300">
+                                实验
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
+                              点击处径向涌入、追随卡片多向旋涡回流、苹果缩放与全流向粒子。
+                            </p>
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3 flex-wrap pt-1 border-t border-[var(--cv-border)]/70">
+                          <div>
+                            <div className="text-[12px] font-medium text-[var(--cv-ink)]">流畅缩放手感</div>
+                            <div className="text-[11px] text-[var(--cv-ink-muted)]">控制流畅档及流畅场景的开合动画</div>
+                          </div>
+                          <div className="inline-flex items-center p-0.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
+                            {([
+                              ['classic', '经典柔和（稳定）'],
+                              ['apple', '苹果点击缩放（实验）'],
+                            ] as const).map(([styleId, label]) => {
+                              const active = fxPrefs.smoothStyle === styleId;
+                              return (
+                                <button
+                                  key={styleId}
+                                  type="button"
+                                  disabled={isBasicFx}
+                                  data-fx-smooth-style={styleId}
+                                  onClick={() => updateSmoothStyle(styleId)}
+                                  className={cn(
+                                    'px-2.5 py-1 rounded-[6px] text-[11px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed',
+                                    active
+                                      ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] font-semibold'
+                                      : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                                  )}
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2 pt-1 border-t border-[var(--cv-border)]/70">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-[12px] font-medium text-[var(--cv-ink)]">按场景自选特效</span>
+                            {fxMode === 'smooth' && (
+                              <span className="text-[10.5px] text-[var(--cv-ink-muted)]">
+                                选「经典整页 / 点击聚散 / 熔金 / 全流向」将自动切至「粒子特效」档
+                              </span>
+                            )}
+                          </div>
+                          <div className="space-y-1.5">
+                            {FX_SCENES.map((scene) => (
+                              <div
+                                key={scene.key}
+                                data-fx-scene={scene.key}
+                                className="flex items-center justify-between gap-2.5 py-1.5 px-2.5 rounded-[9px] bg-[var(--cv-surface)] border border-[var(--cv-border)]/75 flex-wrap"
+                              >
+                                <div className="min-w-[140px]">
+                                  <div className="text-[12px] font-semibold text-[var(--cv-ink)]">{scene.label}</div>
+                                  <div className="text-[10.5px] text-[var(--cv-ink-muted)]">{scene.desc}</div>
+                                </div>
+                                <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex-wrap">
+                                  {scene.choices.map((ch) => {
+                                    const active = fxPrefs.scenes[scene.key] === ch.id;
+                                    const isParticleChoice = ch.id === 'classic' || ch.id === 'experimental';
+                                    return (
+                                      <button
+                                        key={ch.id}
+                                        type="button"
+                                        data-fx-choice={ch.id}
+                                        onClick={() => {
+                                          updateSceneFx(scene.key, ch.id);
+                                          if (isParticleChoice && fxMode !== 'particle') {
+                                            onFxModeChange('particle');
+                                          }
+                                        }}
+                                        className={cn(
+                                          'px-2 py-0.5 rounded-[5px] text-[11px] font-medium transition-colors cursor-pointer',
+                                          active
+                                            ? ch.id === 'experimental'
+                                              ? 'bg-pink-500 text-white font-semibold'
+                                              : ch.id === 'classic'
+                                                ? 'bg-[var(--cv-done)] text-white font-semibold'
+                                                : 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
+                                            : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                                        )}
+                                      >
+                                        {ch.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
                     </section>
 
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-4">
@@ -676,94 +974,161 @@ export function SettingsModal({
                         {/* Scope & Schedule Top Bar — Impossible to miss! */}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                           <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
-                            <div className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
-                              1. 抓取范围（收藏 / 喜爱）
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
+                                1. 各平台独立抓取范围总览
+                              </div>
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setDraftScopeMode('favorite')}
+                                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer transition-colors"
+                                >
+                                  全部仅收藏
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDraftScopeMode('both')}
+                                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer transition-colors"
+                                >
+                                  全部收藏+赞
+                                </button>
+                              </div>
                             </div>
-                            <div className="grid grid-cols-3 gap-1.5">
-                              {([
-                                ['favorite', '仅收藏'],
-                                ['like', '仅喜爱'],
-                                ['both', '都要(去重)'],
-                              ] as const).map(([val, label]) => {
-                                const curMode =
-                                  platformDraft.scopes.includes('favorite') && platformDraft.scopes.includes('like')
-                                    ? 'both'
-                                    : platformDraft.scopes.includes('like')
-                                      ? 'like'
-                                      : 'favorite';
-                                const active = curMode === val;
+                            <div className="flex flex-wrap gap-1.5 min-h-[34px] items-center">
+                              {platformDraft.platforms.map((pid) => {
+                                const pMeta = PLATFORM_META[pid] || { short: pid, label: pid };
+                                const scMode = getPlatformScopeMode(platformDraft, pid);
+                                const scMeta = PLATFORM_SCOPE_LABELS[pid] || {
+                                  favorite: '仅收藏',
+                                  like: '仅喜爱',
+                                  both: '收藏+喜爱',
+                                };
+                                const scText = scMode === 'both' ? scMeta.both : scMode === 'like' ? scMeta.like : scMeta.favorite;
                                 return (
-                                  <button
-                                    key={val}
-                                    type="button"
-                                    onClick={() => setDraftScopeMode(val)}
-                                    className={cn(
-                                      'h-9 rounded-[9px] text-[12.5px] font-semibold border transition-colors cursor-pointer',
-                                      active
-                                        ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)]'
-                                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
-                                    )}
+                                  <span
+                                    key={pid}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] text-[11.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink)]"
                                   >
-                                    {label}
-                                  </button>
+                                    <span className="font-semibold">{pMeta.short}</span>
+                                    <span className="text-[var(--cv-ink-muted)]">·</span>
+                                    <span className={cn(scMode === 'both' ? 'text-[var(--cv-accent)] font-semibold' : 'text-[var(--cv-ink-2)]')}>
+                                      {scText}
+                                    </span>
+                                  </span>
                                 );
                               })}
                             </div>
                             <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
-                              推荐「仅收藏」防止随手赞混入；选「都要」时同条视频会自动合并去重并标记为「赞+藏」。
+                              在下方每个平台卡片内可<strong>单独</strong>选择收藏 / 点赞 / 都要，互不干扰；选「都要」时同条视频自动合并去重并标为「赞+藏」。
                             </p>
                           </section>
 
                           <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
                             <div className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] inline-flex items-center gap-1.5">
                               <CalendarClock className="w-3.5 h-3.5" />
-                              <span>2. 首次条数与每日定时</span>
+                              <span>2. 同步节奏与 Agent 询问护栏</span>
                             </div>
                             <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <label className="inline-flex items-center gap-2 text-[12.5px] font-medium cursor-pointer">
+                              <select
+                                value={
+                                  platformDraft.schedule.frequency ||
+                                  (platformDraft.schedule.enabled ? 'daily' : 'manual')
+                                }
+                                onChange={(e) => {
+                                  const freq = e.target.value as 'daily' | 'every_3_days' | 'weekly' | 'manual';
+                                  setPlatformDraft({
+                                    ...platformDraft,
+                                    schedule: {
+                                      ...platformDraft.schedule,
+                                      frequency: freq,
+                                      enabled: freq !== 'manual',
+                                    },
+                                  });
+                                }}
+                                className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] font-medium cursor-pointer"
+                              >
+                                <option value="daily">每日提醒（不强制）</option>
+                                <option value="every_3_days">每 3 天提醒</option>
+                                <option value="weekly">每周提醒</option>
+                                <option value="manual">仅手动 · 不催收</option>
+                              </select>
+                              {(platformDraft.schedule.frequency || (platformDraft.schedule.enabled ? 'daily' : 'manual')) !== 'manual' && (
                                 <input
-                                  type="checkbox"
-                                  checked={platformDraft.schedule.enabled}
+                                  type="time"
+                                  value={platformDraft.schedule.time}
                                   onChange={(e) =>
                                     setPlatformDraft({
                                       ...platformDraft,
-                                      schedule: { ...platformDraft.schedule, enabled: e.target.checked },
+                                      schedule: { ...platformDraft.schedule, time: e.target.value || '23:00' },
                                     })
                                   }
-                                  className="w-4 h-4 cursor-pointer"
+                                  className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12.5px] font-semibold"
                                 />
-                                <span>定时提醒</span>
-                              </label>
-                              <input
-                                type="time"
-                                value={platformDraft.schedule.time}
-                                onChange={(e) =>
-                                  setPlatformDraft({
-                                    ...platformDraft,
-                                    schedule: { ...platformDraft.schedule, time: e.target.value || '23:00' },
-                                  })
-                                }
-                                className="h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12.5px] font-semibold"
-                              />
-                              <div className="inline-flex items-center gap-1.5 text-[12px] text-[var(--cv-ink-2)]">
-                                <span>首次 Top</span>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between gap-2 flex-wrap text-[11.5px] text-[var(--cv-ink-2)]">
+                              <label className="inline-flex items-center gap-1">
+                                <span>新源冷启动 Top</span>
                                 <input
                                   type="number"
-                                  min={3}
-                                  max={60}
+                                  min={1}
+                                  max={100}
                                   value={platformDraft.initial_top_n}
                                   onChange={(e) =>
                                     setPlatformDraft({
                                       ...platformDraft,
-                                      initial_top_n: Math.max(3, Math.min(60, Number(e.target.value) || 15)),
+                                      initial_top_n: Math.max(1, Math.min(100, Number(e.target.value) || 15)),
                                     })
                                   }
-                                  className="w-14 h-8 px-2 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12.5px] font-bold text-center"
+                                  className="w-12 h-7 px-1 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12px] font-bold text-center"
                                 />
-                              </div>
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                <span>未看满</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={500}
+                                  value={platformDraft.schedule.inbox_backlog_ask_threshold ?? 40}
+                                  onChange={(e) =>
+                                    setPlatformDraft({
+                                      ...platformDraft,
+                                      schedule: {
+                                        ...platformDraft.schedule,
+                                        inbox_backlog_ask_threshold: Math.max(0, Math.min(500, Math.round(Number(e.target.value) || 0))),
+                                      },
+                                    })
+                                  }
+                                  className="w-12 h-7 px-1 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12px] font-bold text-center"
+                                />
+                                <span>问我</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                <span>单次超</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={200}
+                                  value={platformDraft.schedule.large_batch_ask_threshold ?? 25}
+                                  onChange={(e) =>
+                                    setPlatformDraft({
+                                      ...platformDraft,
+                                      schedule: {
+                                        ...platformDraft.schedule,
+                                        large_batch_ask_threshold: Math.max(0, Math.min(200, Math.round(Number(e.target.value) || 0))),
+                                      },
+                                    })
+                                  }
+                                  className="w-12 h-7 px-1 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-[12px] font-bold text-center"
+                                />
+                                <span>问我</span>
+                              </label>
                             </div>
                             <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
-                              首次只穿透最有价值 Top {platformDraft.initial_top_n}，此后每日新增多少穿透多少（全量增量）。
+                              {platformDraft.initial_completed || (platformDraft.initialized_scopes?.length ?? 0) > 0
+                                ? `已进入新增全量模式（升级不会重算 Top ${platformDraft.initial_top_n}）；Top ${platformDraft.initial_top_n} 仅用于以后新开平台/新范围的首次冷启动。询问线填 0 可关闭。`
+                                : `首次冷启动挑 Top ${platformDraft.initial_top_n} 条精华，之后按新增全量同步；未看积压或单次过多时 Agent 会先问你。`}
                             </p>
                           </section>
                         </div>
@@ -843,6 +1208,49 @@ export function SettingsModal({
                                       ))}
                                     </div>
                                   )}
+                                  {/* Per-Platform Independent Capture Scope Selector */}
+                                  <div
+                                    data-platform-scope={ad.id}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="pt-1.5 border-t border-[var(--cv-border)]/60 flex items-center justify-between gap-2 flex-wrap"
+                                  >
+                                    <span className="text-[10.5px] font-semibold text-[var(--cv-ink-muted)] shrink-0">
+                                      抓取范围
+                                    </span>
+                                    {(ad.scopes || []).includes('like') ? (
+                                      <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
+                                        {(['favorite', 'like', 'both'] as const).map((scVal) => {
+                                          const curSc = getPlatformScopeMode(platformDraft, ad.id);
+                                          const active = curSc === scVal;
+                                          const lbls = PLATFORM_SCOPE_LABELS[ad.id] || {
+                                            favorite: '仅收藏',
+                                            like: '仅喜爱',
+                                            both: '都要',
+                                          };
+                                          return (
+                                            <button
+                                              key={scVal}
+                                              type="button"
+                                              data-scope-choice={scVal}
+                                              onClick={() => setPlatformDraftScope(ad.id, scVal)}
+                                              className={cn(
+                                                'px-2 py-0.5 rounded-[5px] text-[10.5px] font-medium transition-colors cursor-pointer',
+                                                active
+                                                  ? 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
+                                                  : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                                              )}
+                                            >
+                                              {lbls[scVal]}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded-md text-[10.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
+                                        仅本地 MP4 / 收件箱 · 无网页点赞列表
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--cv-border)]/70">
                                     <span
                                       className={cn(
@@ -953,12 +1361,7 @@ export function SettingsModal({
 
                         <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--cv-border)]">
                           <span className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                            当前已选：{platformDraft.platforms.length} 个平台 · 范围：
-                            {platformDraft.scopes.includes('favorite') && platformDraft.scopes.includes('like')
-                              ? '收藏 + 喜爱'
-                              : platformDraft.scopes.includes('like')
-                                ? '仅喜爱'
-                                : '仅收藏'}
+                            当前已选：{platformDraft.platforms.length} 个平台 · {formatPlatformScopesBrief(platformDraft)}
                           </span>
                           <Button variant="primary" size="sm" disabled={savingPlatforms} onClick={() => void handleSavePlatformDraft()}>
                             <Save className="w-3.5 h-3.5" />
@@ -1706,28 +2109,42 @@ export function SettingsModal({
                         </div>
                       )}
 
-                      {updateInfo?.has_update && Array.isArray(updateInfo.assets) && updateInfo.assets.length > 0 && (
+                      {updateInfo?.has_update && Array.isArray(updateInfo.assets) && updateInfo.assets.some((a) => /\.exe$/i.test(a.name)) && (
                         <div className="flex items-center gap-2 flex-wrap pt-0.5">
-                          <span className="text-[11.5px] font-medium text-[var(--cv-ink-muted)]">直链安装包：</span>
-                          {updateInfo.assets.map((asset) => {
-                            const isSetup = /setup/i.test(asset.name);
-                            const isPortable = /portable/i.test(asset.name);
-                            const sizeText = formatAssetMb(asset.size);
-                            return (
-                              <Button
-                                key={asset.name}
-                                size="sm"
-                                variant={isSetup ? 'primary' : 'subtle'}
-                                onClick={() => openExternal(asset.url)}
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                <span>
-                                  {isSetup ? '标准安装版 Setup' : isPortable ? '绿色便携版 Portable' : asset.name}
-                                  {sizeText ? ` (${sizeText})` : ''}
-                                </span>
-                              </Button>
-                            );
-                          })}
+                          <span className="text-[11.5px] font-medium text-[var(--cv-ink-muted)]">安装包下载：</span>
+                          {updateInfo.assets
+                            .filter((asset) => /\.exe$/i.test(asset.name))
+                            .map((asset) => {
+                              const isSetup = /setup/i.test(asset.name);
+                              const isPortable = /portable/i.test(asset.name);
+                              const sizeText = formatAssetMb(asset.size);
+                              return (
+                                <React.Fragment key={asset.name}>
+                                  <Button
+                                    size="sm"
+                                    variant={isSetup ? 'primary' : 'subtle'}
+                                    onClick={() => openExternal(asset.url)}
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>
+                                      {isSetup ? '标准安装版 Setup' : isPortable ? '绿色便携版 Portable' : asset.name}
+                                      {sizeText ? ` (${sizeText})` : ''}
+                                    </span>
+                                  </Button>
+                                  {asset.mirror_url && (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      title="通过国内加速镜像在浏览器下载此安装包"
+                                      onClick={() => openExternal(asset.mirror_url!)}
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>{isSetup ? 'Setup 镜像' : isPortable ? 'Portable 镜像' : '镜像下载'}</span>
+                                    </Button>
+                                  )}
+                                </React.Fragment>
+                              );
+                            })}
                         </div>
                       )}
                     </section>
@@ -1804,7 +2221,7 @@ export function SettingsModal({
                     <Button variant="subtle">完成</Button>
                   </Dialog.Close>
                 </footer>
-              </motion.div>
+              </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>
         )}

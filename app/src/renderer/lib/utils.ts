@@ -135,6 +135,69 @@ export const PLATFORM_META: Record<string, { label: string; short: string; tone?
   other: { label: '其他', short: '其他', tone: '#64748B' },
 };
 
+export const PLATFORM_SCOPE_LABELS: Record<
+  string,
+  { favorite: string; like: string; both: string; onlyNote?: string }
+> = {
+  douyin: { favorite: '仅收藏', like: '仅喜爱', both: '收藏+喜爱' },
+  bilibili: { favorite: '仅收藏夹', like: '仅点赞', both: '收藏+点赞' },
+  xiaohongshu: { favorite: '仅收藏', like: '仅点赞', both: '收藏+点赞' },
+  kuaishou: { favorite: '仅收藏', like: '仅喜爱', both: '收藏+喜爱' },
+  youtube: { favorite: '稍后观看', like: '点赞列表', both: '都要' },
+  channels: {
+    favorite: '本地 MP4 / 收件箱',
+    like: '本地 MP4 / 收件箱',
+    both: '本地 MP4 / 收件箱',
+    onlyNote: '视频号无网页点赞列表，仅支持本地 MP4 / 收件箱',
+  },
+};
+
+export function getPlatformScopeMode(
+  config: { scopes?: Array<'favorite' | 'like'>; platform_scopes?: Record<string, Array<'favorite' | 'like'>> } | null | undefined,
+  platformId: string
+): 'favorite' | 'like' | 'both' {
+  const p = String(platformId || 'douyin').trim().toLowerCase();
+  if (p === 'channels') return 'favorite';
+  const raw =
+    config?.platform_scopes?.[p] && config.platform_scopes[p].length > 0
+      ? config.platform_scopes[p]
+      : config?.scopes && config.scopes.length > 0
+        ? config.scopes
+        : ['favorite'];
+  const hasFav = raw.includes('favorite');
+  const hasLike = raw.includes('like');
+  if (hasFav && hasLike) return 'both';
+  if (hasLike) return 'like';
+  return 'favorite';
+}
+
+export function formatPlatformScopesBrief(
+  config: {
+    platforms?: string[];
+    scopes?: Array<'favorite' | 'like'>;
+    platform_scopes?: Record<string, Array<'favorite' | 'like'>>;
+  } | null | undefined
+): string {
+  const platforms = Array.isArray(config?.platforms) && config.platforms.length > 0 ? config.platforms : ['douyin'];
+  const entries = platforms.map((p) => {
+    const id = String(p || '').trim().toLowerCase();
+    const short = PLATFORM_META[id]?.short || id;
+    const mode = getPlatformScopeMode(config, id);
+    const meta = PLATFORM_SCOPE_LABELS[id] || { favorite: '仅收藏', like: '仅喜爱', both: '收藏+喜爱' };
+    const modeLabel = mode === 'both' ? meta.both : mode === 'like' ? meta.like : meta.favorite;
+    return { id, short, mode, modeLabel };
+  });
+  if (entries.length === 1) return `${entries[0].short} · ${entries[0].modeLabel}`;
+  const multiScopeEntries = entries.filter((e) => e.id !== 'channels');
+  const distinctModes = new Set(multiScopeEntries.map((e) => e.mode));
+  if (distinctModes.size <= 1 && multiScopeEntries.length > 0) {
+    const sharedMode = multiScopeEntries[0].mode;
+    const sharedLabel = sharedMode === 'both' ? '收藏+喜爱/点赞' : sharedMode === 'like' ? '仅喜爱/点赞' : '仅收藏';
+    return `${entries.map((e) => e.short).join('/')} · ${sharedLabel}`;
+  }
+  return entries.map((e) => `${e.short}(${e.modeLabel})`).join(' · ');
+}
+
 export const HOOK_TYPE_META: Record<string, { label: string; color: string; bg: string }> = {
   痛点直击: { label: '痛点直击', color: '#E11D48', bg: 'rgba(225,29,72,0.12)' },
   反常识: { label: '反常识', color: '#7C3AED', bg: 'rgba(124,58,237,0.12)' },

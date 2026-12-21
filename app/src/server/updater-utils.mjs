@@ -2,9 +2,24 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 
 export const RELEASE_MIRROR_PREFIXES = [
-  { id: 'ghfast', label: '国内镜像 1（ghfast.top）', prefix: 'https://ghfast.top/' },
-  { id: 'ghproxy', label: '国内镜像 2（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
+  { id: 'ghproxy_org', label: '国内镜像 1（gh-proxy.org）', prefix: 'https://gh-proxy.org/' },
+  { id: 'ghproxy_hk', label: '国内镜像 2（hk.gh-proxy.org）', prefix: 'https://hk.gh-proxy.org/' },
+  { id: 'wget_la', label: '国内镜像 3（wget.la）', prefix: 'https://wget.la/' },
+  { id: 'ghproxy_com', label: '国内镜像 4（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
 ];
+
+export const ALLOWED_MIRROR_HOSTS = new Set([
+  'gh-proxy.org',
+  'hk.gh-proxy.org',
+  'cdn.gh-proxy.org',
+  'edgeone.gh-proxy.org',
+  'gh-proxy.com',
+  'hk.gh-proxy.com',
+  'cdn.gh-proxy.com',
+  'edgeone.gh-proxy.com',
+  'wget.la',
+  'ghproxy.vip',
+]);
 
 export function isAllowedReleaseUrl(urlStr) {
   try {
@@ -14,7 +29,7 @@ export function isAllowedReleaseUrl(urlStr) {
     if (host === 'github.com' && u.pathname.toLowerCase().startsWith('/wanqianly/clipvault/releases/')) return true;
     if (host === 'objects.githubusercontent.com' || host === 'release-assets.githubusercontent.com') return true;
     if (
-      (host === 'ghfast.top' || host === 'gh-proxy.com') &&
+      ALLOWED_MIRROR_HOSTS.has(host) &&
       u.pathname.toLowerCase().includes('/https://github.com/wanqianly/clipvault/releases/')
     ) {
       return true;
@@ -23,6 +38,33 @@ export function isAllowedReleaseUrl(urlStr) {
   } catch {
     return false;
   }
+}
+
+export function buildPrimaryMirrorUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || !clean.startsWith('https://github.com/wanqianly/ClipVault/releases/')) return '';
+  return `${RELEASE_MIRROR_PREFIXES[0].prefix}${clean}`;
+}
+
+export function extractAssetSha256(asset, shaMap = {}) {
+  const digest = String(asset?.digest || '').trim();
+  const match = digest.match(/^sha256:([a-fA-F0-9]{64})$/);
+  if (match) return match[1].toLowerCase();
+  const name = String(asset?.name || '').trim();
+  const fallback = name && shaMap && typeof shaMap === 'object' ? String(shaMap[name] || '').trim().toLowerCase() : '';
+  return /^[a-f0-9]{64}$/.test(fallback) ? fallback : '';
+}
+
+export function formatFriendlyNetError(err) {
+  const msg = String(err?.message || err || '').trim();
+  if (!msg) return '网络连接异常';
+  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(msg)) return '域名解析失败';
+  if (/ECONNRESET|ERR_CONNECTION_RESET|ERR_SOCKET_NOT_CONNECTED/i.test(msg)) return '连接被重置';
+  if (/ETIMEDOUT|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/i.test(msg)) return '连接超时';
+  if (/ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(msg)) return '连接被拒绝';
+  if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(msg)) return '当前网络已断开';
+  if (/ERR_CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE/i.test(msg)) return 'TLS 证书校验失败';
+  return msg.length > 80 ? `${msg.slice(0, 77)}...` : msg;
 }
 
 export function buildDownloadCandidates(rawUrl, useMirror = false) {

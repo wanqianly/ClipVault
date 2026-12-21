@@ -1,18 +1,24 @@
 import * as React from 'react';
 import { Dialog } from 'radix-ui';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import { ClipboardPaste, FileUp, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, type VideoItem } from '@/lib/api';
+import { cn, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import { useParticleSurface } from '@/lib/useParticleSurface';
 
 interface ImportModalProps {
   open: boolean;
+  fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   onOpenChange: (open: boolean) => void;
   onImported: () => Promise<void>;
 }
 
-export function ImportModal({ open, onOpenChange, onImported }: ImportModalProps) {
+export function ImportModal({ open, fxMode = 'smooth', onParticleTrigger, onOpenChange, onImported }: ImportModalProps) {
   const [text, setText] = React.useState('');
   const [dragOver, setDragOver] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
@@ -57,25 +63,32 @@ export function ImportModal({ open, onOpenChange, onImported }: ImportModalProps
     }
   };
 
+  const isBasicFx = fxMode === 'basic';
+  const { shellRef, requestCloseWithParticles, surfaceVariants, overlayTransition } = useParticleSurface<HTMLDivElement>({
+    open,
+    originKey: 'import',
+    fxMode,
+    onParticleTrigger,
+    radius: 18,
+    layout: 'modal',
+  });
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestCloseWithParticles(() => onOpenChange(false)))}>
       <AnimatePresence>
         {open && (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[5px]"
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
-              <motion.div
-                initial={{ opacity: 0, scale: 0.96, y: 12 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: 12 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+            <MotionDialogBackdrop
+              transition={overlayTransition}
+              className={cn('fixed inset-0 z-50', isBasicFx ? 'bg-black/48' : 'bg-black/40 backdrop-blur-[5px]')}
+            />
+            <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={(e) => e.preventDefault()}>
+              <MotionDialogShell
+                ref={shellRef}
+                variants={surfaceVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
                 className="cv-chrome fixed left-1/2 top-1/2 z-50 w-[min(680px,94vw)] max-h-[84dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between">
@@ -189,7 +202,7 @@ export function ImportModal({ open, onOpenChange, onImported }: ImportModalProps
                     </Button>
                   </div>
                 </footer>
-              </motion.div>
+              </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>
         )}

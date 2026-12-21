@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Command } from 'cmdk';
 import { Dialog } from 'radix-ui';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import {
   BookOpen,
   Download,
@@ -13,10 +13,15 @@ import {
   Upload,
 } from 'lucide-react';
 import type { FilterState, VideoItem } from '@/lib/api';
-import { PLATFORM_META, type ThemeId } from '@/lib/utils';
+import { cn, PLATFORM_META, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
+import { useParticleSurface } from '@/lib/useParticleSurface';
 
 interface CommandPaletteProps {
   open: boolean;
+  fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   onOpenChange: (open: boolean) => void;
   items: VideoItem[];
   onSelectItem: (id: number) => void;
@@ -29,6 +34,8 @@ interface CommandPaletteProps {
 
 export function CommandPalette({
   open,
+  fxMode = 'smooth',
+  onParticleTrigger,
   onOpenChange,
   items,
   onSelectItem,
@@ -38,26 +45,33 @@ export function CommandPalette({
   onOpenImport,
   onExportMd,
 }: CommandPaletteProps) {
+  const isBasicFx = fxMode === 'basic';
+  const isParticleFx = fxMode === 'particle';
+  const { shellRef, requestCloseWithParticles, surfaceVariants, overlayTransition } = useParticleSurface<HTMLDivElement>({
+    open,
+    originKey: 'cmd',
+    fxMode,
+    onParticleTrigger,
+    radius: 16,
+    layout: 'modal',
+  });
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestCloseWithParticles(() => onOpenChange(false)))}>
       <AnimatePresence>
         {open && (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[6px]"
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
-              <motion.div
-                initial={{ opacity: 0, scale: 0.94, y: -14 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: -10 }}
-                transition={{ type: 'spring', stiffness: 430, damping: 25, mass: 0.78 }}
+            <MotionDialogBackdrop
+              transition={overlayTransition}
+              className={cn('fixed inset-0 z-50', isBasicFx ? 'bg-black/48' : 'bg-black/40 backdrop-blur-[6px]')}
+            />
+            <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={(e) => e.preventDefault()}>
+              <MotionDialogShell
+                ref={shellRef}
+                variants={surfaceVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
                 className="cv-chrome fixed left-1/2 top-[15vh] z-50 w-[min(600px,92vw)] -translate-x-1/2 rounded-[16px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <Dialog.Title className="sr-only">全局命令与快速检索面板</Dialog.Title>
@@ -196,7 +210,7 @@ export function CommandPalette({
                     </Command.Group>
                   </Command.List>
                 </Command>
-              </motion.div>
+              </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>
         )}

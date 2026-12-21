@@ -299,6 +299,7 @@ export function createCompoundRoutes({
           .filter(
             (v) =>
               v.deconstruct_status !== 'done' &&
+              String(v.platform || 'douyin').toLowerCase() === String(created.platform || 'douyin').toLowerCase() &&
               ((created.sec_uid && v.author_sec_uid === created.sec_uid) ||
                 (created.nickname && v.author.toLowerCase() === created.nickname.toLowerCase()))
           )

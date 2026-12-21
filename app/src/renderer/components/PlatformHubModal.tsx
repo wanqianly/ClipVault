@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Dialog, Tabs } from 'radix-ui';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import {
   Activity,
   CalendarClock,
@@ -18,12 +18,24 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, type AdapterInfo, type AppConfig, type IntegrationInfo, type VaultStats } from '@/lib/api';
-import { cn, copyToClipboard, PLATFORM_META } from '@/lib/utils';
+import {
+  cn,
+  copyToClipboard,
+  getPlatformScopeMode,
+  PLATFORM_META,
+  PLATFORM_SCOPE_LABELS,
+  type VisualEffectsMode,
+} from '@/lib/utils';
 import { Button } from './ui/button';
+import { MotionDialogBackdrop, MotionDialogShell } from './ui/MotionDialogParts';
+import type { CinemaParticleTrigger } from './CinemaParticleField';
+import { useParticleSurface } from '@/lib/useParticleSurface';
 
 interface PlatformHubModalProps {
   open: boolean;
   defaultTab?: 'strategy' | 'reports' | 'agent';
+  fxMode?: VisualEffectsMode;
+  onParticleTrigger?: (opts: CinemaParticleTrigger) => void;
   onOpenChange: (open: boolean) => void;
   stats: VaultStats | null;
   config: AppConfig | null;
@@ -34,6 +46,8 @@ interface PlatformHubModalProps {
 export function PlatformHubModal({
   open,
   defaultTab = 'strategy',
+  fxMode = 'smooth',
+  onParticleTrigger,
   onOpenChange,
   stats,
   config,
@@ -116,24 +130,48 @@ export function PlatformHubModal({
 
   const setScopeMode = (mode: 'favorite' | 'like' | 'both') => {
     if (!draft) return;
-    const scopes: Array<'favorite' | 'like'> =
-      mode === 'both' ? ['favorite', 'like'] : [mode];
-    setDraft({ ...draft, scopes });
+    const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
+    const nextMap: Record<string, Array<'favorite' | 'like'>> = { ...(draft.platform_scopes || {}) };
+    for (const pid of draft.platforms) {
+      nextMap[pid] = pid === 'channels' ? ['favorite'] : [...scopes];
+    }
+    const union = ['favorite', 'like'].filter((s) =>
+      draft.platforms.some((pid) => (nextMap[pid] || []).includes(s as 'favorite' | 'like'))
+    ) as Array<'favorite' | 'like'>;
+    setDraft({
+      ...draft,
+      scopes: union.length ? union : ['favorite'],
+      platform_scopes: nextMap,
+    });
   };
 
-  const currentScopeMode: 'favorite' | 'like' | 'both' = !draft
-    ? 'both'
-    : draft.scopes.includes('favorite') && draft.scopes.includes('like')
-      ? 'both'
-      : draft.scopes.includes('like')
-        ? 'like'
-        : 'favorite';
+  const setPlatformScope = (platformId: string, mode: 'favorite' | 'like' | 'both') => {
+    if (!draft) return;
+    const pid = String(platformId || '').trim().toLowerCase();
+    const scopes: Array<'favorite' | 'like'> =
+      pid === 'channels' ? ['favorite'] : mode === 'both' ? ['favorite', 'like'] : [mode];
+    const nextMap: Record<string, Array<'favorite' | 'like'>> = {
+      ...(draft.platform_scopes || {}),
+      [pid]: scopes,
+    };
+    const union = ['favorite', 'like'].filter((s) =>
+      draft.platforms.some((p) => {
+        const eff = nextMap[p] && nextMap[p].length > 0 ? nextMap[p] : draft.scopes;
+        return p === 'channels' ? s === 'favorite' : eff.includes(s as 'favorite' | 'like');
+      })
+    ) as Array<'favorite' | 'like'>;
+    setDraft({
+      ...draft,
+      scopes: union.length ? union : ['favorite'],
+      platform_scopes: nextMap,
+    });
+  };
 
   const handleSave = async () => {
     if (!draft) return;
     setSaving(true);
     try {
-      await onSaveConfig(draft);
+      await onSaveConfig({ ...draft, scope_confirmed: true });
       toast.success('穿透策略已保存并同步到 clipvault.config.json，所有 Agent 即刻生效');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
@@ -146,25 +184,32 @@ export function PlatformHubModal({
   const levels = stats?.levels ?? { L4: 0, L3: 0, L2: 0, L1: 0, L0: 0 };
   const totalPenetrated = levels.L4 + levels.L3 + levels.L2 + levels.L1;
 
+  const isBasicFx = fxMode === 'basic';
+  const { shellRef, requestCloseWithParticles, surfaceVariants, overlayTransition } = useParticleSurface<HTMLDivElement>({
+    open,
+    originKey: 'hub',
+    fxMode,
+    onParticleTrigger,
+    radius: 18,
+    layout: 'modal',
+  });
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestCloseWithParticles(() => onOpenChange(false)))}>
       <AnimatePresence>
         {open && (
           <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[5px]"
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
-              <motion.div
-                initial={{ opacity: 0, scale: 0.94, y: 16 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.96, y: 10 }}
-                transition={{ type: 'spring', stiffness: 400, damping: 24, mass: 0.8 }}
+            <MotionDialogBackdrop
+              transition={overlayTransition}
+              className={cn('fixed inset-0 z-50', isBasicFx ? 'bg-black/48' : 'bg-black/40 backdrop-blur-[5px]')}
+            />
+            <Dialog.Content asChild aria-describedby={undefined} onCloseAutoFocus={(e) => e.preventDefault()}>
+              <MotionDialogShell
+                ref={shellRef}
+                variants={surfaceVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
                 className="cv-chrome cv-dialog-contain fixed left-1/2 top-1/2 z-50 w-[min(800px,95vw)] max-h-[88dvh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-[18px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] shadow-2xl overflow-hidden outline-none"
               >
                 <header className="px-5 py-4 border-b border-[var(--cv-border)] flex items-center justify-between gap-4 shrink-0">
@@ -293,6 +338,49 @@ export function PlatformHubModal({
                                       ))}
                                     </div>
                                   )}
+                                  {/* Per-Platform Independent Capture Scope Selector */}
+                                  <div
+                                    data-platform-scope={ad.id}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="pt-1.5 border-t border-[var(--cv-border)]/60 flex items-center justify-between gap-2 flex-wrap"
+                                  >
+                                    <span className="text-[10.5px] font-semibold text-[var(--cv-ink-muted)] shrink-0">
+                                      抓取范围
+                                    </span>
+                                    {(ad.scopes || []).includes('like') ? (
+                                      <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
+                                        {(['favorite', 'like', 'both'] as const).map((scVal) => {
+                                          const curSc = getPlatformScopeMode(draft, ad.id);
+                                          const active = curSc === scVal;
+                                          const lbls = PLATFORM_SCOPE_LABELS[ad.id] || {
+                                            favorite: '仅收藏',
+                                            like: '仅喜爱',
+                                            both: '都要',
+                                          };
+                                          return (
+                                            <button
+                                              key={scVal}
+                                              type="button"
+                                              data-scope-choice={scVal}
+                                              onClick={() => setPlatformScope(ad.id, scVal)}
+                                              className={cn(
+                                                'px-2 py-0.5 rounded-[5px] text-[10.5px] font-medium transition-colors cursor-pointer',
+                                                active
+                                                  ? 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
+                                                  : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                                              )}
+                                            >
+                                              {lbls[scVal]}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded-md text-[10.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
+                                        仅本地 MP4 / 收件箱 · 无网页点赞列表
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--cv-border)]/70">
                                     <span
                                       className={cn(
@@ -376,33 +464,54 @@ export function PlatformHubModal({
 
                         {/* 2. Scope + Initial Top N */}
                         <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                          <div className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3">
-                            <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
-                              2. 抓取范围（收藏 / 喜爱）
-                            </h3>
-                            <div className="grid grid-cols-3 gap-1.5">
-                              {[
-                                { id: 'favorite', label: '仅收藏' },
-                                { id: 'like', label: '仅喜爱' },
-                                { id: 'both', label: '都要(自动去重)' },
-                              ].map((opt) => (
+                          <div className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
+                                2. 各平台独立抓取范围总览
+                              </h3>
+                              <div className="inline-flex items-center gap-1">
                                 <button
-                                  key={opt.id}
                                   type="button"
-                                  onClick={() => setScopeMode(opt.id as 'favorite' | 'like' | 'both')}
-                                  className={cn(
-                                    'py-2 px-2 rounded-[8px] text-[12px] font-medium border transition-colors cursor-pointer',
-                                    currentScopeMode === opt.id
-                                      ? 'bg-[var(--cv-ink)] border-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
-                                      : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
-                                  )}
+                                  onClick={() => setScopeMode('favorite')}
+                                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer transition-colors"
                                 >
-                                  {opt.label}
+                                  全部仅收藏
                                 </button>
-                              ))}
+                                <button
+                                  type="button"
+                                  onClick={() => setScopeMode('both')}
+                                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer transition-colors"
+                                >
+                                  全部收藏+赞
+                                </button>
+                              </div>
                             </div>
-                            <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0">
-                              选「都要」时，同一视频既赞又藏会自动合并为 1 张卡片并标记为「赞+藏」。
+                            <div className="flex flex-wrap gap-1.5 items-center">
+                              {draft.platforms.map((pid) => {
+                                const pMeta = PLATFORM_META[pid] || { short: pid, label: pid };
+                                const scMode = getPlatformScopeMode(draft, pid);
+                                const scMeta = PLATFORM_SCOPE_LABELS[pid] || {
+                                  favorite: '仅收藏',
+                                  like: '仅喜爱',
+                                  both: '收藏+喜爱',
+                                };
+                                const scText = scMode === 'both' ? scMeta.both : scMode === 'like' ? scMeta.like : scMeta.favorite;
+                                return (
+                                  <span
+                                    key={pid}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] text-[11.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink)]"
+                                  >
+                                    <span className="font-semibold">{pMeta.short}</span>
+                                    <span className="text-[var(--cv-ink-muted)]">·</span>
+                                    <span className={cn(scMode === 'both' ? 'text-[var(--cv-accent)] font-semibold' : 'text-[var(--cv-ink-2)]')}>
+                                      {scText}
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                            <p className="text-[11px] text-[var(--cv-ink-muted)] m-0">
+                              上方每个平台卡片内均可单独选择收藏 / 点赞 / 都要；选「都要」时同条视频自动合并去重并标记「赞+藏」。
                             </p>
                           </div>
 
@@ -433,53 +542,109 @@ export function PlatformHubModal({
                                 onChange={(e) => setDraft({ ...draft, incremental_only_after_init: e.target.checked })}
                                 className="w-4 h-4 cursor-pointer"
                               />
-                              <span>首次完成后，以后全量穿透所有新增加的视频（新增多少穿透多少，不设上限）</span>
+                              <span>已完成首次冷启动的源自动走全量增量（软件更新不会重算 Top {draft.initial_top_n}）</span>
                             </label>
+                            {(draft.initialized_scopes?.length ?? 0) > 0 && (
+                              <p className="text-[11px] text-[var(--cv-ink-muted)] m-0 leading-relaxed">
+                                已初始化源：{draft.initialized_scopes?.join('、')}；以后新开平台或新勾「喜爱」时仍会单独做一次 Top {draft.initial_top_n} 冷启动，不会一次倒灌旧视频。
+                              </p>
+                            )}
                           </div>
                         </section>
 
                         {/* 3. Schedule + Keyframe Penetration Engine Settings */}
                         <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <div className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0 inline-flex items-center gap-1.5">
                                 <CalendarClock className="w-3.5 h-3.5" />
-                                <span>4. 定时自动穿透</span>
+                                <span>4. 同步节奏与主动询问护栏</span>
                               </h3>
-                              <label className="inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer">
+                              <select
+                                value={draft.schedule.frequency || (draft.schedule.enabled ? 'daily' : 'manual')}
+                                onChange={(e) => {
+                                  const freq = e.target.value as 'daily' | 'every_3_days' | 'weekly' | 'manual';
+                                  setDraft({
+                                    ...draft,
+                                    schedule: { ...draft.schedule, frequency: freq, enabled: freq !== 'manual' },
+                                  });
+                                }}
+                                className="h-7.5 px-2 rounded-md border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[11.5px] font-medium cursor-pointer"
+                              >
+                                <option value="daily">每日提醒</option>
+                                <option value="every_3_days">每 3 天</option>
+                                <option value="weekly">每周一次</option>
+                                <option value="manual">仅手动</option>
+                              </select>
+                            </div>
+                            {(draft.schedule.frequency || (draft.schedule.enabled ? 'daily' : 'manual')) !== 'manual' && (
+                              <>
+                                <div className="flex items-center justify-between gap-2 text-[13px]">
+                                  <span>提醒时间（北京时间）</span>
+                                  <input
+                                    type="time"
+                                    value={draft.schedule.time}
+                                    onChange={(e) =>
+                                      setDraft({ ...draft, schedule: { ...draft.schedule, time: e.target.value || '23:00' } })
+                                    }
+                                    className="h-8 px-2.5 rounded-md border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num font-semibold text-[var(--cv-ink)] cursor-pointer"
+                                  />
+                                </div>
+                                <label className="flex items-center gap-2 text-[12px] text-[var(--cv-ink-2)] cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={draft.schedule.catch_up_on_boot}
+                                    onChange={(e) =>
+                                      setDraft({ ...draft, schedule: { ...draft.schedule, catch_up_on_boot: e.target.checked } })
+                                    }
+                                    className="w-4 h-4 cursor-pointer"
+                                  />
+                                  <span>若错过设定时间，下次开机温和提醒 1 次（有空再收）</span>
+                                </label>
+                              </>
+                            )}
+                            <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--cv-ink-2)] pt-1 border-t border-[var(--cv-border)]/70">
+                              <label className="inline-flex items-center gap-1">
+                                <span>未看满</span>
                                 <input
-                                  type="checkbox"
-                                  checked={draft.schedule.enabled}
+                                  type="number"
+                                  min={0}
+                                  max={500}
+                                  value={draft.schedule.inbox_backlog_ask_threshold ?? 40}
                                   onChange={(e) =>
-                                    setDraft({ ...draft, schedule: { ...draft.schedule, enabled: e.target.checked } })
+                                    setDraft({
+                                      ...draft,
+                                      schedule: {
+                                        ...draft.schedule,
+                                        inbox_backlog_ask_threshold: Math.max(0, Math.min(500, Math.round(Number(e.target.value) || 0))),
+                                      },
+                                    })
                                   }
-                                  className="w-4 h-4 cursor-pointer"
+                                  className="w-12 h-7 px-1 rounded border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-center"
                                 />
-                                <span>{draft.schedule.enabled ? '已开启' : '已暂停'}</span>
+                                <span>条先问我</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                <span>新增超</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={200}
+                                  value={draft.schedule.large_batch_ask_threshold ?? 25}
+                                  onChange={(e) =>
+                                    setDraft({
+                                      ...draft,
+                                      schedule: {
+                                        ...draft.schedule,
+                                        large_batch_ask_threshold: Math.max(0, Math.min(200, Math.round(Number(e.target.value) || 0))),
+                                      },
+                                    })
+                                  }
+                                  className="w-12 h-7 px-1 rounded border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num text-center"
+                                />
+                                <span>条先问我</span>
                               </label>
                             </div>
-                            <div className="flex items-center justify-between gap-2 text-[13px]">
-                              <span>每日执行时间（北京时间）</span>
-                              <input
-                                type="time"
-                                value={draft.schedule.time}
-                                onChange={(e) =>
-                                  setDraft({ ...draft, schedule: { ...draft.schedule, time: e.target.value || '23:00' } })
-                                }
-                                className="h-8 px-2.5 rounded-md border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono-num font-semibold text-[var(--cv-ink)] cursor-pointer"
-                              />
-                            </div>
-                            <label className="flex items-center gap-2 text-[12px] text-[var(--cv-ink-2)] cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={draft.schedule.catch_up_on_boot}
-                                onChange={(e) =>
-                                  setDraft({ ...draft, schedule: { ...draft.schedule, catch_up_on_boot: e.target.checked } })
-                                }
-                                className="w-4 h-4 cursor-pointer"
-                              />
-                              <span>若 23:00 已关机错过，下次开机自动补跑 1 次</span>
-                            </label>
                           </div>
 
                           <div className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2.5">
@@ -774,7 +939,7 @@ export function PlatformHubModal({
                     )}
                   </div>
                 </footer>
-              </motion.div>
+              </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>
         )}

@@ -102,7 +102,6 @@ export const VideoCard = React.memo(function VideoCard({
           ? 'bg-[var(--cv-todo-soft)] text-[var(--cv-todo)] border-[var(--cv-todo)]/25'
           : 'bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] border-[var(--cv-border)]';
 
-  const cardRectRef = React.useRef<DOMRect | null>(null);
   const pointerRafRef = React.useRef<number>(0);
   const pendingPointerRef = React.useRef<{ x: number; y: number; el: HTMLElement } | null>(null);
 
@@ -112,10 +111,7 @@ export const VideoCard = React.memo(function VideoCard({
     };
   }, []);
 
-  const handlePointerEnter = (e: React.PointerEvent<HTMLElement>) => {
-    if (document.documentElement.dataset.fx === 'basic') return;
-    cardRectRef.current = e.currentTarget.getBoundingClientRect();
-  };
+  const handlePointerEnter = () => {};
 
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (document.documentElement.dataset.fx === 'basic') return;
@@ -125,9 +121,8 @@ export const VideoCard = React.memo(function VideoCard({
       pointerRafRef.current = 0;
       const p = pendingPointerRef.current;
       pendingPointerRef.current = null;
-      if (!p) return;
-      const rect = cardRectRef.current || p.el.getBoundingClientRect();
-      cardRectRef.current = rect;
+      if (!p || !p.el.isConnected) return;
+      const rect = p.el.getBoundingClientRect();
       p.el.style.setProperty('--mx', `${p.x - rect.left}px`);
       p.el.style.setProperty('--my', `${p.y - rect.top}px`);
     });
@@ -145,6 +140,7 @@ export const VideoCard = React.memo(function VideoCard({
 
   return (
     <article
+      data-video-card-id={item.id}
       data-cat={item.category}
       data-cat-slot={catSlot}
       onPointerEnter={handlePointerEnter}
