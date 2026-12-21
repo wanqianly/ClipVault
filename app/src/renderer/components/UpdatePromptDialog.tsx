@@ -143,12 +143,12 @@ export function UpdatePromptDialog({
       : {
           ok: true,
           auto_push_enabled: updateInfo?.auto_push_enabled ?? true,
-          current_version: updateInfo?.current_version || '3.6.0',
-          latest_version: '3.6.1',
+          current_version: updateInfo?.current_version || '3.6.1',
+          latest_version: '3.6.2',
           has_update: true,
           should_prompt: true,
           dismissed_version: '',
-          release_name: 'ClipVault v3.6.1 · 智能测速直下更新预览',
+          release_name: 'ClipVault v3.6.2 · 智能测速直下更新预览',
           release_notes:
             '• 并发测速 7 条下载线路，自动分配最快节点，慢速自动无缝切换（支持断点续传）\n• 深度精读引擎 + 个性化读者画像 + 双栏竖屏视频自适应选项\n• 全局白屏防护与按平台自由关闭/重开抓取范围',
           release_url: updateInfo?.release_url || 'https://github.com/wanqianly/ClipVault/releases',
@@ -156,13 +156,13 @@ export function UpdatePromptDialog({
           published_at: new Date().toISOString(),
           assets: [
             {
-              name: 'ClipVault-Setup-3.6.1.exe',
-              size: 145 * 1024 * 1024,
+              name: 'ClipVault-Setup-3.6.2.exe',
+              size: 115 * 1024 * 1024,
               url: 'https://github.com/wanqianly/ClipVault/releases',
             },
             {
-              name: 'ClipVault-3.6.1-Portable.exe',
-              size: 134 * 1024 * 1024,
+              name: 'ClipVault-3.6.2-Portable.exe',
+              size: 105 * 1024 * 1024,
               url: 'https://github.com/wanqianly/ClipVault/releases',
             },
           ],

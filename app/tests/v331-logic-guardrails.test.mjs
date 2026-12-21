@@ -1059,7 +1059,26 @@ test('v3.6.0 deep_insights normalization, reader_profile persistence, white-scre
   const prefsSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'readingPrefs.ts'), 'utf8');
   assert.match(prefsSrc, /return false;/, 'portrait adapt must default OFF');
   const metaSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'buildMeta.ts'), 'utf8');
-  assert.match(metaSrc, /version:\s*'3\.6\.0'/);
-  assert.match(metaSrc, /gitUpdates:\s*16/);
-  assert.match(metaSrc, /localIterations:\s*26/);
+  assert.match(metaSrc, /version:\s*'3\.6\.1'/);
+  assert.match(metaSrc, /gitUpdates:\s*17/);
+  assert.match(metaSrc, /localIterations:\s*27/);
+});
+
+test('v3.6.1 hardening, crash guard, keyframe safety, and bundle slimming invariants', () => {
+  const routesSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'server', 'routes', 'backup-repair-routes.mjs'), 'utf8');
+  assert.match(routesSrc, /timestamp_sec/, 'keyframe capture must accept timestamp_sec');
+  assert.match(routesSrc, /belongedToItem/, 'keyframe remove must verify frame belongs to item');
+  assert.match(routesSrc, /reextractInFlight/, 'keyframe reextract must guard against concurrent runs');
+  assert.match(routesSrc, /\\.\(mp4\|mov\|mkv\|webm\)/, 'keyframe remove must refuse to unlink video files');
+
+  const mainSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'electron', 'main.cjs'), 'utf8');
+  assert.match(mainSrc, /sandbox:\s*true/, 'mainWindow must enable Electron sandbox');
+  assert.match(mainSrc, /will-navigate/, 'mainWindow must enforce same-origin will-navigate guard');
+  assert.match(mainSrc, /backendRestartTimestamps/, 'backend must auto-respawn with rate limit on crash');
+  assert.match(mainSrc, /crTotal === totalKnownBytes/, 'updater Range resume must validate total length');
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '3.6.1');
+  assert.equal(pkg.build.compression, 'maximum');
+  assert.deepEqual(pkg.build.electronLanguages, ['zh-CN', 'en-US']);
 });

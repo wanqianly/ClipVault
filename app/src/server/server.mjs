@@ -65,7 +65,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.6.0';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.6.1';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');

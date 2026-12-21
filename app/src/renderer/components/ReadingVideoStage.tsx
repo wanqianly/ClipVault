@@ -392,7 +392,7 @@ export function ReadingVideoStage({
                 onClick={onTogglePlay}
                 className="relative z-10 w-full h-full object-contain cursor-pointer drop-shadow-[0_14px_34px_rgba(0,0,0,0.6)]"
               />
-              <div className="absolute top-3 inset-x-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+              <div className="absolute top-3 inset-x-3 z-30 flex items-center justify-between gap-2 pointer-events-none">
                 <div className="flex items-center gap-1.5 pointer-events-auto">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md">
                     <Film className="w-3 h-3 text-emerald-300" />

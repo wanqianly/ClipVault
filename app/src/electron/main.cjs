@@ -56,6 +56,7 @@ const PLATFORM_LOGIN_URLS = {
 let mainWindow = null;
 let tray = null;
 let serverProc = null;
+let backendRestartTimestamps = [];
 let sseReq = null;
 let sseReconnectTimer = null;
 let serverLogRing = [];
@@ -226,8 +227,24 @@ async function ensureBackendRunning() {
   };
   child.stdout?.on('data', (c) => drainChildLog('out', c));
   child.stderr?.on('data', (c) => drainChildLog('err', c));
-  child.on('exit', () => {
+  child.on('exit', (code, signal) => {
     if (serverProc === child) serverProc = null;
+    if (!isQuitting && (code !== 0 || signal)) {
+      const now = Date.now();
+      backendRestartTimestamps = backendRestartTimestamps.filter((t) => now - t < 60_000);
+      if (backendRestartTimestamps.length < 3) {
+        backendRestartTimestamps.push(now);
+        setTimeout(() => {
+          if (!isQuitting) {
+            void ensureBackendRunning().then((ok) => {
+              if (ok && !isQuitting) connectServerEvents();
+            });
+          }
+        }, 1200);
+      } else {
+        sendDesktopNotification('ClipVault 后台服务异常退出', '60 秒内已自动重启 3 次仍失败，请重启应用或检查端口占用。');
+      }
+    }
   });
 
   for (let i = 0; i < 40; i++) {
@@ -476,15 +493,33 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
-      shell.openExternal(url).catch(() => {});
-    }
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        shell.openExternal(u.href).catch(() => {});
+      }
+    } catch {}
     return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const u = new URL(targetUrl);
+      const base = new URL(BASE_URL);
+      if (u.origin !== base.origin) {
+        event.preventDefault();
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          shell.openExternal(u.href).catch(() => {});
+        }
+      }
+    } catch {
+      event.preventDefault();
+    }
   });
 
   // Crash & white-screen recovery guard (reload at most once every 15s to prevent reload loops)
@@ -1180,9 +1215,10 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
           const rawCr = res.headers?.['content-range'];
           const crVal = String(Array.isArray(rawCr) ? rawCr[0] : rawCr || '');
           const m = crVal.match(/bytes\s+(\d+)-\d+\/(\d+)/i);
-          if (m && Number(m[1]) === resumeOffset) {
+          const crTotal = m ? Number(m[2]) : 0;
+          if (m && Number(m[1]) === resumeOffset && (totalKnownBytes === 0 || crTotal === totalKnownBytes)) {
             effectiveOffset = resumeOffset;
-            expectedTotal = Number(m[2]);
+            expectedTotal = crTotal;
           } else {
             effectiveOffset = 0;
           }
@@ -1470,9 +1506,12 @@ ipcMain.handle('clipvault:install-downloaded-update', async (_event, opts = {}) 
 });
 
 ipcMain.handle('clipvault:open-external', (_event, url) => {
-  if (/^https?:\/\//i.test(String(url || ''))) {
-    return shell.openExternal(String(url));
-  }
+  try {
+    const u = new URL(String(url || '').trim());
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return shell.openExternal(u.href);
+    }
+  } catch {}
   return false;
 });
 

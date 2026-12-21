@@ -47,6 +47,7 @@ export function createBackupRepairRoutes({
   setLiveProgress,
 }) {
   let commentBackfillRunning = false;
+  const reextractInFlight = new Set();
 
   return async function handleBackupRepairRoutes(ctx) {
     const { req, res, method, pathname, urlObj, getStore, setStore, sendJson, readBody, streamRequestToFile, broadcast } = ctx;
@@ -219,7 +220,8 @@ export function createBackupRepairRoutes({
         return true;
       }
       const body = JSON.parse((await readBody(req)) || '{}');
-      const secs = Math.max(0, Number(body.seconds || 0));
+      const rawSec = body.seconds ?? body.timestamp_sec ?? 0;
+      const secs = Math.max(0, Number.isFinite(Number(rawSec)) ? Number(rawSec) : 0);
       const caption = String(body.caption || '').trim().slice(0, 60);
       const pyArgs = [
         '--video', videoAbs,
@@ -257,6 +259,10 @@ export function createBackupRepairRoutes({
     const kfReextractMatch = pathname.match(/^\/api\/items\/(\d+)\/keyframes\/reextract$/);
     if (method === 'POST' && kfReextractMatch) {
       const id = Number(kfReextractMatch[1]);
+      if (reextractInFlight.has(id)) {
+        sendJson(res, 409, { ok: false, error: '该视频正在智能重抽关键帧中，请稍候完成' });
+        return true;
+      }
       const item = store.getItemById(id);
       if (!item) {
         sendJson(res, 404, { ok: false, error: '视频条目不存在' });
@@ -282,6 +288,7 @@ export function createBackupRepairRoutes({
         '--media-root', MEDIA_DIR,
         '--mode', 'deep',
       ];
+      reextractInFlight.add(id);
       try {
         if (item.transcript && item.transcript.trim().length >= 20) {
           fs.writeFileSync(tmpTranscript, item.transcript, 'utf8');
@@ -313,6 +320,7 @@ export function createBackupRepairRoutes({
         sendJson(res, 200, { ok: true, item: updated, count: cleanFrames.length, elapsed_sec: pyRes.elapsed_sec || 0 });
         return true;
       } finally {
+        reextractInFlight.delete(id);
         try { if (fs.existsSync(tmpTranscript)) fs.unlinkSync(tmpTranscript); } catch {}
       }
     }
@@ -332,13 +340,33 @@ export function createBackupRepairRoutes({
         return true;
       }
       const prevFrames = Array.isArray(item.keyframes) ? item.keyframes : [];
+      const belongedToItem = prevFrames.some((kf) => kf.src === targetSrc);
+      if (!belongedToItem) {
+        sendJson(res, 404, { ok: false, error: '该关键帧不属于此视频' });
+        return true;
+      }
       const nextFrames = prevFrames.filter((kf) => kf.src !== targetSrc);
       const nextCover = item.cover_url === targetSrc ? (nextFrames[0]?.src || '') : item.cover_url;
       const updated = store.updateVideoMediaMeta(id, { keyframes: nextFrames, cover_url: nextCover });
       if (targetSrc.startsWith('/api/media/') && targetSrc !== nextCover) {
         const rel = targetSrc.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
         const abs = path.resolve(MEDIA_DIR, rel);
-        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        let sharedByOther = false;
+        if (store.db) {
+          try {
+            const refRow = store.db
+              .prepare('SELECT id FROM videos WHERE id != ? AND (cover_url = ? OR keyframes_json LIKE ?) LIMIT 1')
+              .get(id, targetSrc, `%${targetSrc}%`);
+            sharedByOther = Boolean(refRow);
+          } catch {}
+        }
+        if (
+          !sharedByOther &&
+          !/\.(mp4|mov|mkv|webm)$/i.test(abs) &&
+          isInsideDir(abs, MEDIA_DIR) &&
+          fs.existsSync(abs) &&
+          fs.statSync(abs).isFile()
+        ) {
           try { fs.unlinkSync(abs); } catch {}
         }
       }

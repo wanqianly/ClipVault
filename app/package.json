@@ -1,6 +1,6 @@
 {
   "name": "clipvault",
-  "version": "3.6.0",
+  "version": "3.6.1",
   "private": false,
   "description": "ClipVault — Cross-platform short-video bookmark curation & AI agent scheduled digest studio for Windows",
   "author": "ClipVault Contributors",
@@ -21,6 +21,8 @@
   "build": {
     "appId": "com.clipvault.desktop",
     "productName": "ClipVault",
+    "compression": "maximum",
+    "electronLanguages": ["zh-CN", "en-US"],
     "directories": {
       "buildResources": "build",
       "output": "release"
