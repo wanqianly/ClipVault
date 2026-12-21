@@ -24,6 +24,8 @@ import { createVaultBackup, listBackups, restoreVaultBackup } from './backup-man
 import { backfillMissingComments, scanRepairQueue } from './repair-engine.mjs';
 import { parseSha256SumsText } from './updater-utils.mjs';
 import { isAllowedLocalRequest } from './request-guard.mjs';
+import { runDoctorCheck } from './doctor.mjs';
+import { ALLOWED_ENV_ACTIONS, getInstallStatus, startInstallJob } from './env-installer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,7 +54,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.2.2';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.2.3';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -516,6 +518,9 @@ inboxTimer.unref?.();
 let watcher = null;
 try { watcher = fs.watch(INBOX_DIR, () => setTimeout(scanInbox, 350)); } catch {}
 
+let cachedDoctorReport = null;
+let cachedDoctorAt = 0;
+
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
   const pathname = urlObj.pathname;
@@ -555,6 +560,43 @@ const server = http.createServer(async (req, res) => {
         adapter_spec_path: path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md'),
         fts_enabled: Boolean(store.ftsEnabled),
       });
+    }
+
+    if (method === 'GET' && pathname === '/api/doctor') {
+      const refresh = urlObj.searchParams.get('refresh') === '1';
+      if (!refresh && cachedDoctorReport && Date.now() - cachedDoctorAt < 5000) {
+        return sendJson(res, 200, { ok: true, report: cachedDoctorReport });
+      }
+      const report = runDoctorCheck();
+      cachedDoctorReport = report;
+      cachedDoctorAt = Date.now();
+      return sendJson(res, 200, { ok: true, report });
+    }
+
+    if (method === 'GET' && pathname === '/api/doctor/install-status') {
+      return sendJson(res, 200, { ok: true, ...getInstallStatus() });
+    }
+
+    if (method === 'POST' && pathname === '/api/doctor/install') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const action = String(body.action || '').trim();
+      if (!ALLOWED_ENV_ACTIONS.includes(action)) {
+        return sendJson(res, 400, { ok: false, error: `不支持的安装动作: ${action}` });
+      }
+      const resJob = startInstallJob({
+        action,
+        appRoot: APP_ROOT,
+        useMirror: body.use_mirror !== false,
+        whisperModel: String(body.whisper_model || 'small'),
+        onUpdate: (st) => {
+          broadcast('doctor_install_updated', st);
+          if (!st.running) {
+            cachedDoctorReport = null;
+            cachedDoctorAt = 0;
+          }
+        },
+      });
+      return sendJson(res, resJob.status || (resJob.ok ? 200 : 400), resJob);
     }
 
     if (method === 'GET' && pathname === '/api/sync/live-status') {

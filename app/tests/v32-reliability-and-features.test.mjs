@@ -11,6 +11,7 @@ import { DEMO_VIDEO_KEY } from '../src/server/demo-showcase.mjs';
 import { createVaultBackup, restoreVaultBackup } from '../src/server/backup-manager.mjs';
 import { buildDownloadCandidates, isAllowedReleaseUrl, parseSha256SumsText, verifyDownloadedBinary } from '../src/server/updater-utils.mjs';
 import { isAllowedLocalRequest } from '../src/server/request-guard.mjs';
+import { scanRepairQueue } from '../src/server/repair-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -292,6 +293,46 @@ describe('v3.2 Reliability, FTS5 Search, Bulk Ops, Backup Privacy & Updater Secu
     assert.equal(isAllowedLocalRequest({ method: 'GET', headers: { host: 'evil.example.com:4688' } }).ok, false);
   });
 
+  it('aligns platform_accounts schedules with config and skips recently checked 0-comment items', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-v323-'));
+    let store = null;
+    try {
+      store = createDatabase(path.join(tmpDir, 'clipvault.db'), path.join(tmpDir, 'clipvault.config.json'));
+      store.saveConfig({ platforms: ['douyin'], schedule: { enabled: true, time: '22:30' } });
+      const accounts = store.getPlatforms();
+      const dy = accounts.find((a) => a.platform === 'douyin');
+      const ch = accounts.find((a) => a.platform === 'channels');
+      assert.equal(dy.schedule_enabled, true);
+      assert.equal(dy.schedule_cron, '30 22 * * *');
+      if (ch) assert.equal(ch.schedule_enabled, false);
+
+      const imported = store.importItems(
+        [
+          {
+            video_key: 'douyin:999000111222',
+            platform: 'douyin',
+            video_id: '999000111222',
+            title: 'Zero comment video',
+            url: 'https://www.douyin.com/video/999000111222',
+          },
+        ],
+        'agent',
+        'test'
+      );
+      const vidId = imported.touched_ids[0];
+      const before = scanRepairQueue(store, path.join(tmpDir, 'media'), { probeMp4: false });
+      assert.equal(before.counts.missing_comments, 1);
+
+      store.markCommentsChecked(vidId);
+      const after = scanRepairQueue(store, path.join(tmpDir, 'media'), { probeMp4: false });
+      assert.equal(after.counts.missing_comments, 0);
+      assert.equal(after.counts.checked_empty_skipped, 1);
+    } finally {
+      try { store?.close(); } catch {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('doctor.mjs reports yt-dlp and ffprobe status cleanly in JSON mode', () => {
     const out = execFileSync(process.execPath, [path.join(APP_ROOT, 'src', 'server', 'doctor.mjs'), '--json'], {
       encoding: 'utf8',
@@ -425,5 +466,21 @@ describe('v3.2 HTTP Endpoints: Batch Ops, Channels Inbox Drop, Repair Summary & 
       body: JSON.stringify({ ids: [1], action: 'status', status: 'done' }),
     });
     assert.equal(csrfRes.status, 403);
+
+    // 8. Env doctor API & install action allowlist guard
+    const docRes = await (await fetch(`${BASE}/api/doctor`)).json();
+    assert.equal(docRes.ok, true);
+    assert.ok(docRes.report && 'whisper_models' in docRes.report && 'winget_available' in docRes.report);
+
+    const stRes = await (await fetch(`${BASE}/api/doctor/install-status`)).json();
+    assert.equal(stRes.ok, true);
+    assert.equal(stRes.running, false);
+
+    const badInstall = await fetch(`${BASE}/api/doctor/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'rm_rf_evil' }),
+    });
+    assert.equal(badInstall.status, 400);
   });
 });

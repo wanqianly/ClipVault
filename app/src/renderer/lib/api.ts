@@ -567,10 +567,50 @@ export interface RepairSummary {
     missing_video: number;
     weak_keyframes: number;
     missing_comments: number;
+    checked_empty_skipped?: number;
   };
   missing_comments_sample?: Array<{ id: number; platform: string; title: string; author: string }>;
   missing_video_sample?: Array<{ id: number; platform: string; title: string; duration: string }>;
   l1_degraded_sample?: Array<{ id: number; platform: string; title: string; reason: string }>;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  youtube_ready: boolean;
+  winget_available?: boolean;
+  whisper_models?: { cached: boolean; models: string[]; cache_dir: string };
+  ffmpeg: { ok: boolean; path: string; version: string };
+  ffprobe: { ok: boolean; path: string; version: string };
+  yt_dlp: { ok: boolean; via: string; bin: string; version: string };
+  python: {
+    ok: boolean;
+    bin: string;
+    version: string;
+    modules: Record<string, boolean>;
+    cuda: boolean;
+    playwright_chromium: boolean;
+  };
+  browser: { ok: boolean; via: string };
+  missing_pip_packages: string[];
+  suggested_fix: string;
+}
+
+export type EnvInstallAction = 'pip_deps' | 'whisper_model' | 'playwright_browser' | 'ffmpeg_winget';
+
+export interface EnvInstallStatus {
+  running: boolean;
+  action: string;
+  label: string;
+  use_mirror: boolean;
+  whisper_model?: string;
+  job_ok: boolean | null;
+  exit_code: number | null;
+  progress_pct: number | null;
+  started_at: string;
+  finished_at: string;
+  summary: string;
+  logs: string[];
+  error?: string;
 }
 
 export interface SyncLiveStatus {
@@ -1052,6 +1092,15 @@ export const api = {
       }
     ),
   getSyncLiveStatus: () => reqJson<SyncLiveStatus>('/api/sync/live-status'),
+  getDoctorReport: (refresh = false) =>
+    reqJson<{ ok: boolean; report: DoctorReport }>(`/api/doctor${refresh ? '?refresh=1' : ''}`),
+  getEnvInstallStatus: () => reqJson<{ ok: boolean } & EnvInstallStatus>('/api/doctor/install-status'),
+  startEnvInstall: (payload: { action: EnvInstallAction; use_mirror?: boolean; whisper_model?: string }) =>
+    reqJson<{ ok: boolean } & EnvInstallStatus>('/api/doctor/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   getRepairSummary: (probe = false) => reqJson<RepairSummary>(`/api/repair/summary${probe ? '?probe=1' : ''}`),
   backfillComments: (payload?: { ids?: number[]; platform?: string; limit?: number }) =>
     reqJson<{

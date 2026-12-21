@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { motion } from 'motion/react';
-import { CalendarClock, ShieldCheck } from 'lucide-react';
+import { CalendarClock, ShieldCheck, Zap } from 'lucide-react';
 import type { AppConfig, FilterState, VaultStats } from '@/lib/api';
 import { cn, PLATFORM_META } from '@/lib/utils';
 
@@ -11,6 +11,7 @@ interface HeroDigestProps {
   showHeatmap: boolean;
   onUpdateFilters: (patch: Partial<FilterState>) => void;
   onOpenHub: (tab: 'strategy' | 'reports' | 'agent') => void;
+  onOpenQuickDigest?: () => void;
 }
 
 export function HeroDigest({
@@ -20,6 +21,7 @@ export function HeroDigest({
   showHeatmap,
   onUpdateFilters,
   onOpenHub,
+  onOpenQuickDigest,
 }: HeroDigestProps) {
   const c = stats?.counts ?? { all: 0, inbox: 0, todo: 0, done: 0, trash: 0, starred: 0, high_rating: 0, demo: 0 };
   const lv = stats?.levels ?? { L4: 0, L3: 0, L2: 0, L1: 0, L0: 0 };
@@ -109,6 +111,17 @@ export function HeroDigest({
               >
                 <ShieldCheck className="w-3 h-3" />
                 <span>L4 全息 {lv.L4} · 战报</span>
+              </button>
+            )}
+            {c.inbox > 0 && onOpenQuickDigest && (
+              <button
+                type="button"
+                onClick={onOpenQuickDigest}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--cv-accent)]/12 text-[var(--cv-accent)] border border-[var(--cv-accent)]/30 hover:bg-[var(--cv-accent)] hover:text-white transition-colors cursor-pointer"
+                title="快速刷完一批待检阅视频"
+              >
+                <Zap className="w-3 h-3" />
+                <span>3 分钟速览</span>
               </button>
             )}
           </div>

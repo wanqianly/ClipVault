@@ -6,6 +6,7 @@
  * 前端是否已构建、统一数据目录、已安装平台适配器与登录态。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -152,12 +153,50 @@ function checkAdaptersAuth() {
   return { adapters: adapters.map((a) => ({ id: a.id, name: a.name, short: a.short || a.name, scopes: a.scopes || [] })), auth };
 }
 
-function main() {
+function findWhisperModelCache() {
+  const dirs = [
+    process.env.HF_HOME ? path.join(process.env.HF_HOME, 'hub') : '',
+    process.env.HF_HOME || '',
+    path.join(os.homedir(), '.cache', 'huggingface', 'hub'),
+    path.join(os.homedir(), '.cache', 'huggingface'),
+  ].filter(Boolean);
+  const uniqueDirs = [...new Set(dirs.map((d) => path.resolve(d)))];
+  const models = [];
+  let foundDir = uniqueDirs[0] || '';
+  for (const dir of uniqueDirs) {
+    if (!fs.existsSync(dir)) continue;
+    if (!foundDir) foundDir = dir;
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const m = entry.name.match(/^models--(?:Systran|guillaumekln)--faster-whisper-(.+)$/i);
+        if (!m) continue;
+        const snapDir = path.join(dir, entry.name, 'snapshots');
+        if (fs.existsSync(snapDir) && fs.readdirSync(snapDir).length > 0) {
+          models.push(m[1]);
+          foundDir = dir;
+        }
+      }
+    } catch {}
+  }
+  const uniqueModels = [...new Set(models)];
+  return { cached: uniqueModels.length > 0, models: uniqueModels, cache_dir: foundDir };
+}
+
+function checkWinget() {
+  const r = tryCmd('winget', ['--version']);
+  return { ok: r.ok, version: r.output };
+}
+
+export function runDoctorCheck() {
   const ffmpeg = findFfmpeg();
   const ffprobe = findFfprobe(ffmpeg.path);
   const python = checkPythonStack();
   const ytDlp = findYtDlp(python);
   const sysBrowser = findSystemBrowser();
+  const whisperModels = findWhisperModelCache();
+  const winget = checkWinget();
   const { adapters, auth } = checkAdaptersAuth();
 
   const browserReady = Boolean(python.playwright_chromium || sysBrowser.ok);
@@ -193,9 +232,12 @@ function main() {
     return fs.existsSync(a) ? a : path.resolve(APP_ROOT, repoRel);
   };
 
-  const report = {
+  return {
     ok: readyForPenetration,
     youtube_ready: youtubeReady,
+    whisper_models: whisperModels,
+    winget_available: winget.ok,
+    winget,
     app_root: APP_ROOT,
     data_dir: DATA_DIR,
     data_dir_resolved_via: RUNTIME.resolvedVia,
@@ -223,6 +265,11 @@ function main() {
     missing_pip_packages: missingPython,
     suggested_fix: fixes.join(' ; '),
   };
+}
+
+function main() {
+  const report = runDoctorCheck();
+  const { ffmpeg, ffprobe, yt_dlp: ytDlp, python, browser, installed_adapters: adapters, auth, youtube_ready: youtubeReady, ui_built: uiBuilt } = report;
 
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
@@ -233,7 +280,8 @@ function main() {
     console.log(`  FFmpeg    : ${ffmpeg.ok ? ffmpeg.path : 'MISSING'} | FFprobe: ${ffprobe.ok ? 'OK' : 'MISSING'}`);
     console.log(`  yt-dlp    : ${ytDlp.ok ? `${ytDlp.version} (${ytDlp.via})` : 'MISSING（如需 YouTube 请 pip install yt-dlp）'}`);
     console.log(`  Python    : ${python.ok ? `${python.version} (${python.bin})` : 'MISSING'} (CUDA: ${python.cuda ? 'YES' : 'CPU'})`);
-    console.log(`  Browser   : ${browserReady ? `OK (${browserVia})` : 'MISSING'}`);
+    console.log(`  Whisper   : ${report.whisper_models?.cached ? `已缓存 (${report.whisper_models.models.join(', ')})` : '尚未预下载'}`);
+    console.log(`  Browser   : ${browser.ok ? `OK (${browser.via})` : 'MISSING'}`);
     console.log(`  Media Libs: ${JSON.stringify(python.modules)}`);
     console.log(`  Adapters  : ${adapters.map((a) => `${a.name}(${a.id})`).join(', ') || 'NONE'}`);
     for (const [id, st] of Object.entries(auth)) {
@@ -243,4 +291,6 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase()) {
+  main();
+}

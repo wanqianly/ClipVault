@@ -35,6 +35,8 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
   const [repair, setRepair] = React.useState<RepairSummary | null>(null);
   const [loadingRepair, setLoadingRepair] = React.useState(false);
   const [backfilling, setBackfilling] = React.useState(false);
+  const [backfillLimit, setBackfillLimit] = React.useState<8 | 20 | 30>(8);
+  const [backfillLiveText, setBackfillLiveText] = React.useState('');
 
   const refreshAll = React.useCallback(async () => {
     setLoadingRepair(true);
@@ -111,17 +113,35 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
     }
   };
 
+  React.useEffect(() => {
+    if (!backfilling) {
+      setBackfillLiveText('');
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const live = await api.getSyncLiveStatus();
+        if (live.progress?.active && live.progress.stage) {
+          const title = live.progress.current_title ? ` · ${live.progress.current_title}` : '';
+          setBackfillLiveText(`${live.progress.stage}${title}`);
+        }
+      } catch {}
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [backfilling]);
+
   const handleBackfillComments = async () => {
     if (backfilling) return;
     setBackfilling(true);
+    setBackfillLiveText(`准备补齐最多 ${backfillLimit} 条缺失评论...`);
     try {
-      const res = await api.backfillComments({ limit: 8 });
+      const res = await api.backfillComments({ limit: backfillLimit });
       if (res.updated > 0) {
-        toast.success(`已成功补齐 ${res.updated} 条视频的热评数据（剩余缺失 ${res.remaining_missing} 条）`);
+        toast.success(`已成功补齐 ${res.updated} 条视频的热评数据（剩余待查 ${res.remaining_missing} 条）`);
       } else if (res.attempted === 0) {
-        toast.info('当前所有视频均已有评论，无需补齐');
+        toast.info('当前所有待查视频均已有评论或近期已核验');
       } else {
-        toast.info(`尝试了 ${res.attempted} 条，本次未拉到新评论（可能暂无公开热评或需刷新平台登录态）`);
+        toast.info(`尝试了 ${res.attempted} 条，本次未拉到新评论（已确认无公开评论的条目 7 天内不再重复扫描）`);
       }
       await refreshAll();
       onVaultRestored?.();
@@ -133,6 +153,7 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
   };
 
   const missCmt = repair?.counts.missing_comments ?? 0;
+  const skippedEmptyCmt = repair?.counts.checked_empty_skipped ?? 0;
   const missVid = repair?.counts.missing_video ?? 0;
   const l1Cnt = repair?.counts.l1_degraded ?? 0;
 
@@ -272,16 +293,29 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
               <RefreshCw className={`w-3.5 h-3.5 ${loadingRepair ? 'animate-spin' : ''}`} />
               <span>刷新检测</span>
             </Button>
-            <Button
-              size="sm"
-              variant="subtle"
-              disabled={backfilling || missCmt === 0}
-              onClick={() => void handleBackfillComments()}
-              data-backfill-comments-btn="true"
-            >
-              {backfilling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MessageSquarePlus className="w-3.5 h-3.5" />}
-              <span>{backfilling ? '正在补齐...' : `静默补齐 8 条评论`}</span>
-            </Button>
+            <div className="inline-flex items-center rounded-lg border border-[var(--cv-border)] bg-[var(--cv-surface)] overflow-hidden">
+              <select
+                value={backfillLimit}
+                onChange={(e) => setBackfillLimit(Number(e.target.value) as 8 | 20 | 30)}
+                disabled={backfilling}
+                className="h-7 px-2 bg-transparent text-[11px] text-[var(--cv-ink)] outline-none cursor-pointer"
+                title="选择单次静默补齐条数"
+              >
+                <option value={8}>8 条</option>
+                <option value={20}>20 条</option>
+                <option value={30}>30 条</option>
+              </select>
+              <button
+                type="button"
+                disabled={backfilling || missCmt === 0}
+                onClick={() => void handleBackfillComments()}
+                data-backfill-comments-btn="true"
+                className="h-7 px-2.5 text-[11.5px] font-medium border-l border-[var(--cv-border)] hover:bg-[var(--cv-inset)] text-[var(--cv-ink)] inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+              >
+                {backfilling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MessageSquarePlus className="w-3.5 h-3.5" />}
+                <span>{backfilling ? '正在补齐...' : `静默补齐评论`}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -302,8 +336,15 @@ export function VaultBackupAndRepairPanel({ onVaultRestored }: VaultBackupAndRep
             </div>
           </div>
         </div>
+        {backfilling && backfillLiveText && (
+          <div className="px-3 py-2 rounded-[9px] border border-sky-500/30 bg-sky-500/[0.06] text-[11.5px] text-[var(--cv-ink)] flex items-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500 shrink-0" />
+            <span className="truncate">{backfillLiveText}</span>
+          </div>
+        )}
         <p className="m-0 text-[11px] text-[var(--cv-ink-muted)]">
-          抖音支持「纯评论轻量补抓」（不重新下载大视频，约 2 秒/条）；如果遇到安全验证会自动诚实暂停。
+          抖音支持「纯评论轻量补抓」（不重新下载大视频，约 2 秒/条）；遇到安全验证会自动诚实暂停。
+          {skippedEmptyCmt > 0 && ` 另有 ${skippedEmptyCmt} 条已确认无公开评论，7 天内自动跳过不重复刷。`}
         </p>
       </section>
     </div>

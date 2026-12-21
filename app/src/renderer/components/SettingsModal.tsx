@@ -51,6 +51,7 @@ import { cn, copyToClipboard, type ThemeId, type VisualEffectsMode } from '@/lib
 import { Button } from './ui/button';
 import { VaultBackupAndRepairPanel } from './VaultBackupAndRepairPanel';
 import { AgentHelpPromptsCard } from './AgentHelpPromptsCard';
+import { EnvSetupWizardCard } from './EnvSetupWizardCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import type { ParticleRect } from './CinemaParticleField';
 
@@ -1349,6 +1350,9 @@ export function SettingsModal({
 
                     {/* Quick "Ask Your Agent" Help Card */}
                     <AgentHelpPromptsCard />
+
+                    {/* Visual Environment Doctor & One-Click Mirror Setup Wizard */}
+                    <EnvSetupWizardCard />
 
                     {/* 1-Click Copy 3.2 Agent Full Playbook Prompt */}
                     {integration?.agent_prompt && (

@@ -112,7 +112,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       connected INTEGER DEFAULT 0,
       account_label TEXT DEFAULT '',
       schedule_cron TEXT DEFAULT '0 23 * * *',
-      schedule_enabled INTEGER DEFAULT 1,
+      schedule_enabled INTEGER DEFAULT 0,
       last_sync_at TEXT DEFAULT '',
       last_sync_status TEXT DEFAULT 'idle',
       last_sync_message TEXT DEFAULT '',
@@ -248,6 +248,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     ['deconstruct_json', "TEXT DEFAULT '{}'"],
     ['benchmark_note', "TEXT DEFAULT ''"],
     ['benchmark_niche', "TEXT DEFAULT ''"],
+    ['comments_checked_at', "TEXT DEFAULT ''"],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);
@@ -269,7 +270,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   const nowInit = new Date().toISOString();
   const seedPlat = db.prepare(`
     INSERT OR IGNORE INTO platform_accounts (platform, display_name, connected, account_label, schedule_cron, schedule_enabled, updated_at)
-    VALUES (?, ?, 0, '', '0 23 * * *', 1, ?)
+    VALUES (?, ?, 0, '', '0 23 * * *', 0, ?)
   `);
   seedPlat.run('douyin', '抖音', nowInit);
   seedPlat.run('channels', '微信视频号', nowInit);
@@ -484,7 +485,33 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     db.prepare("INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('main_config', ?, ?)")
       .run(JSON.stringify(next), now);
     writeConfigMirror(next);
+    syncPlatformAccountsWithConfig(next);
     return next;
+  }
+
+  function syncPlatformAccountsWithConfig(cfg = null) {
+    try {
+      const c = cfg || getConfig();
+      const activeSet = new Set((Array.isArray(c.platforms) ? c.platforms : ['douyin']).map((p) => String(p || '').trim().toLowerCase()));
+      const schedEnabled = Boolean(c.schedule?.enabled);
+      const t = /^\d{2}:\d{2}$/.test(c.schedule?.time || '') ? c.schedule.time : '23:00';
+      const [hh, mm] = t.split(':').map((n) => Number(n) || 0);
+      const cronStr = `${Math.max(0, Math.min(59, mm))} ${Math.max(0, Math.min(23, hh))} * * *`;
+      const now = new Date().toISOString();
+      const ins = db.prepare(`
+        INSERT OR IGNORE INTO platform_accounts (platform, display_name, connected, account_label, schedule_cron, schedule_enabled, updated_at)
+        VALUES (?, ?, 0, '', ?, 0, ?)
+      `);
+      for (const p of activeSet) {
+        if (/^[a-z0-9_-]{2,24}$/.test(p)) ins.run(p, p, cronStr, now);
+      }
+      const rows = db.prepare('SELECT platform FROM platform_accounts').all();
+      const upd = db.prepare('UPDATE platform_accounts SET schedule_enabled = ?, schedule_cron = ?, updated_at = ? WHERE platform = ?');
+      for (const r of rows) {
+        const shouldEnable = schedEnabled && activeSet.has(String(r.platform || '').toLowerCase()) ? 1 : 0;
+        upd.run(shouldEnable, cronStr, now, r.platform);
+      }
+    } catch {}
   }
 
   // Auto-clean obsolete legacy demo records (e.g. v2.0 demo pointing to deleted clipvault_demo_2.0.mp4)
@@ -555,6 +582,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       plain_explainer: row.plain_explainer || '',
       comment_highlights: row.comment_highlights || '',
       comments: safeJsonParse(row.comments_json, []),
+      comments_checked_at: row.comments_checked_at || '',
       creator_zone: row.workspace_scope === 'benchmark' ? false : Boolean(row.creator_zone),
       workspace_scope: row.workspace_scope === 'benchmark' ? 'benchmark' : 'vault',
       deconstruct_status: row.deconstruct_status || 'none',
@@ -1282,9 +1310,17 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       }));
     const now = new Date().toISOString();
     const nextCnt = Math.max(Number(existing.comment_count || 0), Number(commentCount || 0), clean.length);
-    db.prepare('UPDATE videos SET comments_json = ?, comment_count = ?, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify(clean), nextCnt, now, Number(id));
+    db.prepare('UPDATE videos SET comments_json = ?, comment_count = ?, comments_checked_at = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(clean), nextCnt, now, now, Number(id));
     syncFtsVideoById(Number(id));
+    return getItemById(id);
+  }
+
+  function markCommentsChecked(id) {
+    const existing = getItemById(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    db.prepare('UPDATE videos SET comments_checked_at = ?, updated_at = ? WHERE id = ?').run(now, now, Number(id));
     return getItemById(id);
   }
 
@@ -1495,7 +1531,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const now = new Date().toISOString();
     db.prepare(`
       INSERT OR IGNORE INTO platform_accounts (platform, display_name, connected, account_label, schedule_cron, schedule_enabled, updated_at)
-      VALUES (?, ?, 0, '', '0 23 * * *', 1, ?)
+      VALUES (?, ?, 0, '', '0 23 * * *', 0, ?)
     `).run(id, patch.display_name || id, now);
     const cur = db.prepare('SELECT * FROM platform_accounts WHERE platform = ?').get(id);
     const next = {
@@ -2550,7 +2586,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     return { deleted: deletedVideos };
   }
 
-  // Ensure style_memory.json & catalog_index.md exist on boot
+  // Ensure style_memory.json, catalog_index.md & platform schedule alignment on boot
+  syncPlatformAccountsWithConfig(getConfig());
   getStyleMemory();
   if (!fs.existsSync(catalogIndexPath)) syncCatalogIndex();
 
@@ -2585,6 +2622,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     setLocalVideoPath,
     updateVideoMediaMeta,
     updateVideoComments,
+    markCommentsChecked,
+    syncPlatformAccountsWithConfig,
     batchUpdateItems,
     deleteItem,
     ftsEnabled: fts.enabled,

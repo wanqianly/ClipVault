@@ -94,6 +94,9 @@ const UpdatePromptDialog = React.lazy(() =>
 const OnboardingGuide = React.lazy(() =>
   import('./components/OnboardingGuide').then((m) => ({ default: m.OnboardingGuide }))
 );
+const QuickDigestModal = React.lazy(() =>
+  import('./components/QuickDigestModal').then((m) => ({ default: m.QuickDigestModal }))
+);
 
 function useStickyMounted(active: boolean) {
   const [mounted, setMounted] = React.useState(active);
@@ -199,6 +202,18 @@ export default function App() {
   const [updatePreviewOpen, setUpdatePreviewOpen] = React.useState(false);
   const [feedbackStatus, setFeedbackStatus] = React.useState<FeedbackStatus | null>(null);
   const [starDialogOpen, setStarDialogOpen] = React.useState(false);
+  const [quickDigestOpen, setQuickDigestOpen] = React.useState(false);
+  const [quickDigestItems, setQuickDigestItems] = React.useState<VideoItem[]>([]);
+
+  const handleOpenQuickDigest = React.useCallback(async () => {
+    const localInbox = items.filter((it) => !it.is_demo && it.status === 'inbox');
+    setQuickDigestItems(localInbox);
+    setQuickDigestOpen(true);
+    try {
+      const fresh = await api.listItems({ ...DEFAULT_FILTERS, status: 'inbox' });
+      setQuickDigestItems(fresh.items.filter((it) => !it.is_demo && it.status === 'inbox'));
+    } catch {}
+  }, [items]);
 
   // Foreground Viewing Focus (选片口味 / 先收起，默认重启自动回归原样，可切换记住设置)
   const [viewingFocus, setViewingFocus] = React.useState<ViewingFocusState>(() => loadBrowserViewingFocus());
@@ -1126,6 +1141,7 @@ export default function App() {
   const starMounted = useStickyMounted(starDialogOpen);
   const updateMounted = useStickyMounted(updateDialogOpen);
   const tourMounted = useStickyMounted(tourPhase !== 'closed');
+  const quickDigestMounted = useStickyMounted(quickDigestOpen);
   const particleMounted = useStickyMounted(fxMode === 'particle' || settingsOpen);
 
   return (
@@ -1268,6 +1284,7 @@ export default function App() {
               showHeatmap={showHeatmap}
               onUpdateFilters={updateFilters}
               onOpenHub={openHubTab}
+              onOpenQuickDigest={() => void handleOpenQuickDigest()}
             />
 
             {/* Filter Ribbon with Motion Sliding Pills (Crisp 2-Row Layout) */}
@@ -2163,6 +2180,29 @@ export default function App() {
             onOpenChange={setStarDialogOpen}
             feedback={feedbackStatus}
             onFeedbackUpdated={setFeedbackStatus}
+          />
+        </React.Suspense>
+      )}
+
+      {/* 3-Minute Quick Digest Inbox Triage Modal */}
+      {quickDigestMounted && (
+        <React.Suspense fallback={null}>
+          <QuickDigestModal
+            open={quickDigestOpen}
+            onOpenChange={setQuickDigestOpen}
+            inboxItems={quickDigestItems}
+            onPatch={async (id, patch) => {
+              await handlePatchItem(id, patch);
+              if (patch.status && patch.status !== 'inbox') {
+                setQuickDigestItems((prev) => prev.filter((it) => it.id !== id));
+              }
+            }}
+            onOpenCinema={(it, seekSec) => {
+              setQuickDigestOpen(false);
+              setDrawerFallbackItem(it);
+              setActiveSeekSec(seekSec ?? null);
+              setSelectedId(it.id);
+            }}
           />
         </React.Suspense>
       )}

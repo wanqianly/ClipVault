@@ -50,6 +50,9 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
   const missingVideo = [];
   const weakKeyframes = [];
   const missingComments = [];
+  let checkedEmptySkipped = 0;
+  const sevenDaysMs = 7 * 86400 * 1000;
+  const nowMs = Date.now();
 
   for (const it of all) {
     const isNote = /图文轮播|长图文|文章|图文笔记/.test(it.penetration_note || '');
@@ -69,14 +72,19 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
     }
 
     if (cmtCount === 0 && it.url && it.platform !== 'channels') {
-      missingComments.push({
-        id: it.id,
-        video_key: it.video_key,
-        platform: it.platform,
-        title: it.title,
-        url: it.url,
-        author: it.author,
-      });
+      const checkedMs = it.comments_checked_at ? Date.parse(it.comments_checked_at) : NaN;
+      if (!opts.includeChecked && Number.isFinite(checkedMs) && nowMs - checkedMs < sevenDaysMs) {
+        checkedEmptySkipped += 1;
+      } else {
+        missingComments.push({
+          id: it.id,
+          video_key: it.video_key,
+          platform: it.platform,
+          title: it.title,
+          url: it.url,
+          author: it.author,
+        });
+      }
     }
 
     if (!isNote && it.url) {
@@ -138,6 +146,7 @@ export function scanRepairQueue(store, mediaDir, opts = {}) {
       missing_video: missingVideo.length,
       weak_keyframes: weakKeyframes.length,
       missing_comments: missingComments.length,
+      checked_empty_skipped: checkedEmptySkipped,
     },
   };
 }
@@ -244,8 +253,9 @@ export async function backfillMissingComments({
         updatedCount += 1;
         results.push({ id: t.id, title: t.title, ok: true, comments_added: comments.length });
       } else if (res.ok) {
+        store.markCommentsChecked?.(fullItem.id);
         emptyCount += 1;
-        results.push({ id: t.id, title: t.title, ok: true, comments_added: 0, note: '原视频暂无公开高赞评论' });
+        results.push({ id: t.id, title: t.title, ok: true, comments_added: 0, note: '原视频暂无公开高赞评论（7 天内不再重复扫描）' });
       } else {
         failedCount += 1;
         results.push({ id: t.id, title: t.title, ok: false, reason: res.reason || res.error || '补抓评论失败' });
@@ -267,7 +277,7 @@ export async function backfillMissingComments({
     updated: updatedCount,
     empty: emptyCount,
     failed: failedCount,
-    remaining_missing: Math.max(0, scan.counts.missing_comments - updatedCount),
+    remaining_missing: Math.max(0, scan.counts.missing_comments - updatedCount - emptyCount),
     results,
   };
 }

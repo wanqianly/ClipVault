@@ -89,7 +89,7 @@ export function createVaultBackup({
   dataDir,
   dbPath,
   db = null,
-  appVersion = '3.2.2',
+  appVersion = '3.2.3',
   includeMedia = false,
   prefix = 'clipvault_backup',
 }) {
@@ -201,7 +201,7 @@ export function restoreVaultBackup({
   dataDir,
   dbPath,
   db = null,
-  appVersion = '3.2.2',
+  appVersion = '3.2.3',
   onBeforeReplace = () => {},
   onAfterReplace = () => {},
 }) {
