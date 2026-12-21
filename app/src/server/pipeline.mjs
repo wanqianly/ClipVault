@@ -362,7 +362,7 @@ async function cmdPlan(args) {
 
   const platforms = args.platform
     ? String(args.platform).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
-    : config.platforms;
+    : Array.isArray(config.platforms) ? config.platforms : ['douyin'];
   const cliScopeOverride = args.scopes
     ? String(args.scopes).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
     : null;
@@ -374,8 +374,13 @@ async function cmdPlan(args) {
       if (tok.includes(':')) {
         const [pk, sv] = tok.split(':');
         const pName = String(pk || '').trim().toLowerCase();
-        const sVals = String(sv || '').split('+').map((x) => x.trim().toLowerCase()).filter((x) => x === 'favorite' || x === 'like');
-        if (pName && sVals.length > 0) perPlatArg[pName] = sVals;
+        const rawSv = String(sv || '').trim().toLowerCase();
+        if (pName && (rawSv === 'off' || rawSv === 'none' || rawSv === 'disabled' || rawSv === '')) {
+          perPlatArg[pName] = [];
+        } else {
+          const sVals = rawSv.split('+').map((x) => x.trim().toLowerCase()).filter((x) => x === 'favorite' || x === 'like');
+          if (pName && sVals.length > 0) perPlatArg[pName] = sVals;
+        }
       } else if (tok === 'favorite' || tok === 'like') {
         flatScopes.push(tok);
       }
@@ -390,7 +395,7 @@ async function cmdPlan(args) {
     }
   }
   const unionScopes = ['favorite', 'like'].filter((s) => platforms.some((p) => (effectivePlatformScopes[p] || []).includes(s)));
-  const scopes = unionScopes.length > 0 ? unionScopes : ['favorite'];
+  const scopes = unionScopes;
   const topN = Math.max(1, Math.min(100, Number(args['top-n'] || config.initial_top_n) || 15));
   const maxItems = Math.max(20, Math.min(2000, Number(args['max-items']) || 500));
   const maxScrolls = Math.max(10, Math.min(80, Number(args['max-scrolls']) || 35));
@@ -413,15 +418,24 @@ async function cmdPlan(args) {
   const incompleteScopesAll = [];
   const truncatedScopesAll = [];
   const scopeWarnings = [];
+  const skippedPausedPlatforms = [];
 
   if (args['catalog-file']) {
     const raw = JSON.parse(fs.readFileSync(path.resolve(String(args['catalog-file'])), 'utf8'));
     const list = Array.isArray(raw) ? raw : Array.isArray(raw.items) ? raw.items : [];
-    rawEntries.push(...list);
+    const activePlatSet = new Set(platforms.filter((p) => (effectivePlatformScopes[p] || []).length > 0));
+    rawEntries.push(...list.filter((it) => {
+      const p = String(it?.platform || 'douyin').trim().toLowerCase();
+      return activePlatSet.has(p);
+    }));
   } else {
     for (const p of platforms) {
       const authFile = path.join(AUTH_DIR, `${p}_cookies.json`);
-      const pScopes = effectivePlatformScopes[p] || ['favorite'];
+      const pScopes = effectivePlatformScopes[p] || [];
+      if (pScopes.length === 0) {
+        skippedPausedPlatforms.push(p);
+        continue;
+      }
       const res = await runAdapter(
         p,
         ['--action', 'catalog', '--auth-file', authFile, '--scopes', pScopes.join(','), '--max-items', String(maxItems), '--max-scrolls', String(maxScrolls)],
@@ -1028,6 +1042,7 @@ async function cmdPlan(args) {
     platforms,
     scopes,
     platform_scopes: effectivePlatformScopes,
+    paused_platforms: skippedPausedPlatforms,
     scope_confirmed: scopeConfirmed,
     cold_start_scopes: scopeClass.coldStartScopeKeys,
     incremental_scopes: scopeClass.incrementalScopeKeys,
@@ -1078,6 +1093,7 @@ async function cmdPlan(args) {
         mode: plan.mode,
         configured_scopes: scopes,
         platform_scopes: effectivePlatformScopes,
+        paused_platforms: plan.paused_platforms,
         scope_confirmed: scopeConfirmed,
         cold_start_scopes: plan.cold_start_scopes,
         incremental_scopes: plan.incremental_scopes,
@@ -1861,6 +1877,7 @@ async function cmdCommit(args) {
       resources: s.resources || [],
       pitfalls: s.pitfalls || '',
       plain_explainer: s.plain_explainer || '',
+      deep_insights: s.deep_insights || null,
       comment_highlights: s.comment_highlights || '',
       comments: Array.isArray(pack?.top_comments) && pack.top_comments.length > 0 ? pack.top_comments : (s.comments || []),
       extra_notes: s.extra_notes || '',

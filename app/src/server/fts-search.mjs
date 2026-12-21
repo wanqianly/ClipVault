@@ -208,7 +208,25 @@ export function initFtsEngine(db) {
       const frames = safeParseArr(row.keyframes_json)
         .map((k) => (typeof k === 'object' && k ? k.caption || '' : ''))
         .join(' ');
-      const body = [row.plain_explainer || '', row.pitfalls || '', row.extra_notes || '', row.user_notes || '', frames].join(' ');
+      const deepRaw = (() => {
+        try {
+          const d = JSON.parse(row.deep_insights_json || '{}');
+          if (!d || typeof d !== 'object') return '';
+          const parts = [
+            d.core_mechanism || '',
+            d.personalized_angle || '',
+            ...(Array.isArray(d.mental_models) ? d.mental_models : []),
+            ...(Array.isArray(d.counterpoints) ? d.counterpoints : []),
+            ...(Array.isArray(d.action_scenarios) ? d.action_scenarios : []),
+            ...(Array.isArray(d.breadth_links) ? d.breadth_links : []),
+            ...(Array.isArray(d.concepts) ? d.concepts.map((c) => `${c?.term || ''} ${c?.plain || ''}`) : []),
+          ];
+          return parts.filter(Boolean).join(' ');
+        } catch {
+          return '';
+        }
+      })();
+      const body = [row.plain_explainer || '', deepRaw, row.pitfalls || '', row.extra_notes || '', row.user_notes || '', frames].join(' ');
       const cmtAll = [row.comment_highlights || '', comments].join(' ');
       db.prepare('DELETE FROM videos_fts WHERE video_id = ?').run(vid);
       db.prepare(`

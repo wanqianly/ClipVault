@@ -18,7 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { VideoItem } from '@/lib/api';
+import type { ReaderProfile, VideoItem } from '@/lib/api';
 import {
   cn,
   copyToClipboard,
@@ -34,6 +34,7 @@ import {
 } from '@/lib/reading-helpers';
 import { Button } from './ui/button';
 import { CardEditDeck, type CardEditFormState, type EditSectionId } from './CardEditDeck';
+import { ReadingDeepInsightsPanel } from './ReadingDeepInsightsPanel';
 
 type StudioTabId = 'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript';
 
@@ -92,6 +93,8 @@ interface ReadingCompanionDeckProps {
   autoFollow: boolean;
   onToggleAutoFollow: () => void;
   onRequestDelete: () => void;
+  readerProfile?: ReaderProfile | null;
+  onOpenPersonalization?: () => void;
 }
 
 export function ReadingCompanionDeck({
@@ -149,6 +152,8 @@ export function ReadingCompanionDeck({
   autoFollow,
   onToggleAutoFollow,
   onRequestDelete,
+  readerProfile,
+  onOpenPersonalization,
 }: ReadingCompanionDeckProps) {
   return (
     <motion.aside
@@ -329,7 +334,7 @@ export function ReadingCompanionDeck({
               {[
                 ...(isBenchmark ? [{ id: 'deconstruct', label: '✦ 拆解', count: 0 }] : []),
                 { id: 'highlights', label: '重点讲解', count: parsedChapters.length },
-                { id: 'explainer', label: '通俗解读', count: 0 },
+                { id: 'explainer', label: '深度精读', count: 0 },
                 { id: 'comments', label: '评论热评', count: commentsCount },
                 { id: 'transcript', label: '同步逐字稿', count: 0 },
               ].map((tb) => {
@@ -612,7 +617,7 @@ export function ReadingCompanionDeck({
                   </section>
                 ) : (
                   <div className="p-4 rounded-[12px] border border-dashed border-[var(--cv-border)] text-[12.5px] text-[var(--cv-ink-muted)] text-center">
-                    暂未拆分重点讲解，可切换到「通俗解读」或「同步逐字稿」查看完整信息。
+                    暂未拆分重点讲解，可切换到「深度精读」或「同步逐字稿」查看完整信息。
                   </div>
                 )}
 
@@ -706,80 +711,14 @@ export function ReadingCompanionDeck({
             )}
 
             {activeTab === 'explainer' && (
-              <>
-                {item.plain_explainer ? (
-                  <section className="rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/70 p-4 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--cv-accent)]">
-                        <BookOpenText className="w-4 h-4" />
-                        <span>Agent 通俗解读与背景补充</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onOpenEditMode(item, 'notes')}
-                        className="inline-flex items-center gap-1 text-[11px] text-[var(--cv-accent)] hover:underline cursor-pointer"
-                      >
-                        <Pencil className="w-2.5 h-2.5" />
-                        <span>编辑解读</span>
-                      </button>
-                    </div>
-                    <p className="m-0 text-[13.5px] leading-[1.75] text-[var(--cv-ink)] whitespace-pre-wrap">
-                      {item.plain_explainer}
-                    </p>
-                  </section>
-                ) : (
-                  <div className="p-5 rounded-[12px] border border-dashed border-[var(--cv-border)] text-center text-[12.5px] text-[var(--cv-ink-muted)]">
-                    该条目暂无通俗解读，可点右上角「编辑」补充，或在 Agent 对话框里让它结合你的背景帮你拆解。
-                  </div>
-                )}
-
-                {item.extra_notes && (
-                  <section className="rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-surface)] p-3.5 space-y-1">
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--cv-ink-muted)]">
-                      补充备注
-                    </div>
-                    <p className="m-0 text-[12.5px] leading-relaxed text-[var(--cv-ink-2)] whitespace-pre-wrap">
-                      {item.extra_notes}
-                    </p>
-                  </section>
-                )}
-
-                <section className="rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/55 p-3.5 text-[12px] text-[var(--cv-ink-2)] space-y-1">
-                  <div className="font-semibold text-[var(--cv-ink)]">
-                    穿透证据：{pMeta.code} {pMeta.label}（价值分 {item.value_score || 0}）
-                  </div>
-                  <div>{item.penetration_note || pMeta.desc}</div>
-                </section>
-
-                {item.related && item.related.length > 0 && (
-                  <section className="space-y-2">
-                    <div className="text-[11px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
-                      库内关联视频（一点直跳）
-                    </div>
-                    <div className="space-y-1.5">
-                      {item.related.map((rel) => (
-                        <button
-                          key={rel.id}
-                          type="button"
-                          onClick={() => onJumpRelated(rel.id)}
-                          className="w-full text-left p-3 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/60 hover:border-[var(--cv-accent)] flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-semibold text-[var(--cv-ink)] truncate">
-                              {rel.title}
-                            </div>
-                            <div className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                              @{rel.author || '未知'} · {PLATFORM_META[rel.platform]?.short || '抖音'}
-                              {rel.rating > 0 ? ` · ★${rel.rating}.0` : ''}
-                            </div>
-                          </div>
-                          <span className="text-[11.5px] font-semibold text-[var(--cv-accent)] shrink-0">查看 →</span>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                )}
-              </>
+              <ReadingDeepInsightsPanel
+                item={item}
+                pMeta={pMeta}
+                readerProfile={readerProfile}
+                onEditNotes={() => onOpenEditMode(item, 'notes')}
+                onJumpRelated={onJumpRelated}
+                onOpenPersonalization={onOpenPersonalization}
+              />
             )}
 
             {activeTab === 'comments' && (

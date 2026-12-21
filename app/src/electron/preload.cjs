@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('clipvaultDesktop', {
   captureRect: (rect) => ipcRenderer.invoke('clipvault:capture-rect', rect),
   downloadUpdate: (opts) => ipcRenderer.invoke('clipvault:download-update', opts),
   cancelUpdateDownload: () => ipcRenderer.invoke('clipvault:cancel-update-download'),
+  switchUpdateRoute: () => ipcRenderer.invoke('clipvault:switch-update-route'),
   installDownloadedUpdate: (opts) => ipcRenderer.invoke('clipvault:install-downloaded-update', opts),
   onUpdateDownloadProgress: (cb) => {
     if (typeof cb !== 'function') return () => {};

@@ -30,11 +30,18 @@ export interface CardEditFormState {
   pitfalls: string;
   comment_highlights: string;
   plain_explainer: string;
+  core_mechanism: string;
+  mental_models_text: string;
+  counterpoints_text: string;
+  action_scenarios_text: string;
+  breadth_links_text: string;
+  follow_up_questions_text: string;
   resources: string[];
   transcript: string;
 }
 
 export function buildInitialEditForm(item: VideoItem): CardEditFormState {
+  const di = item.deep_insights;
   return {
     title: item.title || '',
     tldr: item.tldr || '',
@@ -46,6 +53,12 @@ export function buildInitialEditForm(item: VideoItem): CardEditFormState {
     pitfalls: item.pitfalls || '',
     comment_highlights: item.comment_highlights || '',
     plain_explainer: item.plain_explainer || '',
+    core_mechanism: di?.core_mechanism || '',
+    mental_models_text: Array.isArray(di?.mental_models) ? di.mental_models.join('\n') : '',
+    counterpoints_text: Array.isArray(di?.counterpoints) ? di.counterpoints.join('\n') : '',
+    action_scenarios_text: Array.isArray(di?.action_scenarios) ? di.action_scenarios.join('\n') : '',
+    breadth_links_text: Array.isArray(di?.breadth_links) ? di.breadth_links.join('\n') : '',
+    follow_up_questions_text: Array.isArray(di?.follow_up_questions) ? di.follow_up_questions.join('\n') : '',
     resources: Array.isArray(item.resources) ? [...item.resources] : [],
     transcript: item.transcript || '',
   };
@@ -64,7 +77,13 @@ export function computeEditDirtySections(a: CardEditFormState, b: CardEditFormSt
     notes:
       a.pitfalls.trim() !== b.pitfalls.trim() ||
       a.comment_highlights.trim() !== b.comment_highlights.trim() ||
-      a.plain_explainer.trim() !== b.plain_explainer.trim(),
+      a.plain_explainer.trim() !== b.plain_explainer.trim() ||
+      a.core_mechanism.trim() !== b.core_mechanism.trim() ||
+      a.mental_models_text.trim() !== b.mental_models_text.trim() ||
+      a.counterpoints_text.trim() !== b.counterpoints_text.trim() ||
+      a.action_scenarios_text.trim() !== b.action_scenarios_text.trim() ||
+      a.breadth_links_text.trim() !== b.breadth_links_text.trim() ||
+      a.follow_up_questions_text.trim() !== b.follow_up_questions_text.trim(),
     transcript: !eqArr(a.resources, b.resources) || a.transcript.trim() !== b.transcript.trim(),
   };
 }
@@ -545,6 +564,87 @@ export function CardEditDeck({
                 className={cn(inputCls, 'cv-autosize text-[12.5px] leading-relaxed')}
               />
             </div>
+
+            <details className="rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-surface)] overflow-hidden">
+              <summary className="px-3.5 py-2.5 text-[12px] font-bold text-[var(--cv-accent)] cursor-pointer select-none">
+                深度精读结构化字段（可选 · 展开编辑底层机制/模型/反方/场景）
+              </summary>
+              <div className="px-3.5 pb-3.5 pt-2 space-y-2.5 border-t border-[var(--cv-border)]">
+                <div className="space-y-1">
+                  <label htmlFor="cv-edit-mechanism" className="block text-[11.5px] font-semibold text-[var(--cv-ink)]">
+                    底层机制 / 核心原理
+                  </label>
+                  <textarea
+                    id="cv-edit-mechanism"
+                    rows={2}
+                    value={form.core_mechanism}
+                    onChange={(e) => onChange({ ...form, core_mechanism: e.target.value })}
+                    placeholder="用 1-2 句话概括视频背后的底层规律..."
+                    className={cn(inputCls, 'text-[12px] leading-relaxed')}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="cv-edit-models" className="block text-[11.5px] font-semibold text-[var(--cv-ink)]">
+                    可迁移心智模型（每行一条）
+                  </label>
+                  <textarea
+                    id="cv-edit-models"
+                    rows={2}
+                    value={form.mental_models_text}
+                    onChange={(e) => onChange({ ...form, mental_models_text: e.target.value })}
+                    className={cn(inputCls, 'text-[12px] leading-relaxed')}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="cv-edit-counter" className="block text-[11.5px] font-semibold text-[var(--cv-ink)]">
+                    反方视角与适用边界（每行一条）
+                  </label>
+                  <textarea
+                    id="cv-edit-counter"
+                    rows={2}
+                    value={form.counterpoints_text}
+                    onChange={(e) => onChange({ ...form, counterpoints_text: e.target.value })}
+                    className={cn(inputCls, 'text-[12px] leading-relaxed')}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="cv-edit-scenarios" className="block text-[11.5px] font-semibold text-[var(--cv-ink)]">
+                    落地应用场景（每行一条）
+                  </label>
+                  <textarea
+                    id="cv-edit-scenarios"
+                    rows={2}
+                    value={form.action_scenarios_text}
+                    onChange={(e) => onChange({ ...form, action_scenarios_text: e.target.value })}
+                    className={cn(inputCls, 'text-[12px] leading-relaxed')}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="cv-edit-breadth" className="block text-[11.5px] font-semibold text-[var(--cv-ink)]">
+                    跨界关联延展（每行一条）
+                  </label>
+                  <textarea
+                    id="cv-edit-breadth"
+                    rows={2}
+                    value={form.breadth_links_text}
+                    onChange={(e) => onChange({ ...form, breadth_links_text: e.target.value })}
+                    className={cn(inputCls, 'text-[12px] leading-relaxed')}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="cv-edit-questions" className="block text-[11.5px] font-semibold text-[var(--cv-ink)]">
+                    推荐追问问题（每行一条）
+                  </label>
+                  <textarea
+                    id="cv-edit-questions"
+                    rows={2}
+                    value={form.follow_up_questions_text}
+                    onChange={(e) => onChange({ ...form, follow_up_questions_text: e.target.value })}
+                    className={cn(inputCls, 'text-[12px] leading-relaxed')}
+                  />
+                </div>
+              </div>
+            </details>
           </>
         )}
 

@@ -23,7 +23,10 @@ import {
   extractAssetSha256,
   formatFriendlyNetError,
   isAllowedReleaseUrl,
+  rankProbedRoutes,
+  shouldSwitchForSlowSpeed,
 } from '../src/server/updater-utils.mjs';
+import { normalizeDeepInsights } from '../src/server/parser.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -683,7 +686,7 @@ test('updater main.cjs and updater-utils share active mirrors without ghfast.top
   const mainSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'electron', 'main.cjs'), 'utf8');
   assert.equal(mainSrc.includes('ghfast.top'), false, 'main.cjs must not reference dead ghfast.top');
   assert.match(mainSrc, /\bnet\.request\s*\(/, 'main.cjs must use Electron net.request to honor system proxy');
-  assert.equal(RELEASE_MIRROR_PREFIXES.length, 4);
+  assert.equal(RELEASE_MIRROR_PREFIXES.length >= 6, true);
   for (const m of RELEASE_MIRROR_PREFIXES) {
     assert.equal(m.prefix.includes('ghfast.top'), false);
     assert.ok(mainSrc.includes(m.prefix), `main.cjs must stay synced with mirror ${m.prefix}`);
@@ -946,4 +949,117 @@ test('extractVideoIdForBackfill resolves all 6 platforms and falls back from syn
     extractVideoIdForBackfill({ video_key: 'kuaishou:h_99999', url: 'https://www.kuaishou.com/short-video/3xabcdef123' }),
     '3xabcdef123'
   );
+});
+
+test('v3.6.0 updater auto-racing ranks fastest healthy route and triggers slow-speed auto-switch', () => {
+  const ranked = rankProbedRoutes([
+    { id: 'direct', ok: true, speedBps: 34 * 1024 },
+    { id: 'ghproxy_org', ok: true, speedBps: 2.1 * 1024 * 1024 },
+    { id: 'ghproxy_edgeone', ok: true, speedBps: 4.8 * 1024 * 1024 },
+    { id: 'wget_la', ok: false, speedBps: 0 },
+  ]);
+  assert.equal(ranked[0].id, 'ghproxy_edgeone', 'fastest mirror must beat slow 34 KB/s direct');
+  assert.equal(ranked[1].id, 'ghproxy_org');
+  assert.equal(ranked[2].id, 'direct');
+  assert.equal(ranked[3].id, 'wget_la', 'failed route must be last');
+
+  // Direct tie-break when both direct and fastest mirror are genuinely fast
+  const tied = rankProbedRoutes([
+    { id: 'ghproxy_edgeone', ok: true, speedBps: 3.0 * 1024 * 1024 },
+    { id: 'direct', ok: true, speedBps: 2.7 * 1024 * 1024 },
+  ]);
+  assert.equal(tied[0].id, 'direct', 'fast direct within tie ratio should win tie-break');
+
+  assert.equal(
+    shouldSwitchForSlowSpeed({ elapsedMs: 12000, rollingSpeedBps: 34 * 1024, lowSpeedSinceMs: 7000, nowMs: 12000, hasAlternative: true }),
+    true,
+    'sustained 34 KB/s speed must trigger auto-switch'
+  );
+  assert.equal(
+    shouldSwitchForSlowSpeed({ elapsedMs: 4000, rollingSpeedBps: 34 * 1024, lowSpeedSinceMs: 0, nowMs: 4000, hasAlternative: true }),
+    false,
+    'must not switch before minElapsedMs'
+  );
+  assert.equal(
+    shouldSwitchForSlowSpeed({ elapsedMs: 12000, rollingSpeedBps: 34 * 1024, lowSpeedSinceMs: 7000, nowMs: 12000, hasAlternative: false }),
+    false,
+    'must not switch when no alternative route remains'
+  );
+});
+
+test('v3.6.0 closable platform scopes allow empty platforms and paused per-platform scopes', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-v36-scopes-'));
+  const store = createDatabase(path.join(tmpDir, 'clipvault.db'), path.join(tmpDir, 'config.json'));
+  try {
+    const pausedOne = store.saveConfig({
+      platforms: ['douyin', 'channels'],
+      platform_scopes: { douyin: [], channels: [] },
+    });
+    assert.deepEqual(pausedOne.platform_scopes.douyin, []);
+    assert.deepEqual(pausedOne.platform_scopes.channels, []);
+    assert.deepEqual(getPlatformEffectiveScopes('douyin', ['favorite'], pausedOne.platform_scopes), []);
+    assert.deepEqual(getPlatformEffectiveScopes('channels', ['favorite'], pausedOne.platform_scopes), []);
+    const cls = classifySyncScopes({
+      platforms: pausedOne.platforms,
+      scopes: pausedOne.scopes,
+      platformScopes: pausedOne.platform_scopes,
+      initializedScopes: ['douyin:favorite'],
+    });
+    assert.equal(cls.effectiveMode, 'paused');
+    assert.deepEqual(cls.requestedScopeKeys, []);
+    assert.match(formatPlatformScopesSummary(pausedOne.platforms, pausedOne.scopes, pausedOne.platform_scopes), /已关闭/);
+
+    const pausedAll = store.saveConfig({ platforms: [] });
+    assert.deepEqual(pausedAll.platforms, []);
+    assert.match(formatPlatformScopesSummary(pausedAll.platforms, pausedAll.scopes, pausedAll.platform_scopes), /已暂停全部/);
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v3.6.0 deep_insights normalization, reader_profile persistence, white-screen guard, portrait default OFF, and buildMeta', () => {
+  const normalized = normalizeDeepInsights({
+    core_mechanism: '先验证再扩规模',
+    mental_models: ['最小可行性验证'],
+    concepts: [{ term: 'MVP', plain: '用最低成本验证核心假设', analogy: '先摆小摊再开店' }],
+    counterpoints: ['过度试错会分散精力'],
+    action_scenarios: ['新项目冷启动前 48 小时验证'],
+    breadth_links: ['精益创业'],
+    follow_up_questions: ['第一步是什么？'],
+    personalized_angle: '适合独立开发者控成本',
+  });
+  assert.equal(normalized.core_mechanism, '先验证再扩规模');
+  assert.equal(normalized.concepts.length, 1);
+  assert.equal(normalized.concepts[0].term, 'MVP');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-v36-profile-'));
+  const store = createDatabase(path.join(tmpDir, 'clipvault.db'), path.join(tmpDir, 'config.json'));
+  try {
+    const saved = store.saveReaderProfile({
+      identity: 'AI 开发者',
+      current_focus: '工具落地与降本增效',
+      knowledge_level: 'advanced',
+      reading_depth: 'deep',
+      preferred_lenses: ['底层原理', '工程实现'],
+      custom_prompt_note: '给出命令和对比',
+    });
+    assert.equal(saved.reader_profile.identity, 'AI 开发者');
+    assert.equal(saved.reader_profile.reading_depth, 'deep');
+    assert.deepEqual(saved.reader_profile.preferred_lenses, ['底层原理', '工程实现']);
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const mainTsx = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'main.tsx'), 'utf8');
+  assert.match(mainTsx, /AppErrorBoundary/, 'main.tsx must wrap App in AppErrorBoundary');
+  const cpfSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'components', 'CinemaParticleField.tsx'), 'utf8');
+  assert.match(cpfSrc, /isCanvasSafeMedia/, 'CinemaParticleField must guard canvas draws with isCanvasSafeMedia');
+  const prefsSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'readingPrefs.ts'), 'utf8');
+  assert.match(prefsSrc, /return false;/, 'portrait adapt must default OFF');
+  const metaSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'buildMeta.ts'), 'utf8');
+  assert.match(metaSrc, /version:\s*'3\.6\.0'/);
+  assert.match(metaSrc, /gitUpdates:\s*16/);
+  assert.match(metaSrc, /localIterations:\s*26/);
 });

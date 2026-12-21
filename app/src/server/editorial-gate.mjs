@@ -44,7 +44,21 @@ export function buildCompactStyleMemory(styleMemory) {
         after: String(ex.after || '').slice(0, 80),
       }))
     : [];
-  return { rules, recent_edit_examples: examples };
+  const rawProfile = styleMemory?.reader_profile && typeof styleMemory.reader_profile === 'object'
+    ? styleMemory.reader_profile
+    : null;
+  const readerProfile = rawProfile
+    ? {
+        identity: String(rawProfile.identity || '').trim(),
+        current_focus: String(rawProfile.current_focus || '').trim(),
+        knowledge_level: rawProfile.knowledge_level || 'intermediate',
+        reading_depth: rawProfile.reading_depth || 'balanced',
+        preferred_lenses: Array.isArray(rawProfile.preferred_lenses) ? rawProfile.preferred_lenses.slice(0, 8) : [],
+        anti_preferences: String(rawProfile.anti_preferences || '').trim(),
+        custom_prompt_note: String(rawProfile.custom_prompt_note || '').trim(),
+      }
+    : null;
+  return { rules, recent_edit_examples: examples, ...(readerProfile ? { reader_profile: readerProfile } : {}) };
 }
 
 export function buildPerItemChecklist(pack) {
@@ -86,6 +100,7 @@ export function buildInlineMandatoryRules(batchIdx, totalBatches) {
       '6. comment_highlights：凡 require_comment_highlights=true（有效高赞评论 ≥2 条），必须提炼作者置顶/工具链接/网友实测避坑，严禁留空。',
       '7. steps：当 content_type="动手教程" 且为 L3/L4 时，必须给出 ≥2 条完整有序实操步骤。',
       '8. plain_explainer：L3/L4 视频必填 ≥12 字大白话补充解读，结合主人背景把难懂概念讲透。',
+      '9. deep_insights（v3.6 深度与广度精读，推荐 L3/L4 必填）：填写 { core_mechanism, mental_models[], counterpoints[], concepts:[{term,plain,analogy?}], action_scenarios[], breadth_links[], follow_up_questions[], personalized_angle }，严格对齐 user_style_memory.reader_profile。',
     ],
   };
 }

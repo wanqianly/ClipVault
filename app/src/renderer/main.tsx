@@ -2,12 +2,15 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { MotionConfig } from 'motion/react';
 import App from './App';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import './styles/globals.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <MotionConfig reducedMotion="user">
-      <App />
+      <AppErrorBoundary>
+        <App />
+      </AppErrorBoundary>
     </MotionConfig>
   </React.StrictMode>
 );

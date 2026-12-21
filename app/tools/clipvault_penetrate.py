@@ -38,6 +38,7 @@ SEMANTIC_HIGH_CUES = re.compile(
     r"(?:第[一二三四五六七八九十\d]+[步点个条招]|首先|其次|接下来|然后|最后|总结|核心|关键|重点|注意|避坑|千万别|缺点|前提|局限|"
     r"推荐|开源|免费|工具|神器|软件|网站|网址|官网|仓库|GitHub|API|MCP|Skill|Prompt|命令|代码|配置|参数|教程|演示|实操|"
     r"打开|点击|输入|运行|安装|对比|红黑榜|结论|方法|技巧|原理|框架|模型|案例|实测|效果|看屏幕|看这里|如图|表格|界面|"
+    r"流程|架构|公式|快捷键|报错|原因|机制|本质|反例|场景|步骤|设置|菜单|"
     r"\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|GB|MB|ms|fps|元|块|分钟|小时))"
 )
 
@@ -130,19 +131,34 @@ def hamming_dist(h1: np.ndarray, h2: np.ndarray) -> int:
 
 def score_frame_visual(bgr: np.ndarray) -> dict:
     """
-    5 信号中的前 4 项视觉评估（专为教程/PPT/代码/网页界面/图文讲解优化）：
-    1. 清晰度（Laplacian + Tenengrad 梯度能量，严拒糊帧/黑场/过渡帧）
-    2. 文字/UI/代码结构密度（聚焦画面中上核心区，过滤底部抖音水印字幕噪音）
-    3. 界面整洁度（高对比文字块 + 干净卡片背景，区分真干货界面与杂乱空镜）
-    4. 人脸皮肤主导度抑制（同时有口播人脸与实操屏幕时，稳定让屏幕/PPT 胜出）
+    ClipVault v3.6 七信号纵横比自适应视觉评估（兼顾 9:16 竖屏与 16:9 横屏教程/PPT/代码/网页/豆包操作界面）：
+    1. 纵横比自适应缩放（长边 320px，杜绝把竖屏强拉成横屏失真）
+    2. 分横/竖屏 ROI 裁剪（跳过顶部状态栏与底部字幕/水印噪音）
+    3. 清晰度（Laplacian + Tenengrad 梯度能量，严拒糊帧/黑场/过渡帧）
+    4. 文字/UI/代码/表格结构密度（横纵双方向笔画边缘 + 整洁卡片面板）
+    5. 人脸皮肤主导度抑制（同时有口播人脸与实操屏幕时让屏幕/PPT 胜出）
+    6. 结构缩略灰度图 roi_thumb（用于联合去重，避免同底色 PPT 翻页被误合并）
     """
-    small_bgr = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
+    orig_h, orig_w = bgr.shape[:2]
+    is_portrait = orig_h > orig_w * 1.08
+    if orig_w >= orig_h:
+        tw = 320
+        th = max(120, int(round(320 * orig_h / max(1, orig_w))))
+    else:
+        th = 320
+        tw = max(120, int(round(320 * orig_w / max(1, orig_h))))
+    small_bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
-    # Focus ROI: skip top 8% status bar & bottom 16% platform caption/watermark noise
+    # Aspect-aware ROI: portrait clips have thicker bottom caption/UI chrome
     h, w = gray.shape
-    roi_gray = gray[int(h * 0.08):int(h * 0.84), int(w * 0.04):int(w * 0.96)]
-    roi_bgr = small_bgr[int(h * 0.08):int(h * 0.84), int(w * 0.04):int(w * 0.96)]
+    if is_portrait:
+        y0, y1, x0, x1 = int(h * 0.10), int(h * 0.78), int(w * 0.05), int(w * 0.95)
+    else:
+        y0, y1, x0, x1 = int(h * 0.08), int(h * 0.84), int(w * 0.04), int(w * 0.96)
+    roi_gray = gray[y0:y1, x0:x1]
+    roi_bgr = small_bgr[y0:y1, x0:x1]
+    roi_thumb = cv2.resize(roi_gray, (48, 48), interpolation=cv2.INTER_AREA)
 
     # 1. Sharpness (Laplacian + Tenengrad)
     lap_var = float(cv2.Laplacian(roi_gray, cv2.CV_64F).var())
@@ -155,52 +171,58 @@ def score_frame_visual(bgr: np.ndarray) -> dict:
     mean_lum = float(roi_gray.mean())
     std_lum = float(roi_gray.std())
 
-    # 3. Structured text / UI / slide / code detector (grid-level horizontal stroke + clean background ratio)
+    # 3. Structured text / UI / slide / code / table detector
     edges = cv2.Canny(roi_gray, 75, 175)
     edge_density = float(np.count_nonzero(edges)) / float(edges.size)
 
-    # Text strokes exhibit strong vertical edges (gx) organized in horizontal bands
     abs_gx = np.abs(gx)
     abs_gy = np.abs(gy)
-    text_mask = (abs_gx > 55.0) & (abs_gx > abs_gy * 0.75)
+    text_mask = (abs_gx > 52.0) & (abs_gx > abs_gy * 0.72)
+    table_mask = (abs_gy > 58.0) & (abs_gy > abs_gx * 1.45)
     gh, gw = text_mask.shape
-    rows_g, cols_g = 6, 8
+    rows_g, cols_g = (8, 6) if is_portrait else (6, 8)
     ch, cw = max(1, gh // rows_g), max(1, gw // cols_g)
     text_tiles = 0
     clean_tiles = 0
+    table_tiles = 0
     total_tiles = rows_g * cols_g
     for r in range(rows_g):
         for c in range(cols_g):
             tile_txt = text_mask[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
+            tile_tbl = table_mask[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
             tile_lum = roi_gray[r * ch:(r + 1) * ch, c * cw:(c + 1) * cw]
             td = float(np.mean(tile_txt))
-            if 0.06 <= td <= 0.45:
+            if 0.055 <= td <= 0.48:
                 text_tiles += 1
+            if float(np.mean(tile_tbl)) >= 0.06:
+                table_tiles += 1
             if float(tile_lum.std()) < 16.0:
                 clean_tiles += 1
     text_tile_ratio = text_tiles / float(total_tiles)
     clean_tile_ratio = clean_tiles / float(total_tiles)
-    # Slides / code / dashboards have BOTH structured text tiles AND clean flat panels
-    ui_structure_score = min(text_tile_ratio * 58.0, 42.0) + (
-        min(clean_tile_ratio * 24.0, 14.0) if text_tile_ratio >= 0.14 else 0.0
+    table_tile_ratio = table_tiles / float(total_tiles)
+    ui_structure_score = (
+        min(text_tile_ratio * 58.0, 42.0)
+        + min(table_tile_ratio * 22.0, 8.0)
+        + (min(clean_tile_ratio * 24.0, 14.0) if text_tile_ratio >= 0.13 else 0.0)
     )
 
     # 4. Talking-head close-up skin dominance detector (center crop)
-    hsv_small = cv2.cvtColor(cv2.resize(roi_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
-    cy0, cy1, cx0, cx1 = 15, 78, 36, 124
-    center_hsv = hsv_small[cy0:cy1, cx0:cx1]
+    hsv_small = cv2.cvtColor(cv2.resize(roi_bgr, (96, 144) if is_portrait else (160, 90)), cv2.COLOR_BGR2HSV)
+    sh, sw = hsv_small.shape[:2]
+    center_hsv = hsv_small[int(sh * 0.16):int(sh * 0.84), int(sw * 0.22):int(sw * 0.78)]
     skin_mask = (
         (center_hsv[:, :, 0] <= 25)
         & (center_hsv[:, :, 1] >= 35) & (center_hsv[:, :, 1] <= 190)
         & (center_hsv[:, :, 2] >= 65)
     )
     skin_ratio = float(np.mean(skin_mask))
-    talking_face_penalty = 11.0 if (skin_ratio > 0.26 and text_tile_ratio < 0.22) else 0.0
+    talking_face_penalty = 11.5 if (skin_ratio > 0.26 and text_tile_ratio < 0.21) else 0.0
 
     # Color histogram + dHash for scene uniqueness
     hist = cv2.calcHist([hsv_small], [0, 1], None, [16, 8], [0, 180, 0, 256])
     cv2.normalize(hist, hist)
-    dhash = compute_dhash(gray)
+    dhash = compute_dhash(roi_gray)
 
     is_usable = (14.0 <= mean_lum <= 246.0) and (std_lum >= 11.0) and (lap_var >= 16.0)
     sharp_score = min(math.log1p(max(lap_var, 0.0)) * 4.5 + math.log1p(max(tenengrad, 0.0)) * 1.4, 34.0)
@@ -217,7 +239,48 @@ def score_frame_visual(bgr: np.ndarray) -> dict:
         "score": value_score,
         "hist": hist,
         "dhash": dhash,
+        "roi_thumb": roi_thumb,
     }
+
+
+def parse_transcript_file_to_segments(transcript_path: Path, duration: float) -> list[dict]:
+    """从已保存的 [MM:SS] 逐字稿文本中还原分段锚点，免重跑 Whisper 快速对齐。"""
+    if not transcript_path or not transcript_path.exists():
+        return []
+    raw_text = transcript_path.read_text(encoding="utf-8", errors="ignore")
+    entries = []
+    for line in raw_text.splitlines():
+        m = re.match(r"^\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.+)$", line.strip())
+        if m:
+            t_sec = parse_ts_to_seconds(m.group(1))
+            if t_sec >= 0:
+                entries.append((t_sec, m.group(2).strip()))
+    segments = []
+    for i, (t_start, txt) in enumerate(entries):
+        t_end = entries[i + 1][0] if i + 1 < len(entries) else (duration if duration > t_start else t_start + 3.0)
+        segments.append({"start": t_start, "end": max(t_start + 0.5, t_end), "text": txt})
+    return segments
+
+
+def refine_frame_stability(cap: cv2.VideoCapture, cand: dict, duration: float) -> dict:
+    """终选帧 ±0.6s 微调精锁：避开瞬时转场/滚动糊帧，锁定最锐利清晰的一帧。"""
+    base_t = float(cand["t"])
+    best = cand
+    for off in (-0.6, -0.3, 0.3, 0.6):
+        tp = base_t + off
+        if tp < 0.1 or (duration > 0 and tp > duration - 0.12):
+            continue
+        cap.set(cv2.CAP_PROP_POS_MSEC, tp * 1000.0)
+        ok, fr = cap.read()
+        if not ok or fr is None:
+            continue
+        m = score_frame_visual(fr)
+        if not m["is_usable"]:
+            continue
+        # Only replace if clearly sharper / richer structure than current frame
+        if m["score"] > best["score"] + 2.2:
+            best = {**best, **m, "t": tp, "frame": fr, "total_score": m["score"] + best.get("semantic_boost", 0.0)}
+    return best
 
 
 def extract_transcript_anchors(segments: list[dict], duration: float) -> list[dict]:
@@ -542,8 +605,9 @@ def extract_smart_keyframes(
         for idx, rep in enumerate(unique_clusters):
             corr = float(cv2.compareHist(rep["hist"], c["hist"], cv2.HISTCMP_CORREL))
             hdist = hamming_dist(rep["dhash"], c["dhash"])
-            # Tighter deduplication threshold so subtle slide/code switches are NOT merged away!
-            if corr >= 0.90 and hdist <= 9:
+            struct_diff = float(np.mean(np.abs(rep["roi_thumb"].astype(np.float32) - c["roi_thumb"].astype(np.float32))))
+            # Structural diff guard: same-background PPT slide flips / IDE code switches are NEVER merged away!
+            if corr >= 0.92 and hdist <= 7 and struct_diff < 10.5:
                 matched = True
                 if c["total_score"] > rep["total_score"]:
                     unique_clusters[idx] = c
@@ -590,6 +654,16 @@ def extract_smart_keyframes(
                     if len(picked) >= limit:
                         break
             selected = sorted(picked, key=lambda x: x["t"])
+
+    # Final ±0.6s micro-lock on selected frames to avoid transient motion blur
+    if selected:
+        cap_ref = cv2.VideoCapture(str(video_path))
+        if cap_ref.isOpened():
+            try:
+                selected = [refine_frame_stability(cap_ref, s, duration) for s in selected]
+                selected.sort(key=lambda x: x["t"])
+            finally:
+                cap_ref.release()
 
     saved = save_selected_frames(
         selected=selected,
@@ -687,6 +761,16 @@ def extract_frames_at_timestamps(
         return {"ok": False, "error": "未能从指定时间点提取到有效画面", "keyframes": []}
 
     selected.sort(key=lambda x: x["t"])
+    # Final ±0.6s micro-lock on selected frames to avoid transient motion blur
+    if selected:
+        cap_ref = cv2.VideoCapture(str(video_path))
+        if cap_ref.isOpened():
+            try:
+                selected = [refine_frame_stability(cap_ref, s, duration) for s in selected]
+                selected.sort(key=lambda x: x["t"])
+            finally:
+                cap_ref.release()
+
     saved = save_selected_frames(
         selected=selected,
         out_media_dir=out_media_dir,
@@ -973,6 +1057,9 @@ def main():
     parser.add_argument("--extract-only", action="store_true", help="仅按指定时间点或重新跑多信号抽帧（不重跑 Whisper）")
     parser.add_argument("--timestamps", default="", help="Agent 指定的精确时间点（逗号分隔，如 00:15,00:48,01:25）")
     parser.add_argument("--captions-json", default="", help="与 --timestamps 对应的自定义说明数组 JSON")
+    parser.add_argument("--transcript-file", default="", help="可选：已有 [MM:SS] 逐字稿文件，用于 --extract-only 免重跑 Whisper 语义对齐")
+    parser.add_argument("--capture-at", type=float, default=-1.0, help="快速截取单帧时间点（秒），±0.25s 选最清晰帧")
+    parser.add_argument("--caption", default="", help="与 --capture-at 配套的画面说明")
     parser.add_argument("--jitter-sec", type=float, default=1.2, help="定点抽帧防糊帧微调窗口半径（秒，默认 1.2）")
     args = parser.parse_args()
 
@@ -995,6 +1082,54 @@ def main():
     ffprobe_bin = find_binary("ffprobe")
     probe = probe_video(ffprobe_bin, video_path) if has_video_file else {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False}
     build_sheet = not args.no_contact_sheet
+
+    # Ultra-fast single frame capture mode (used by in-app "+ 截当前帧" button)
+    if args.capture_at is not None and args.capture_at >= 0:
+        if not has_video_file or not probe["has_video"]:
+            print(json.dumps({"ok": False, "error": "本地视频文件不存在或无可用视频流"}, ensure_ascii=False))
+            sys.exit(1)
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            print(json.dumps({"ok": False, "error": "无法打开本地视频文件"}, ensure_ascii=False))
+            sys.exit(1)
+        dur = probe["duration"]
+        t_req = min(max(0.05, float(args.capture_at)), max(0.05, dur - 0.1)) if dur > 0 else max(0.05, float(args.capture_at))
+        best = None
+        for off in (0.0, -0.25, 0.25):
+            tp = t_req + off
+            if tp < 0.05 or (dur > 0 and tp > dur - 0.08):
+                continue
+            cap.set(cv2.CAP_PROP_POS_MSEC, tp * 1000.0)
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                continue
+            m = score_frame_visual(fr)
+            cand_sc = m["score"] + (6.0 if off == 0.0 else 0.0)
+            if best is None or cand_sc > best["total_score"]:
+                best = {"t": tp, "frame": fr, **m, "total_score": cand_sc}
+        cap.release()
+        if best is None:
+            print(json.dumps({"ok": False, "error": "未能读取当前时刻画面"}, ensure_ascii=False))
+            sys.exit(1)
+        out_media_dir.mkdir(parents=True, exist_ok=True)
+        ts_label = format_ts(best["t"])
+        pil_img = Image.fromarray(cv2.cvtColor(best["frame"], cv2.COLOR_BGR2RGB))
+        if pil_img.width > 1280:
+            ratio = 1280.0 / float(pil_img.width)
+            pil_img = pil_img.resize((1280, max(1, int(pil_img.height * ratio))), Image.Resampling.LANCZOS)
+        stamped = burn_timestamp_badge(pil_img.copy(), ts_label, 0)
+        fname = f"frame_pin_{ts_label.replace(':', '-')}.jpg"
+        fpath = out_media_dir / fname
+        stamped.save(fpath, format="JPEG", quality=88, optimize=True)
+        frame_obj = {
+            "timestamp": ts_label,
+            "seconds": round(float(best["t"]), 1),
+            "src": f"/api/media/{safe_key}/{fname}",
+            "abs_path": str(fpath),
+            "caption": str(args.caption or f"手动精截关键帧 ({ts_label})").strip()[:60],
+        }
+        print(json.dumps({"ok": True, "frame": frame_obj, "elapsed_sec": round(time.time() - t0, 2)}, ensure_ascii=False))
+        sys.exit(0)
 
     # Fast dedicated mode: Agent-driven precision timestamp frame extraction!
     if args.extract_only:
@@ -1023,6 +1158,11 @@ def main():
                 mode="deep",
             )
         else:
+            tr_segments = (
+                parse_transcript_file_to_segments(Path(args.transcript_file), probe["duration"])
+                if args.transcript_file
+                else []
+            )
             vf = extract_smart_keyframes(
                 video_path=video_path,
                 duration=probe["duration"],
@@ -1031,6 +1171,7 @@ def main():
                 media_rel_prefix=safe_key,
                 build_contact_sheet=build_sheet,
                 mode=args.mode,
+                transcript_segments=tr_segments,
             )
             ex = {
                 "ok": len(vf["keyframes"]) > 0,

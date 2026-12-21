@@ -1,10 +1,36 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { getAdapter, runAdapter } from '../../adapters/registry.mjs';
 import { createDatabase } from '../db.mjs';
+import { resolvePythonBin } from '../paths.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard, invalidateStorageCache } from '../video-cache.mjs';
 import { createVaultBackup, listBackups, restoreVaultBackup } from '../backup-manager.mjs';
 import { backfillMissingComments, extractVideoIdForBackfill, scanRepairQueue } from '../repair-engine.mjs';
+
+function runPenetratePy(appRoot, pyArgs, timeoutMs = 120_000) {
+  const penPy = path.resolve(appRoot, 'tools', 'clipvault_penetrate.py');
+  const py = resolvePythonBin();
+  if (!py.ok) {
+    return Promise.resolve({ ok: false, error: '未检测到可用 Python 环境' });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      py.bin,
+      [...py.prefixArgs, penPy, ...pyArgs],
+      { cwd: appRoot, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+        const last = lines[lines.length - 1] || '';
+        try {
+          resolve(JSON.parse(last));
+          return;
+        } catch {}
+        resolve({ ok: false, error: (stderr || err?.message || last || '关键帧脚本未返回有效结果').trim().slice(0, 320) });
+      }
+    );
+  });
+}
 
 export function createBackupRepairRoutes({
   APP_ROOT,
@@ -172,6 +198,154 @@ export function createBackupRepairRoutes({
         try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch {}
         try { if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta); } catch {}
       }
+    }
+
+    const kfCaptureMatch = pathname.match(/^\/api\/items\/(\d+)\/keyframes\/capture$/);
+    if (method === 'POST' && kfCaptureMatch) {
+      const id = Number(kfCaptureMatch[1]);
+      const item = store.getItemById(id);
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+        return true;
+      }
+      if (!item.local_video_path) {
+        sendJson(res, 400, { ok: false, error: '当前视频尚未缓存到本地，请先点「缓存视频播放」' });
+        return true;
+      }
+      const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+      const videoAbs = path.resolve(MEDIA_DIR, rel);
+      if (!isInsideDir(videoAbs, MEDIA_DIR) || !fs.existsSync(videoAbs)) {
+        sendJson(res, 404, { ok: false, error: '本地视频文件不存在' });
+        return true;
+      }
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const secs = Math.max(0, Number(body.seconds || 0));
+      const caption = String(body.caption || '').trim().slice(0, 60);
+      const pyArgs = [
+        '--video', videoAbs,
+        '--video-key', item.video_key,
+        '--media-root', MEDIA_DIR,
+        '--capture-at', String(secs),
+      ];
+      if (caption) pyArgs.push('--caption', caption);
+      const pyRes = await runPenetratePy(APP_ROOT, pyArgs, 45_000);
+      if (!pyRes.ok || !pyRes.frame?.src) {
+        sendJson(res, 500, { ok: false, error: pyRes.error || '截取关键帧失败' });
+        return true;
+      }
+      const parseTs = (ts) => {
+        const parts = String(ts || '').split(':').map(Number);
+        if (parts.some((n) => !Number.isFinite(n))) return 0;
+        return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts.length === 2 ? parts[0] * 60 + parts[1] : 0;
+      };
+      const existingFrames = Array.isArray(item.keyframes) ? item.keyframes : [];
+      const merged = [
+        ...existingFrames.filter((kf) => kf.src !== pyRes.frame.src),
+        {
+          timestamp: pyRes.frame.timestamp,
+          src: pyRes.frame.src,
+          caption: pyRes.frame.caption,
+        },
+      ].sort((a, b) => parseTs(a.timestamp) - parseTs(b.timestamp));
+      const updated = store.updateVideoMediaMeta(id, { keyframes: merged.slice(0, 24) });
+      invalidateStorageCache();
+      broadcast('vault_updated', { reason: 'keyframes_refreshed', updated: 1, touched_ids: [id] });
+      sendJson(res, 200, { ok: true, item: updated, frame: pyRes.frame });
+      return true;
+    }
+
+    const kfReextractMatch = pathname.match(/^\/api\/items\/(\d+)\/keyframes\/reextract$/);
+    if (method === 'POST' && kfReextractMatch) {
+      const id = Number(kfReextractMatch[1]);
+      const item = store.getItemById(id);
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+        return true;
+      }
+      if (!item.local_video_path) {
+        sendJson(res, 400, { ok: false, error: '当前视频尚未缓存到本地，请先点「缓存视频播放」' });
+        return true;
+      }
+      const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+      const videoAbs = path.resolve(MEDIA_DIR, rel);
+      if (!isInsideDir(videoAbs, MEDIA_DIR) || !fs.existsSync(videoAbs)) {
+        sendJson(res, 404, { ok: false, error: '本地视频文件不存在' });
+        return true;
+      }
+      const tmpDir = path.join(WORK_DIR, 'tmp_videos');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const tmpTranscript = path.join(tmpDir, `tr_${id}_${Date.now()}.txt`);
+      const pyArgs = [
+        '--extract-only',
+        '--video', videoAbs,
+        '--video-key', item.video_key,
+        '--media-root', MEDIA_DIR,
+        '--mode', 'deep',
+      ];
+      try {
+        if (item.transcript && item.transcript.trim().length >= 20) {
+          fs.writeFileSync(tmpTranscript, item.transcript, 'utf8');
+          pyArgs.push('--transcript-file', tmpTranscript);
+        }
+        const pyRes = await runPenetratePy(APP_ROOT, pyArgs, 120_000);
+        if (!pyRes.ok || !Array.isArray(pyRes.keyframes) || pyRes.keyframes.length === 0) {
+          sendJson(res, 500, { ok: false, error: pyRes.error || '智能重抽关键帧失败' });
+          return true;
+        }
+        const cleanFrames = pyRes.keyframes.map((kf) => ({
+          timestamp: kf.timestamp,
+          src: kf.src,
+          caption: kf.caption || '',
+        }));
+        const bestIdx = Math.max(1, Math.min(cleanFrames.length, Number(pyRes.best_cover_index || 1)));
+        const keepOldCover = Boolean(item.user_edited && item.cover_url && item.cover_url.startsWith('/api/media/'));
+        const nextCover = keepOldCover ? item.cover_url : (cleanFrames[bestIdx - 1]?.src || item.cover_url);
+        const nextLevel = item.transcript && item.transcript.trim().length >= 20 && cleanFrames.length >= 2 ? 'L4' : item.penetration_level;
+        const updated = store.updateVideoMediaMeta(id, {
+          keyframes: cleanFrames,
+          contact_sheet_path: pyRes.contact_sheet_rel || '',
+          cover_url: nextCover,
+          duration: pyRes.duration || item.duration,
+          penetration_level: nextLevel,
+        });
+        invalidateStorageCache();
+        broadcast('vault_updated', { reason: 'keyframes_refreshed', updated: 1, touched_ids: [id] });
+        sendJson(res, 200, { ok: true, item: updated, count: cleanFrames.length, elapsed_sec: pyRes.elapsed_sec || 0 });
+        return true;
+      } finally {
+        try { if (fs.existsSync(tmpTranscript)) fs.unlinkSync(tmpTranscript); } catch {}
+      }
+    }
+
+    const kfRemoveMatch = pathname.match(/^\/api\/items\/(\d+)\/keyframes\/remove$/);
+    if (method === 'POST' && kfRemoveMatch) {
+      const id = Number(kfRemoveMatch[1]);
+      const item = store.getItemById(id);
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+        return true;
+      }
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const targetSrc = String(body.src || '').trim();
+      if (!targetSrc) {
+        sendJson(res, 400, { ok: false, error: '缺少关键帧地址 src' });
+        return true;
+      }
+      const prevFrames = Array.isArray(item.keyframes) ? item.keyframes : [];
+      const nextFrames = prevFrames.filter((kf) => kf.src !== targetSrc);
+      const nextCover = item.cover_url === targetSrc ? (nextFrames[0]?.src || '') : item.cover_url;
+      const updated = store.updateVideoMediaMeta(id, { keyframes: nextFrames, cover_url: nextCover });
+      if (targetSrc.startsWith('/api/media/') && targetSrc !== nextCover) {
+        const rel = targetSrc.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        if (isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          try { fs.unlinkSync(abs); } catch {}
+        }
+      }
+      invalidateStorageCache();
+      broadcast('vault_updated', { reason: 'keyframes_refreshed', updated: 1, touched_ids: [id] });
+      sendJson(res, 200, { ok: true, item: updated });
+      return true;
     }
 
     const releaseMediaMatch = pathname.match(/^\/api\/items\/(\d+)\/release-media$/);

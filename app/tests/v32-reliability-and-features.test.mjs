@@ -250,15 +250,17 @@ describe('v3.2 Reliability, FTS5 Search, Bulk Ops, Backup Privacy & Updater Secu
     assert.equal(isAllowedReleaseUrl(`https://ghfast.top/${rawUrl}`), false);
 
     const mirrorFirst = buildDownloadCandidates(rawUrl, true);
-    assert.equal(mirrorFirst.length, 5);
+    assert.equal(mirrorFirst.length, 7);
     assert.equal(mirrorFirst[0].id, 'ghproxy_org');
-    assert.equal(mirrorFirst[1].id, 'ghproxy_hk');
-    assert.equal(mirrorFirst[2].id, 'wget_la');
-    assert.equal(mirrorFirst[3].id, 'ghproxy_com');
-    assert.equal(mirrorFirst[4].id, 'direct');
+    assert.equal(mirrorFirst[1].id, 'ghproxy_edgeone');
+    assert.equal(mirrorFirst[2].id, 'ghproxy_cdn');
+    assert.equal(mirrorFirst[3].id, 'ghproxy_hk');
+    assert.equal(mirrorFirst[4].id, 'wget_la');
+    assert.equal(mirrorFirst[5].id, 'ghproxy_com');
+    assert.equal(mirrorFirst[6].id, 'direct');
 
     const directFirst = buildDownloadCandidates(rawUrl, false);
-    assert.equal(directFirst.length, 5);
+    assert.equal(directFirst.length, 7);
     assert.equal(directFirst[0].id, 'direct');
     assert.equal(directFirst[1].id, 'ghproxy_org');
 

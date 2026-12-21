@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 
 export const RELEASE_MIRROR_PREFIXES = [
-  { id: 'ghproxy_org', label: '国内镜像 1（gh-proxy.org）', prefix: 'https://gh-proxy.org/' },
-  { id: 'ghproxy_hk', label: '国内镜像 2（hk.gh-proxy.org）', prefix: 'https://hk.gh-proxy.org/' },
-  { id: 'wget_la', label: '国内镜像 3（wget.la）', prefix: 'https://wget.la/' },
-  { id: 'ghproxy_com', label: '国内镜像 4（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
+  { id: 'ghproxy_org', label: '国内加速 1 · gh-proxy.org', prefix: 'https://gh-proxy.org/' },
+  { id: 'ghproxy_edgeone', label: '国内加速 2 · EdgeOne', prefix: 'https://edgeone.gh-proxy.org/' },
+  { id: 'ghproxy_cdn', label: '国内加速 3 · CDN', prefix: 'https://cdn.gh-proxy.org/' },
+  { id: 'ghproxy_hk', label: '港澳加速 · hk.gh-proxy.org', prefix: 'https://hk.gh-proxy.org/' },
+  { id: 'wget_la', label: '国内加速 4 · wget.la', prefix: 'https://wget.la/' },
+  { id: 'ghproxy_com', label: '国内加速 5 · gh-proxy.com', prefix: 'https://gh-proxy.com/' },
 ];
 
 export const ALLOWED_MIRROR_HOSTS = new Set([
@@ -81,6 +83,49 @@ export function buildDownloadCandidates(rawUrl, useMirror = false) {
   const direct = { id: 'direct', label: 'GitHub 官方直连', url: clean };
   const ordered = useMirror ? [...mirrors, direct] : [direct, ...mirrors];
   return ordered.filter((c) => isAllowedReleaseUrl(c.url));
+}
+
+export function rankProbedRoutes(probeResults, { directTieRatio = 0.85, fastTieMinBps = 1.5 * 1024 * 1024 } = {}) {
+  const list = Array.isArray(probeResults) ? probeResults : [];
+  const healthy = list
+    .filter((r) => r && r.ok && Number(r.speedBps) > 0)
+    .sort((a, b) => Number(b.speedBps) - Number(a.speedBps));
+  const failed = list.filter((r) => !r || !r.ok || !(Number(r.speedBps) > 0));
+
+  if (healthy.length >= 2) {
+    const top = healthy[0];
+    const directIdx = healthy.findIndex((r) => r.id === 'direct');
+    if (directIdx > 0) {
+      const direct = healthy[directIdx];
+      if (
+        Number(direct.speedBps) >= fastTieMinBps &&
+        Number(top.speedBps) >= fastTieMinBps &&
+        Number(direct.speedBps) >= Number(top.speedBps) * directTieRatio
+      ) {
+        healthy.splice(directIdx, 1);
+        healthy.unshift(direct);
+      }
+    }
+  }
+
+  return [...healthy, ...failed];
+}
+
+export function shouldSwitchForSlowSpeed({
+  elapsedMs = 0,
+  rollingSpeedBps = 0,
+  lowSpeedSinceMs = null,
+  nowMs = Date.now(),
+  minElapsedMs = 7000,
+  minSpeedBps = 150 * 1024,
+  sustainMs = 4000,
+  hasAlternative = true,
+} = {}) {
+  if (!hasAlternative) return false;
+  if (Number(elapsedMs) < minElapsedMs) return false;
+  if (Number(rollingSpeedBps) >= minSpeedBps) return false;
+  if (lowSpeedSinceMs === null || lowSpeedSinceMs === undefined) return false;
+  return Number(nowMs) - Number(lowSpeedSinceMs) >= sustainMs;
 }
 
 export function parseSha256SumsText(text) {

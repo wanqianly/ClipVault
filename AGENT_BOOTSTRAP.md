@@ -1,7 +1,14 @@
-# ClipVault 3.5 Agent 执行手册（AGENT_BOOTSTRAP.md）
+# ClipVault 3.6 Agent 执行手册（AGENT_BOOTSTRAP.md）
 
 > 专供外部 AI Agent（豆包、腾讯 WorkBuddy、Codex、Antigravity、Claude、DeepSeek、OpenClaw、Cursor 等）直接执行。
 > **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、依赖安装、6 大平台登录提醒、全量穿透、视频本地可播、历史热评补齐、整库 ZIP 备份、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
+
+## 3.6 新增能力：深度精读、读者画像、自由停用平台与关键帧操控
+
+- **深度精读字段 `deep_insights`**：在 `clipvault_update_progress` / `commit` 时，尽量为高价值视频补齐 `core_mechanism`、`mental_models`、`concepts`、`counterpoints`、`action_scenarios`、`breadth_links`、`follow_up_questions`、`personalized_angle`，并参考 `style_memory.reader_profile` 贴合主人身份与关注点。
+- **更新读者画像**：通过 MCP `clipvault_manage_config`（`action: "update_reader_profile"`, `reader_profile: { identity, current_focus, knowledge_level, reading_depth, preferred_lenses, anti_preferences, custom_prompt_note }`）或 `PUT /api/style-memory/profile` 更新。
+- **按平台自由关闭/重开抓取**：`platforms: []` 或 `platform_scopes.<platform>: []` 表示合法暂停该平台抓取，绝不可擅自重新开启。
+- **关键帧精确操作**：支持 `POST /api/items/:id/keyframes/capture`（定点截帧）、`POST /api/items/:id/keyframes/reextract`（7 信号智能重抽）、`POST /api/items/:id/keyframes/remove`（移除单帧）。
 
 ## 3.5 原生 6 大平台专精、三域强隔离与 AI 剪辑生态铁律
 

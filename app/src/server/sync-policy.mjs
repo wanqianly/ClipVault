@@ -32,8 +32,14 @@ export const PLATFORM_SCOPE_DISPLAY = {
 export function getPlatformEffectiveScopes(platform, fallbackScopes = ['favorite'], platformScopes = null) {
   const p = String(platform || 'douyin').trim().toLowerCase();
   const supported = PLATFORM_SUPPORTED_SCOPES[p] || ['favorite', 'like'];
+  const hasExplicitPlatformEntry =
+    Boolean(platformScopes && typeof platformScopes === 'object' && Object.prototype.hasOwnProperty.call(platformScopes, p)) &&
+    Array.isArray(platformScopes[p]);
+  if (hasExplicitPlatformEntry && platformScopes[p].length === 0) {
+    return [];
+  }
   const raw =
-    platformScopes && typeof platformScopes === 'object' && Array.isArray(platformScopes[p]) && platformScopes[p].length > 0
+    hasExplicitPlatformEntry && platformScopes[p].length > 0
       ? platformScopes[p]
       : Array.isArray(fallbackScopes) && fallbackScopes.length > 0
         ? fallbackScopes
@@ -44,6 +50,9 @@ export function getPlatformEffectiveScopes(platform, fallbackScopes = ['favorite
 }
 
 export function formatPlatformScopesSummary(platforms = ['douyin'], fallbackScopes = ['favorite'], platformScopes = null) {
+  if (Array.isArray(platforms) && platforms.length === 0) {
+    return '已暂停全部平台抓取';
+  }
   const list = (Array.isArray(platforms) && platforms.length > 0 ? platforms : ['douyin'])
     .map((p) => String(p || '').trim().toLowerCase())
     .filter(Boolean);
@@ -51,6 +60,7 @@ export function formatPlatformScopesSummary(platforms = ['douyin'], fallbackScop
     .map((p) => {
       const name = PLATFORM_SHORT_NAMES[p] || p;
       const eff = getPlatformEffectiveScopes(p, fallbackScopes, platformScopes);
+      if (eff.length === 0) return `${name}(已关闭)`;
       const disp = PLATFORM_SCOPE_DISPLAY[p] || { favorite: '收藏', like: '喜爱', both: '收藏+喜爱' };
       const label = eff.includes('favorite') && eff.includes('like')
         ? disp.both
@@ -203,7 +213,8 @@ export function classifySyncScopes({
 } = {}) {
   const requestedKeys = [];
   const seen = new Set();
-  for (const p of (Array.isArray(platforms) ? platforms : ['douyin'])) {
+  const platformList = Array.isArray(platforms) ? platforms : ['douyin'];
+  for (const p of platformList) {
     const pn = String(p || '').trim().toLowerCase();
     if (!pn) continue;
     const pScopes = getPlatformEffectiveScopes(pn, scopes, platformScopes);
@@ -216,6 +227,14 @@ export function classifySyncScopes({
         requestedKeys.push(k);
       }
     }
+  }
+  if (requestedKeys.length === 0) {
+    return {
+      requestedScopeKeys: [],
+      coldStartScopeKeys: [],
+      incrementalScopeKeys: [],
+      effectiveMode: 'paused',
+    };
   }
   const initSet = new Set((Array.isArray(initializedScopes) ? initializedScopes : []).map((x) => String(x || '').trim().toLowerCase()));
   if (forceMode === 'incremental') {

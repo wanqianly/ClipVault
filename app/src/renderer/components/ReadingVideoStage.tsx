@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Camera,
   ChevronLeft,
   ChevronRight,
   DownloadCloud,
@@ -14,14 +15,18 @@ import {
   Play,
   SkipBack,
   SkipForward,
+  Smartphone,
+  Sparkles,
   Star,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { KeyframeItem, VideoItem } from '@/lib/api';
 import {
   cn,
+  copyToClipboard,
   formatCompactNum,
   formatContentType,
   parseTimecodeToSeconds,
@@ -101,6 +106,16 @@ interface ReadingVideoStageProps {
   onSetLightboxFrame: (frame: KeyframeItem | null) => void;
   onSetCoverFrame: (frame: KeyframeItem) => void;
   onPatch: (id: number, patch: Record<string, unknown>) => void;
+  isPortraitVideo?: boolean;
+  portraitAdaptEnabled?: boolean;
+  portraitAdapted?: boolean;
+  onTogglePortraitAdapt?: () => void;
+  onMediaAspectDetected?: (w: number, h: number) => void;
+  capturingFrame?: boolean;
+  reextractingFrames?: boolean;
+  onCaptureKeyframe?: () => void;
+  onReextractKeyframes?: () => void;
+  onRemoveKeyframe?: (frame: KeyframeItem) => void;
 }
 
 export function ReadingVideoStage({
@@ -157,6 +172,16 @@ export function ReadingVideoStage({
   onSetLightboxFrame,
   onSetCoverFrame,
   onPatch,
+  isPortraitVideo = false,
+  portraitAdaptEnabled = false,
+  portraitAdapted = false,
+  onTogglePortraitAdapt,
+  onMediaAspectDetected,
+  capturingFrame = false,
+  reextractingFrames = false,
+  onCaptureKeyframe,
+  onReextractKeyframes,
+  onRemoveKeyframe,
 }: ReadingVideoStageProps) {
   return (
     <motion.section
@@ -322,6 +347,9 @@ export function ReadingVideoStage({
                 preload="metadata"
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    onMediaAspectDetected?.(v.videoWidth, v.videoHeight);
+                  }
                   if (Number.isFinite(v.duration) && v.duration > 0) onSetMediaDuration(v.duration);
                   v.playbackRate = playbackRate;
                   v.volume = volume;
@@ -365,12 +393,34 @@ export function ReadingVideoStage({
                 className="relative z-10 w-full h-full object-contain cursor-pointer drop-shadow-[0_14px_34px_rgba(0,0,0,0.6)]"
               />
               <div className="absolute top-3 inset-x-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md">
-                  <Film className="w-3 h-3 text-emerald-300" />
-                  <span>本地视觉无损缓存 · 秒播秒跳</span>
-                </span>
+                <div className="flex items-center gap-1.5 pointer-events-auto">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md">
+                    <Film className="w-3 h-3 text-emerald-300" />
+                    <span>{portraitAdapted ? '竖屏双栏适配' : '本地视觉无损缓存 · 秒播秒跳'}</span>
+                  </span>
+                  {isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
+                    <button
+                      type="button"
+                      data-portrait-adapt-toggle="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePortraitAdapt();
+                      }}
+                      title="切换双栏竖屏视频自适应宽度（默认关闭，状态持久记忆）"
+                      className={cn(
+                        'inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-semibold border backdrop-blur-md cursor-pointer transition-colors',
+                        portraitAdaptEnabled
+                          ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] border-white/30'
+                          : 'bg-black/58 text-white/88 border-white/20 hover:bg-black/78'
+                      )}
+                    >
+                      <Smartphone className="w-3 h-3" />
+                      <span>{portraitAdaptEnabled ? '竖屏适配：开' : '竖屏适配：关'}</span>
+                    </button>
+                  )}
+                </div>
                 {currentChapter && (
-                  <span className="max-w-[52%] truncate px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[var(--cv-accent)]/90 text-white shadow-sm backdrop-blur-md">
+                  <span className="max-w-[46%] truncate px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[var(--cv-accent)]/90 text-white shadow-sm backdrop-blur-md">
                     {currentChapter.tc ? `${currentChapter.tc} · ` : ''}
                     {currentChapter.text}
                   </span>
@@ -410,6 +460,12 @@ export function ReadingVideoStage({
                 <img
                   src={currentSlide ? safeMediaSrc(currentSlide.src) : coverUrl}
                   alt={item.title}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      onMediaAspectDetected?.(img.naturalWidth, img.naturalHeight);
+                    }
+                  }}
                   onClick={() => {
                     if (currentSlide) onSetLightboxFrame(currentSlide);
                   }}
@@ -435,6 +491,22 @@ export function ReadingVideoStage({
                 </span>
 
                 <div className="flex items-center gap-1.5">
+                  {isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
+                    <button
+                      type="button"
+                      data-portrait-adapt-toggle="true"
+                      onClick={onTogglePortraitAdapt}
+                      className={cn(
+                        'inline-flex items-center gap-1 h-8 px-2.5 rounded-full text-[11px] font-semibold border backdrop-blur-md cursor-pointer transition-colors',
+                        portraitAdaptEnabled
+                          ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] border-white/30'
+                          : 'bg-black/58 text-white/90 border-white/20 hover:bg-black/78'
+                      )}
+                    >
+                      <Smartphone className="w-3 h-3" />
+                      <span>{portraitAdaptEnabled ? '竖屏适配：开' : '竖屏适配：关'}</span>
+                    </button>
+                  )}
                   {item.url && !isNoteOrArticle && (
                     <button
                       type="button"
@@ -679,11 +751,50 @@ export function ReadingVideoStage({
         )}
 
         {/* SYNCED HORIZONTAL KEYFRAME FILMSTRIP */}
-        {(keyframes.length > 0 || sheetUrl) && (
+        {(keyframes.length > 0 || sheetUrl || localVideoSrc) && (
           <div data-snap="filmstrip" className="shrink-0 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-[var(--cv-ink-muted)]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--cv-ink-muted)]">
               <span className="font-semibold">关键帧同步胶片带（点击秒跳画面）</span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {localVideoSrc && onCaptureKeyframe && (
+                  <button
+                    type="button"
+                    disabled={capturingFrame}
+                    onClick={onCaptureKeyframe}
+                    title="从当前播放时间点直接截取一张高清关键帧"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {capturingFrame ? <Loader2 className="w-3 h-3 animate-spin" /> : <Camera className="w-3 h-3" />}
+                    <span>+ 截当前帧</span>
+                  </button>
+                )}
+                {localVideoSrc && onReextractKeyframes && (
+                  <button
+                    type="button"
+                    disabled={reextractingFrames}
+                    onClick={onReextractKeyframes}
+                    title="使用 v3.6 七信号智能引擎重新抽取关键帧"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {reextractingFrames ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                    <span>✦ 智能重抽</span>
+                  </button>
+                )}
+                {localVideoSrc && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ts = formatClock(effectiveTimeSec);
+                      const prompt = `请帮我为 ClipVault 视频 id=${item.id}《${item.title}》在时间点 ${ts} 附近定点抽取关键帧，并附上简洁准确的画面说明（调用 POST /api/items/${item.id}/keyframes/capture 或重新分析该片段）。`;
+                      const ok = await copyToClipboard(prompt);
+                      if (ok) toast.success(`已复制定点抽帧指令（${ts}），发给 Agent 即可`);
+                    }}
+                    title="复制当前时间点指令发给 Agent 定点抽帧"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[10.5px] font-medium cursor-pointer"
+                  >
+                    <span>让 Agent 定点抽</span>
+                  </button>
+                )}
                 {sheetUrl && keyframes.length > 0 && (
                   <button
                     type="button"
@@ -728,18 +839,24 @@ export function ReadingVideoStage({
                         onDoubleClick={() => onSetLightboxFrame(kf)}
                         title={kf.caption ? `${kf.timestamp} ${kf.caption}（双击放大）` : `${kf.timestamp}（双击放大）`}
                         className={cn(
-                          'block w-[108px] rounded-[9px] overflow-hidden border bg-[var(--cv-surface)] text-left cursor-pointer transition-all',
+                          'block rounded-[9px] overflow-hidden border bg-[var(--cv-surface)] text-left cursor-pointer transition-all',
+                          portraitAdapted ? 'w-[76px]' : 'w-[108px]',
                           active
                             ? 'border-[var(--cv-accent)] ring-2 ring-[var(--cv-accent)]/35'
                             : 'border-[var(--cv-border)] hover:border-[var(--cv-border-strong)] opacity-85 hover:opacity-100'
                         )}
                       >
-                        <div className="relative aspect-video bg-[var(--cv-inset)]">
+                        <div className={cn('relative bg-[var(--cv-inset)]', portraitAdapted ? 'aspect-[9/14]' : 'aspect-video')}>
                           {src && <img src={src} alt={kf.caption || ''} className="w-full h-full object-cover" />}
                           <span className="font-mono-num absolute bottom-1 right-1 px-1.5 py-0.2 rounded bg-black/72 text-white text-[9.5px] font-semibold">
                             {kf.timestamp || `#${idx + 1}`}
                           </span>
                         </div>
+                        {kf.caption && (
+                          <div className="px-1.5 py-1 text-[9.5px] text-[var(--cv-ink-2)] truncate border-t border-[var(--cv-border)]">
+                            {kf.caption}
+                          </div>
+                        )}
                       </button>
                       <button
                         type="button"
@@ -757,6 +874,20 @@ export function ReadingVideoStage({
                       >
                         {isCover ? '封面' : '设封面'}
                       </button>
+                      {onRemoveKeyframe && keyframes.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveKeyframe(kf);
+                          }}
+                          title="移除这张关键帧"
+                          aria-label="移除关键帧"
+                          className="absolute top-1 right-1 w-4.5 h-4.5 rounded-full bg-black/70 hover:bg-rose-600 text-white flex items-center justify-center opacity-0 group-hover/kf:opacity-100 focus-visible:opacity-100 cursor-pointer transition-opacity"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      )}
                     </div>
                   );
                 })}

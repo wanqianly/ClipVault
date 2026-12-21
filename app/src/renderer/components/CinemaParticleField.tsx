@@ -600,6 +600,43 @@ function drawRoundedRectPath(
   ctx.roundRect(x, y, w, h, Math.max(0, r));
 }
 
+function isCanvasSafeMedia(media: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null | undefined): boolean {
+  if (!media || typeof window === 'undefined') return false;
+  if (media instanceof HTMLCanvasElement) return true;
+  if (media instanceof HTMLVideoElement) {
+    const s = media.currentSrc || media.src || '';
+    if (!s || s.startsWith('blob:') || s.startsWith('/')) return true;
+    try {
+      return new URL(s, window.location.href).origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+  if (media instanceof HTMLImageElement) {
+    const s = media.currentSrc || media.src || '';
+    if (!s) return false;
+    if (s.startsWith('data:') || s.startsWith('blob:') || s.startsWith('/')) return true;
+    try {
+      return new URL(s, window.location.href).origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isSameOriginUrl(raw?: string): boolean {
+  if (!raw || typeof window === 'undefined') return false;
+  const s = raw.trim();
+  if (!s) return false;
+  if (s.startsWith('/') || s.startsWith('data:') || s.startsWith('blob:')) return true;
+  try {
+    return new URL(s, window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function isOpaqueCssColor(color: string): boolean {
   if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') return false;
   return true;
@@ -877,7 +914,8 @@ function paintDomAccurateSnapshot(
   ctx.fillStyle = '#080B13';
   ctx.fillRect(stageR.x, stageR.y, stageR.w, stageR.h);
 
-  const media = opts.mediaSource || loadedCover || null;
+  const rawMedia = opts.mediaSource || loadedCover || null;
+  const media = rawMedia && isCanvasSafeMedia(rawMedia) ? rawMedia : null;
   if (media) {
     try {
       const mw =
@@ -1573,13 +1611,34 @@ export const CinemaParticleField = React.memo(
           swapRB = true;
         } else {
           if (!snapCanvasRef.current) snapCanvasRef.current = document.createElement('canvas');
-          paintDomAccurateSnapshot(snapCanvasRef.current, opts, rect, isDark, null);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, snapCanvasRef.current);
+          const safeOpts: CinemaParticleTrigger =
+            opts.mediaSource && !isCanvasSafeMedia(opts.mediaSource)
+              ? { ...opts, mediaSource: null }
+              : opts;
+          try {
+            paintDomAccurateSnapshot(snapCanvasRef.current, safeOpts, rect, isDark, null);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, snapCanvasRef.current);
+          } catch {
+            // Recreate clean untainted canvas and retry without any media texture (never crash React!)
+            try {
+              snapCanvasRef.current = document.createElement('canvas');
+              paintDomAccurateSnapshot(
+                snapCanvasRef.current,
+                { ...safeOpts, mediaSource: null, coverSrc: '' },
+                rect,
+                isDark,
+                null
+              );
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, snapCanvasRef.current);
+            } catch {
+              clearRevealMask(opts.revealEl);
+              return;
+            }
+          }
 
-          if (!opts.mediaSource && opts.coverSrc) {
+          if (!safeOpts.mediaSource && safeOpts.coverSrc && isSameOriginUrl(safeOpts.coverSrc)) {
             const token = ++coverLoadTokenRef.current;
             const img = new Image();
-            img.crossOrigin = 'anonymous';
             img.onload = () => {
               if (token !== coverLoadTokenRef.current) return;
               if (opts.domShell && !opts.domShell.isConnected) return;
@@ -1587,11 +1646,15 @@ export const CinemaParticleField = React.memo(
               const snap = snapCanvasRef.current;
               const sim = simRef.current;
               if (!b || b.gl.isContextLost() || !snap || !sim) return;
-              paintDomAccurateSnapshot(snap, opts, sim.rect, sim.isDark, img);
-              b.gl.bindTexture(b.gl.TEXTURE_2D, b.texture);
-              b.gl.texImage2D(b.gl.TEXTURE_2D, 0, b.gl.RGBA, b.gl.RGBA, b.gl.UNSIGNED_BYTE, snap);
+              try {
+                paintDomAccurateSnapshot(snap, safeOpts, sim.rect, sim.isDark, img);
+                b.gl.bindTexture(b.gl.TEXTURE_2D, b.texture);
+                b.gl.texImage2D(b.gl.TEXTURE_2D, 0, b.gl.RGBA, b.gl.RGBA, b.gl.UNSIGNED_BYTE, snap);
+              } catch {
+                // Keep previous safe frame if upload fails
+              }
             };
-            img.src = opts.coverSrc;
+            img.src = safeOpts.coverSrc;
           }
         }
 

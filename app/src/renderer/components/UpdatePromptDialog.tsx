@@ -28,16 +28,18 @@ interface DesktopUpdaterBridge {
     filename: string;
     version: string;
     useMirror?: boolean;
+    routeMode?: 'auto' | 'mirror' | 'direct';
     expectedSha256?: string;
   }) => Promise<{ ok: boolean; filePath?: string; error?: string; cancelled?: boolean; sha256Verified?: boolean; routeLabel?: string }>;
   cancelUpdateDownload?: () => Promise<{ ok: boolean }>;
+  switchUpdateRoute?: () => Promise<{ ok: boolean; error?: string }>;
   installDownloadedUpdate?: (opts: { filePath: string }) => Promise<{ ok: boolean; error?: string }>;
   revealPath?: (p: string) => Promise<boolean>;
   onUpdateDownloadProgress?: (cb: (p: UpdateDownloadProgress) => void) => () => void;
 }
 
 interface UpdateDownloadProgress {
-  status: 'idle' | 'downloading' | 'verifying' | 'ready' | 'error' | 'cancelled';
+  status: 'idle' | 'probing' | 'downloading' | 'verifying' | 'ready' | 'error' | 'cancelled';
   filename?: string;
   version?: string;
   filePath?: string;
@@ -45,6 +47,7 @@ interface UpdateDownloadProgress {
   totalBytes?: number;
   percent?: number;
   speedBps?: number;
+  probedSpeedBps?: number;
   etaSec?: number;
   error?: string;
   sha256?: string;
@@ -140,25 +143,25 @@ export function UpdatePromptDialog({
       : {
           ok: true,
           auto_push_enabled: updateInfo?.auto_push_enabled ?? true,
-          current_version: updateInfo?.current_version || '3.5.0',
-          latest_version: '3.5.1',
+          current_version: updateInfo?.current_version || '3.6.0',
+          latest_version: '3.6.1',
           has_update: true,
           should_prompt: true,
           dismissed_version: '',
-          release_name: 'ClipVault v3.5.1 · 应用内直下更新预览',
+          release_name: 'ClipVault v3.6.1 · 智能测速直下更新预览',
           release_notes:
-            '• 升级多源国内加速镜像与系统代理下载引擎，自动回退更稳\n• 个人知识沉淀池与精密双层堆叠：删视频不丢笔记，永久留存关键帧\n• 应用内直接下载安装包并校验重启，告别手动去 GitHub 翻找',
+            '• 并发测速 7 条下载线路，自动分配最快节点，慢速自动无缝切换（支持断点续传）\n• 深度精读引擎 + 个性化读者画像 + 双栏竖屏视频自适应选项\n• 全局白屏防护与按平台自由关闭/重开抓取范围',
           release_url: updateInfo?.release_url || 'https://github.com/wanqianly/ClipVault/releases',
           repo_url: updateInfo?.repo_url || 'https://github.com/wanqianly/ClipVault',
           published_at: new Date().toISOString(),
           assets: [
             {
-              name: 'ClipVault-Setup-3.5.1.exe',
+              name: 'ClipVault-Setup-3.6.1.exe',
               size: 145 * 1024 * 1024,
               url: 'https://github.com/wanqianly/ClipVault/releases',
             },
             {
-              name: 'ClipVault-3.5.1-Portable.exe',
+              name: 'ClipVault-3.6.1-Portable.exe',
               size: 134 * 1024 * 1024,
               url: 'https://github.com/wanqianly/ClipVault/releases',
             },
@@ -206,9 +209,9 @@ export function UpdatePromptDialog({
 
   const visibleNotes = expanded ? noteLines.slice(0, 14) : noteLines.slice(0, 3);
 
-  const handleStartInAppDownload = async (useMirror = false) => {
+  const handleStartInAppDownload = async (routeMode: 'auto' | 'mirror' | 'direct' = 'auto') => {
     if (previewMode && !updateInfo?.has_update) {
-      toast.info('当前已是最新版本（这是更新推送卡片的效果预览）；未来发现新版时可点此在应用内直接下载安装');
+      toast.info('当前已是最新版本（这是更新推送卡片的效果预览）；未来发现新版时会自动并发测速选最快线路下载');
       return;
     }
     if (!activeAsset) {
@@ -219,21 +222,23 @@ export function UpdatePromptDialog({
       onOpenExternal(activeAsset.url);
       return;
     }
-    setLastUseMirror(useMirror);
+    setLastUseMirror(routeMode === 'mirror');
     setConfirmInstallOpen(false);
     setDlState({
-      status: 'downloading',
+      status: routeMode === 'auto' ? 'probing' : 'downloading',
       filename: activeAsset.name,
       version: displayInfo.latest_version,
       percent: 0,
       receivedBytes: 0,
       totalBytes: activeAsset.size || 0,
+      routeLabel: routeMode === 'auto' ? '正在并发测速 7 条线路，自动分配最快节点...' : undefined,
     });
     const res = await desktopBridge.downloadUpdate({
       url: activeAsset.url,
       filename: activeAsset.name,
       version: displayInfo.latest_version,
-      useMirror,
+      useMirror: routeMode === 'mirror',
+      routeMode,
       expectedSha256: activeAsset.sha256 || '',
     });
     if (!res.ok && !res.cancelled) {
@@ -244,6 +249,12 @@ export function UpdatePromptDialog({
         error: res.error || '下载失败，请切换加速线路重试',
       });
     }
+  };
+
+  const handleSwitchRouteNow = async () => {
+    if (!desktopBridge?.switchUpdateRoute) return;
+    await desktopBridge.switchUpdateRoute();
+    toast.info('正在无缝切换到下一条最快线路（保留已下进度）');
   };
 
   const handleCancelDownload = async () => {
@@ -265,7 +276,7 @@ export function UpdatePromptDialog({
     }
   };
 
-  const isBusy = dlState.status === 'downloading' || dlState.status === 'verifying';
+  const isBusy = dlState.status === 'probing' || dlState.status === 'downloading' || dlState.status === 'verifying';
 
   return (
     <AnimatePresence>
@@ -395,40 +406,54 @@ export function UpdatePromptDialog({
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--cv-ink)] truncate">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--cv-accent)] shrink-0" />
                     <span className="truncate">
-                      {dlState.status === 'verifying'
-                        ? '正在进行 SHA-256 与 PE 完整性校验...'
-                        : `正在下载 ${dlState.filename || ''}`}
+                      {dlState.status === 'probing'
+                        ? '正在并发测速 7 条下载线路，自动分配最快节点...'
+                        : dlState.status === 'verifying'
+                          ? '正在进行 SHA-256 与 PE 完整性校验...'
+                          : `正在下载 ${dlState.filename || ''}`}
                     </span>
                   </span>
                   <span className="font-mono-num font-bold text-[var(--cv-accent)] shrink-0">
-                    {(dlState.percent ?? 0).toFixed(1)}%
+                    {dlState.status === 'probing' ? '测速中' : `${(dlState.percent ?? 0).toFixed(1)}%`}
                   </span>
                 </div>
                 {dlState.routeLabel && (
                   <div className="text-[10.5px] text-[var(--cv-ink-muted)] truncate">
-                    线路：{dlState.routeLabel}（支持系统代理直连 + 4 条加速镜像自动回退）
+                    {dlState.status === 'probing'
+                      ? dlState.routeLabel
+                      : `当前线路：${dlState.routeLabel} · 已自动优选（<150 KB/s 自动切换并续传）`}
                   </div>
                 )}
                 <div className="h-2 rounded-full bg-[var(--cv-surface)] overflow-hidden border border-[var(--cv-border)]">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-[var(--cv-accent)] to-emerald-500 transition-[width] duration-200"
-                    style={{ width: `${Math.max(4, Math.min(100, dlState.percent || 0))}%` }}
+                    style={{ width: `${dlState.status === 'probing' ? 12 : Math.max(4, Math.min(100, dlState.percent || 0))}%` }}
                   />
                 </div>
                 <div className="flex items-center justify-between text-[10.5px] text-[var(--cv-ink-muted)] font-mono-num">
                   <span>
-                    {formatAssetMb(dlState.receivedBytes)}
-                    {dlState.totalBytes ? ` / ${formatAssetMb(dlState.totalBytes)}` : ''}
-                    {dlState.speedBps ? ` · ${formatSpeed(dlState.speedBps)}` : ''}
-                    {dlState.etaSec ? ` · 约剩 ${dlState.etaSec}s` : ''}
+                    {dlState.status === 'probing'
+                      ? '自动比较官方直连与 6 条国内/港澳加速节点...'
+                      : `${formatAssetMb(dlState.receivedBytes)}${dlState.totalBytes ? ` / ${formatAssetMb(dlState.totalBytes)}` : ''}${dlState.speedBps ? ` · ${formatSpeed(dlState.speedBps)}` : ''}${dlState.etaSec ? ` · 约剩 ${dlState.etaSec}s` : ''}`}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCancelDownload()}
-                    className="text-[var(--cv-danger)] hover:underline font-sans cursor-pointer"
-                  >
-                    取消下载
-                  </button>
+                  <div className="flex items-center gap-2 font-sans shrink-0">
+                    {dlState.status === 'downloading' && desktopBridge?.switchUpdateRoute && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSwitchRouteNow()}
+                        className="text-[var(--cv-accent)] hover:underline cursor-pointer"
+                      >
+                        换更快线路
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelDownload()}
+                      className="text-[var(--cv-danger)] hover:underline cursor-pointer"
+                    >
+                      取消下载
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -444,10 +469,10 @@ export function UpdatePromptDialog({
                     size="sm"
                     variant="primary"
                     className="h-7 px-2.5 text-[11px]"
-                    onClick={() => void handleStartInAppDownload(lastUseMirror ? false : true)}
+                    onClick={() => void handleStartInAppDownload(lastUseMirror ? 'auto' : 'mirror')}
                   >
                     <RefreshCw className="w-3 h-3" />
-                    <span>{lastUseMirror ? '重新全线路重试' : '优先国内镜像重试'}</span>
+                    <span>{lastUseMirror ? '重新并发测速重试' : '优先国内镜像重试'}</span>
                   </Button>
                   <Button
                     size="sm"
@@ -530,21 +555,21 @@ export function UpdatePromptDialog({
                   size="sm"
                   variant="primary"
                   className="flex-1 min-w-[170px] justify-center"
-                  onClick={() => void handleStartInAppDownload(false)}
+                  onClick={() => void handleStartInAppDownload('auto')}
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>
-                    {hasNativeDownloader ? '应用内直接下载更新' : '下载新版安装包'}
+                    {hasNativeDownloader ? '智能测速并下载更新' : '下载新版安装包'}
                   </span>
                 </Button>
                 {hasNativeDownloader && (
                   <Button
                     size="sm"
                     variant="subtle"
-                    title="若 GitHub 直连较慢，可直接走加速镜像在应用内下载"
-                    onClick={() => void handleStartInAppDownload(true)}
+                    title="跳过测速直接从国内镜像线路开始下载"
+                    onClick={() => void handleStartInAppDownload('mirror')}
                   >
-                    加速直下
+                    镜像优先
                   </Button>
                 )}
                 <Button

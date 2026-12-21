@@ -20,6 +20,7 @@ import {
   Heart,
   Info,
   KeyRound,
+  Loader2,
   MessageSquareHeart,
   Palette,
   Play,
@@ -43,6 +44,7 @@ import {
   type AppConfig,
   type FeedbackStatus,
   type IntegrationInfo,
+  type ReaderProfile,
   type StorageStatus,
   type StyleMemory,
   type UpdateCheckResult,
@@ -75,6 +77,8 @@ import {
   type SceneFxChoice,
   type SceneFxKey,
 } from '@/lib/fxPreferences';
+import { setPortraitAdaptEnabled, usePortraitAdaptEnabled } from '@/lib/readingPrefs';
+import { CLIPVAULT_BUILD_META, formatVersionIterationLabel } from '@/lib/buildMeta';
 
 interface DesktopBridge {
   isDesktop?: boolean;
@@ -117,6 +121,7 @@ interface SettingsModalProps {
   onStartTour?: (mode: 'brief' | 'detailed') => void;
   onLaunchDemoVideo?: () => void;
   onOpenAiEditing?: () => void;
+  onReaderProfileSaved?: (profile: ReaderProfile) => void;
 }
 
 const THEMES: Array<{
@@ -258,12 +263,25 @@ export function SettingsModal({
   onStartTour,
   onLaunchDemoVideo,
   onOpenAiEditing,
+  onReaderProfileSaved,
 }: SettingsModalProps) {
+  const portraitAdaptEnabled = usePortraitAdaptEnabled();
   const [tab, setTab] = React.useState<SettingsTabId>(defaultTab);
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
+  const [profileDraft, setProfileDraft] = React.useState<ReaderProfile>({
+    identity: '',
+    current_focus: '',
+    knowledge_level: 'intermediate',
+    reading_depth: 'balanced',
+    preferred_lenses: ['底层原理', '实操落地', '反例避坑'],
+    anti_preferences: '',
+    custom_prompt_note: '',
+  });
+  const [lensesInput, setLensesInput] = React.useState('底层原理，实操落地，反例避坑');
+  const [savingProfile, setSavingProfile] = React.useState(false);
   const [ruleInput, setRuleInput] = React.useState('');
   const [autoLaunch, setAutoLaunch] = React.useState(false);
-  const [appVersion, setAppVersion] = React.useState('3.5.0');
+  const [appVersion, setAppVersion] = React.useState<string>(CLIPVAULT_BUILD_META.version);
   const [dataDir, setDataDir] = React.useState('');
   const [savingStorage, setSavingStorage] = React.useState(false);
   const [pruning, setPruning] = React.useState(false);
@@ -308,8 +326,50 @@ export function SettingsModal({
     try {
       const data = await api.getStyleMemory();
       setStyleMem(data);
+      if (data.reader_profile) {
+        setProfileDraft({
+          identity: data.reader_profile.identity || '',
+          current_focus: data.reader_profile.current_focus || '',
+          knowledge_level: data.reader_profile.knowledge_level || 'intermediate',
+          reading_depth: data.reader_profile.reading_depth || 'balanced',
+          preferred_lenses: Array.isArray(data.reader_profile.preferred_lenses) ? data.reader_profile.preferred_lenses : [],
+          anti_preferences: data.reader_profile.anti_preferences || '',
+          custom_prompt_note: data.reader_profile.custom_prompt_note || '',
+        });
+        setLensesInput((data.reader_profile.preferred_lenses || []).join('，'));
+      }
     } catch {}
   }, []);
+
+  const handleSaveProfile = async (override?: Partial<ReaderProfile>) => {
+    setSavingProfile(true);
+    try {
+      const nextLenses = override?.preferred_lenses
+        ? override.preferred_lenses
+        : lensesInput
+            .split(/[,，、;\n]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 8);
+      const payload: Partial<ReaderProfile> = {
+        ...profileDraft,
+        ...override,
+        preferred_lenses: nextLenses,
+      };
+      const res = await api.saveReaderProfile(payload);
+      setStyleMem(res);
+      if (res.reader_profile) {
+        setProfileDraft(res.reader_profile);
+        setLensesInput((res.reader_profile.preferred_lenses || []).join('，'));
+        onReaderProfileSaved?.(res.reader_profile);
+      }
+      toast.success('已保存 Agent 个性化画像，后续精读与复制指令将自动对齐');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存画像失败');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   const loadAdapters = React.useCallback(async () => {
     try {
@@ -356,22 +416,28 @@ export function SettingsModal({
     const next = has
       ? platformDraft.platforms.filter((p) => p !== id)
       : [...platformDraft.platforms, id];
-    if (next.length === 0) {
-      toast.info('至少需要保留 1 个视频平台');
-      return;
-    }
     setPlatformDraft({ ...platformDraft, platforms: next });
   };
 
-  const setDraftScopeMode = (mode: 'favorite' | 'like' | 'both') => {
+  const setDraftScopeMode = (mode: 'off' | 'favorite' | 'like' | 'both') => {
     if (!platformDraft) return;
-    const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
+    const targetIds = platformDraft.platforms.length > 0 ? platformDraft.platforms : adapters.map((a) => a.id);
     const nextMap: Record<string, Array<'favorite' | 'like'>> = { ...(platformDraft.platform_scopes || {}) };
-    for (const pid of platformDraft.platforms) {
+    if (mode === 'off') {
+      for (const pid of targetIds) nextMap[pid] = [];
+      setPlatformDraft({
+        ...platformDraft,
+        platform_scopes: nextMap,
+        scope_confirmed: true,
+      });
+      return;
+    }
+    const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
+    for (const pid of targetIds) {
       nextMap[pid] = pid === 'channels' ? ['favorite'] : [...scopes];
     }
     const union = ['favorite', 'like'].filter((s) =>
-      platformDraft.platforms.some((pid) => (nextMap[pid] || []).includes(s as 'favorite' | 'like'))
+      targetIds.some((pid) => (nextMap[pid] || []).includes(s as 'favorite' | 'like'))
     ) as Array<'favorite' | 'like'>;
     setPlatformDraft({
       ...platformDraft,
@@ -381,28 +447,52 @@ export function SettingsModal({
     });
   };
 
-  const setPlatformDraftScope = (platformId: string, mode: 'favorite' | 'like' | 'both') => {
+  const setPlatformDraftScope = (platformId: string, mode: 'off' | 'favorite' | 'like' | 'both') => {
     if (!platformDraft) return;
     const pid = String(platformId || '').trim().toLowerCase();
     const scopes: Array<'favorite' | 'like'> =
-      pid === 'channels' ? ['favorite'] : mode === 'both' ? ['favorite', 'like'] : [mode];
+      mode === 'off'
+        ? []
+        : pid === 'channels'
+          ? ['favorite']
+          : mode === 'both'
+            ? ['favorite', 'like']
+            : [mode];
     const nextMap: Record<string, Array<'favorite' | 'like'>> = {
       ...(platformDraft.platform_scopes || {}),
       [pid]: scopes,
     };
     const union = ['favorite', 'like'].filter((s) =>
       platformDraft.platforms.some((p) => {
-        const eff = nextMap[p] && nextMap[p].length > 0 ? nextMap[p] : platformDraft.scopes;
-        return p === 'channels' ? s === 'favorite' : eff.includes(s as 'favorite' | 'like');
+        const hasKey = Object.prototype.hasOwnProperty.call(nextMap, p) && Array.isArray(nextMap[p]);
+        const eff = hasKey ? nextMap[p] : platformDraft.scopes;
+        return p === 'channels' ? eff.length > 0 && s === 'favorite' : eff.includes(s as 'favorite' | 'like');
       })
     ) as Array<'favorite' | 'like'>;
     setPlatformDraft({
       ...platformDraft,
-      scopes: union.length ? union : ['favorite'],
+      scopes: union.length ? union : (platformDraft.scopes?.length ? platformDraft.scopes : ['favorite']),
       platform_scopes: nextMap,
       scope_confirmed: true,
     });
   };
+
+  const platformDraftDirty = React.useMemo(() => {
+    if (!platformDraft || !config) return false;
+    return JSON.stringify({
+      p: platformDraft.platforms,
+      s: platformDraft.scopes,
+      ps: platformDraft.platform_scopes || {},
+      sc: platformDraft.schedule,
+      top: platformDraft.initial_top_n,
+    }) !== JSON.stringify({
+      p: config.platforms,
+      s: config.scopes,
+      ps: config.platform_scopes || {},
+      sc: config.schedule,
+      top: config.initial_top_n,
+    });
+  }, [platformDraft, config]);
 
   const handleSavePlatformDraft = async () => {
     if (!platformDraft) return;
@@ -630,7 +720,7 @@ export function SettingsModal({
                       { id: 'platforms', label: '平台与抓取', icon: <Plug className="w-3.5 h-3.5" /> },
                       { id: 'storage', label: '视频与存储', icon: <HardDrive className="w-3.5 h-3.5" /> },
                       { id: 'guide', label: '操作指南', icon: <BookOpen className="w-3.5 h-3.5" /> },
-                      { id: 'memory', label: 'AI 风格记忆', icon: <Sparkles className="w-3.5 h-3.5" /> },
+                      { id: 'memory', label: 'Agent 个性化', icon: <Sparkles className="w-3.5 h-3.5" /> },
                       { id: 'about', label: '版本与更新', icon: <Info className="w-3.5 h-3.5" /> },
                     ].map((t) => (
                       <Tabs.Trigger
@@ -943,6 +1033,32 @@ export function SettingsModal({
                       </div>
                     </section>
 
+                    <section
+                      data-portrait-adapt-setting="true"
+                      className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-4"
+                    >
+                      <div>
+                        <div className="font-semibold text-[13.5px] text-[var(--cv-ink)]">
+                          双栏竖屏视频自适应布局
+                        </div>
+                        <p className="text-[12px] text-[var(--cv-ink-muted)] m-0 mt-0.5">
+                          默认关闭。开启后在双栏放映室打开 9:16 竖屏视频时，自动收窄左侧视频栏并加宽右侧精读区，消除大面积黑边；放映室左上角也可随时切换。
+                        </p>
+                      </div>
+                      <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={portraitAdaptEnabled}
+                          onChange={(e) => {
+                            setPortraitAdaptEnabled(e.target.checked);
+                            toast.success(e.target.checked ? '已开启双栏竖屏视频自适应布局' : '已关闭竖屏适配，保持默认比例');
+                          }}
+                          className="w-4 h-4 cursor-pointer accent-[var(--cv-accent)]"
+                        />
+                        <span className="text-[12.5px] font-medium">{portraitAdaptEnabled ? '已开启' : '已关闭'}</span>
+                      </label>
+                    </section>
+
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-4">
                       <div>
                         <div className="font-semibold text-[13.5px] text-[var(--cv-ink)]">
@@ -978,7 +1094,15 @@ export function SettingsModal({
                               <div className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)]">
                                 1. 各平台独立抓取范围总览
                               </div>
-                              <div className="inline-flex items-center gap-1">
+                              <div className="inline-flex items-center gap-1 flex-wrap">
+                                <button
+                                  type="button"
+                                  data-scope-preset="off"
+                                  onClick={() => setDraftScopeMode('off')}
+                                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] hover:border-rose-500/60 hover:text-rose-600 cursor-pointer transition-colors"
+                                >
+                                  全部关闭
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => setDraftScopeMode('favorite')}
@@ -996,7 +1120,11 @@ export function SettingsModal({
                               </div>
                             </div>
                             <div className="flex flex-wrap gap-1.5 min-h-[34px] items-center">
-                              {platformDraft.platforms.map((pid) => {
+                              {platformDraft.platforms.length === 0 ? (
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium bg-[var(--cv-surface)] border border-dashed border-[var(--cv-border-strong)] text-[var(--cv-ink-muted)]">
+                                  已暂停全部平台抓取（可随时点下方卡片重新启用）
+                                </span>
+                              ) : platformDraft.platforms.map((pid) => {
                                 const pMeta = PLATFORM_META[pid] || { short: pid, label: pid };
                                 const scMode = getPlatformScopeMode(platformDraft, pid);
                                 const scMeta = PLATFORM_SCOPE_LABELS[pid] || {
@@ -1004,15 +1132,27 @@ export function SettingsModal({
                                   like: '仅喜爱',
                                   both: '收藏+喜爱',
                                 };
-                                const scText = scMode === 'both' ? scMeta.both : scMode === 'like' ? scMeta.like : scMeta.favorite;
+                                const scText =
+                                  scMode === 'off'
+                                    ? '已关闭'
+                                    : scMode === 'both'
+                                      ? scMeta.both
+                                      : scMode === 'like'
+                                        ? scMeta.like
+                                        : scMeta.favorite;
                                 return (
                                   <span
                                     key={pid}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] text-[11.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink)]"
+                                    className={cn(
+                                      'inline-flex items-center gap-1 px-2 py-1 rounded-[8px] text-[11.5px] font-medium border',
+                                      scMode === 'off'
+                                        ? 'bg-[var(--cv-surface)]/70 border-dashed border-[var(--cv-border)] text-[var(--cv-ink-muted)]'
+                                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink)]'
+                                    )}
                                   >
                                     <span className="font-semibold">{pMeta.short}</span>
                                     <span className="text-[var(--cv-ink-muted)]">·</span>
-                                    <span className={cn(scMode === 'both' ? 'text-[var(--cv-accent)] font-semibold' : 'text-[var(--cv-ink-2)]')}>
+                                    <span className={cn(scMode === 'both' ? 'text-[var(--cv-accent)] font-semibold' : scMode === 'off' ? 'text-[var(--cv-ink-muted)]' : 'text-[var(--cv-ink-2)]')}>
                                       {scText}
                                     </span>
                                   </span>
@@ -1139,7 +1279,21 @@ export function SettingsModal({
                             <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
                               3. 原生专精平台（已内置 {adapters.length} 大平台 · 点击卡片启用/停用）
                             </h3>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => setPlatformDraft({ ...platformDraft, platforms: adapters.map((a) => a.id) })}
+                                className="px-2 py-0.5 rounded-md text-[11px] font-medium border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] cursor-pointer"
+                              >
+                                全部开启
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPlatformDraft({ ...platformDraft, platforms: [] })}
+                                className="px-2 py-0.5 rounded-md text-[11px] font-medium border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-muted)] hover:border-rose-500/60 hover:text-rose-600 cursor-pointer"
+                              >
+                                全部停用
+                              </button>
                               {onOpenPenetrationReports && (
                                 <button
                                   type="button"
@@ -1208,7 +1362,7 @@ export function SettingsModal({
                                       ))}
                                     </div>
                                   )}
-                                  {/* Per-Platform Independent Capture Scope Selector */}
+                                  {/* Per-Platform Independent Capture Scope Selector (Always Closable / Re-openable) */}
                                   <div
                                     data-platform-scope={ad.id}
                                     onClick={(e) => e.stopPropagation()}
@@ -1218,8 +1372,8 @@ export function SettingsModal({
                                       抓取范围
                                     </span>
                                     {(ad.scopes || []).includes('like') ? (
-                                      <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
-                                        {(['favorite', 'like', 'both'] as const).map((scVal) => {
+                                      <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex-wrap">
+                                        {(['off', 'favorite', 'like', 'both'] as const).map((scVal) => {
                                           const curSc = getPlatformScopeMode(platformDraft, ad.id);
                                           const active = curSc === scVal;
                                           const lbls = PLATFORM_SCOPE_LABELS[ad.id] || {
@@ -1227,6 +1381,7 @@ export function SettingsModal({
                                             like: '仅喜爱',
                                             both: '都要',
                                           };
+                                          const txt = scVal === 'off' ? '关闭' : lbls[scVal];
                                           return (
                                             <button
                                               key={scVal}
@@ -1236,19 +1391,39 @@ export function SettingsModal({
                                               className={cn(
                                                 'px-2 py-0.5 rounded-[5px] text-[10.5px] font-medium transition-colors cursor-pointer',
                                                 active
-                                                  ? 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
+                                                  ? scVal === 'off'
+                                                    ? 'bg-slate-500 text-white font-semibold'
+                                                    : 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
                                                   : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
                                               )}
                                             >
-                                              {lbls[scVal]}
+                                              {txt}
                                             </button>
                                           );
                                         })}
                                       </div>
                                     ) : (
-                                      <span className="px-2 py-0.5 rounded-md text-[10.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
-                                        仅本地 MP4 / 收件箱 · 无网页点赞列表
-                                      </span>
+                                      <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                        <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
+                                          仅本地 MP4 / 收件箱
+                                        </span>
+                                        <button
+                                          type="button"
+                                          data-scope-toggle={ad.id}
+                                          onClick={() => {
+                                            const curSc = getPlatformScopeMode(platformDraft, ad.id);
+                                            setPlatformDraftScope(ad.id, curSc === 'off' ? 'favorite' : 'off');
+                                          }}
+                                          className={cn(
+                                            'px-2 py-0.5 rounded-[6px] text-[10.5px] font-semibold border cursor-pointer transition-colors',
+                                            getPlatformScopeMode(platformDraft, ad.id) === 'off'
+                                              ? 'bg-slate-500/15 border-slate-400/50 text-[var(--cv-ink-muted)]'
+                                              : 'bg-[var(--cv-done-soft)] border-[var(--cv-done)]/40 text-[var(--cv-done)]'
+                                          )}
+                                        >
+                                          {getPlatformScopeMode(platformDraft, ad.id) === 'off' ? '已关闭' : '已开启'}
+                                        </button>
+                                      </div>
                                     )}
                                   </div>
                                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--cv-border)]/70">
@@ -1359,9 +1534,16 @@ export function SettingsModal({
                           </div>
                         </section>
 
-                        <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--cv-border)]">
-                          <span className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                            当前已选：{platformDraft.platforms.length} 个平台 · {formatPlatformScopesBrief(platformDraft)}
+                        <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--cv-border)] flex-wrap">
+                          <span className="text-[11.5px] text-[var(--cv-ink-muted)] inline-flex items-center gap-2 flex-wrap">
+                            <span>
+                              当前已选：{platformDraft.platforms.length} 个平台 · {formatPlatformScopesBrief(platformDraft)}
+                            </span>
+                            {platformDraftDirty && (
+                              <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                有未保存修改
+                              </span>
+                            )}
                           </span>
                           <Button variant="primary" size="sm" disabled={savingPlatforms} onClick={() => void handleSavePlatformDraft()}>
                             <Save className="w-3.5 h-3.5" />
@@ -1880,8 +2062,158 @@ export function SettingsModal({
                     </section>
                   </Tabs.Content>
 
-                  {/* TAB 3: Style Memory (AI Learns From User Edits) */}
+                  {/* TAB 3: Agent Personalization Profile + Style Memory */}
                   <Tabs.Content value="memory" className="cv-scroller flex-1 overflow-y-auto p-5 space-y-4 outline-none">
+                    <section
+                      data-reader-profile-card="true"
+                      className="p-4 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <h3 className="text-[13px] font-bold text-[var(--cv-ink)] m-0">
+                            我的读者画像（个性化深度精读与 Agent 协作）
+                          </h3>
+                          <p className="text-[11.5px] text-[var(--cv-ink-muted)] m-0 mt-0.5">
+                            告诉 Agent 你是谁、看视频最关心什么，系统会自动注入「深度精读」追问与复制提示词。
+                          </p>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={savingProfile}
+                          onClick={() => void handleSaveProfile()}
+                        >
+                          {savingProfile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                          <span>保存画像</span>
+                        </Button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {([
+                          {
+                            label: 'AI 开发者',
+                            preset: {
+                              identity: 'AI 应用开发者 / 独立工程师',
+                              current_focus: '架构选型、降本增效与开源工具落地',
+                              knowledge_level: 'advanced' as const,
+                              reading_depth: 'deep' as const,
+                              preferred_lenses: ['底层原理', '工程实现', '性能成本', '开源工具'],
+                              anti_preferences: '不要空泛营销话术和基础术语重复解释',
+                              custom_prompt_note: '优先给出可立即落地的技术方案、参数对比与坑点',
+                            },
+                          },
+                          {
+                            label: '自媒体创作者',
+                            preset: {
+                              identity: '短视频创作者 / 内容操盘手',
+                              current_focus: '爆款选题、黄金钩子拆解与高效二创复刻',
+                              knowledge_level: 'intermediate' as const,
+                              reading_depth: 'balanced' as const,
+                              preferred_lenses: ['钩子结构', '情绪共鸣', '传播机制', '复刻模板'],
+                              anti_preferences: '不要枯燥学术长文',
+                              custom_prompt_note: '输出可直接套用的开头钩子、分镜骨架与衍生选题',
+                            },
+                          },
+                          {
+                            label: '深度研究者',
+                            preset: {
+                              identity: '深度学习者 / 知识管理者',
+                              current_focus: '第一性原理、证据核验与跨领域知识连接',
+                              knowledge_level: 'advanced' as const,
+                              reading_depth: 'deep' as const,
+                              preferred_lenses: ['底层机制', '反方边界', '心智模型', '跨界关联'],
+                              anti_preferences: '不要未经核实的绝对化结论',
+                              custom_prompt_note: '区分事实与观点，主动补充反例与失效边界',
+                            },
+                          },
+                          {
+                            label: '效率实战派',
+                            preset: {
+                              identity: '效率控 / 职场实战派',
+                              current_focus: '快速上手工具、省时避坑与行动清单',
+                              knowledge_level: 'beginner' as const,
+                              reading_depth: 'concise' as const,
+                              preferred_lenses: ['结论先行', '最小动作', '避坑提醒'],
+                              anti_preferences: '不要冗长铺垫',
+                              custom_prompt_note: '提炼 3 条内立即可做的第一步动作与预期收益',
+                            },
+                          },
+                        ]).map((itemPreset) => (
+                          <button
+                            key={itemPreset.label}
+                            type="button"
+                            onClick={() => {
+                              setProfileDraft(itemPreset.preset);
+                              setLensesInput(itemPreset.preset.preferred_lenses.join('，'));
+                            }}
+                            className="px-2.5 py-1 rounded-full border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[11.5px] font-medium cursor-pointer transition-colors"
+                          >
+                            预设：{itemPreset.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[12px]">
+                        <label className="space-y-1">
+                          <span className="font-semibold text-[var(--cv-ink)]">你的身份 / 领域</span>
+                          <input
+                            type="text"
+                            value={profileDraft.identity}
+                            onChange={(e) => setProfileDraft((p) => ({ ...p, identity: e.target.value }))}
+                            placeholder="例如：AI 开发者 / 大学生 / 产品经理"
+                            className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="font-semibold text-[var(--cv-ink)]">当前重点关注方向</span>
+                          <input
+                            type="text"
+                            value={profileDraft.current_focus}
+                            onChange={(e) => setProfileDraft((p) => ({ ...p, current_focus: e.target.value }))}
+                            placeholder="例如：工具落地、变现思路、避坑复盘"
+                            className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="font-semibold text-[var(--cv-ink)]">偏好解读深度</span>
+                          <select
+                            value={profileDraft.reading_depth}
+                            onChange={(e) =>
+                              setProfileDraft((p) => ({
+                                ...p,
+                                reading_depth: e.target.value as ReaderProfile['reading_depth'],
+                              }))
+                            }
+                            className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)] cursor-pointer"
+                          >
+                            <option value="concise">精简速读（直给结论）</option>
+                            <option value="balanced">均衡实用（逻辑+步骤）</option>
+                            <option value="deep">深度拆解（原理+反方+边界）</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1">
+                          <span className="font-semibold text-[var(--cv-ink)]">优先分析视角（逗号分隔）</span>
+                          <input
+                            type="text"
+                            value={lensesInput}
+                            onChange={(e) => setLensesInput(e.target.value)}
+                            placeholder="例如：底层原理，实操落地，反例避坑"
+                            className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                          />
+                        </label>
+                      </div>
+                      <label className="block space-y-1 text-[12px]">
+                        <span className="font-semibold text-[var(--cv-ink)]">不希望看到的内容 / 额外给 Agent 的提示</span>
+                        <input
+                          type="text"
+                          value={profileDraft.custom_prompt_note}
+                          onChange={(e) => setProfileDraft((p) => ({ ...p, custom_prompt_note: e.target.value }))}
+                          placeholder="例如：不要讲废话，直接给可执行清单与风险边界"
+                          className="w-full h-8.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink)] outline-none focus:border-[var(--cv-accent)]"
+                        />
+                      </label>
+                    </section>
+
                     <section className="space-y-2">
                       <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
                         我的常驻写作偏好（直接告诉 AI 以后怎么写）
@@ -1992,6 +2324,9 @@ export function SettingsModal({
                           <h3 className="font-editorial text-[20px] font-bold m-0">ClipVault</h3>
                           <span className="font-mono-num px-2 py-0.5 rounded-full text-[11px] font-bold bg-[var(--cv-accent-soft)] text-[var(--cv-accent)]">
                             v{appVersion}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-2)]">
+                            GitHub 第 {CLIPVAULT_BUILD_META.gitUpdates} 次更新 · 本机第 {CLIPVAULT_BUILD_META.localIterations} 次迭代
                           </span>
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-2)]">
                             MIT Open Source
@@ -2214,8 +2549,8 @@ export function SettingsModal({
                 </Tabs.Root>
 
                 <footer className="px-5 py-3 border-t border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-2 shrink-0">
-                  <span className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                    ClipVault v{appVersion} · 让收藏真正为你所用，而不是制造负担
+                  <span className="text-[11.5px] text-[var(--cv-ink-muted)] font-mono-num">
+                    {formatVersionIterationLabel()} · 让收藏真正为你所用，而不是制造负担
                   </span>
                   <Dialog.Close asChild>
                     <Button variant="subtle">完成</Button>

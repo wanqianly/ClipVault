@@ -79,3 +79,16 @@
   }
 ]
 ```
+
+
+## v3.6.0 补充：深度精读结构化字段 `deep_insights`
+
+对 L3/L4 高价值卡片，推荐同步写入以下可选对象（全字段容错，旧卡片无需迁移）：
+- `core_mechanism`：1–2 句底层机制 / 核心原理；
+- `mental_models`：可迁移心智模型（数组）；
+- `concepts`：`[{ term, plain, analogy? }]` 核心概念白话词典；
+- `counterpoints`：反方视角、常见误区或适用边界（数组）；
+- `action_scenarios`：落地应用场景（数组）；
+- `breadth_links`：可跨领域关联的知识概念（数组）；
+- `follow_up_questions`：值得继续向 Agent 追问的好问题（数组）；
+- `personalized_angle`：结合主人 `reader_profile` 的个性化解读视角。

@@ -27,9 +27,9 @@ const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json
 const APP_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '3.5.0');
+    return String(pkg.version || '3.6.0');
   } catch {
-    return '3.5.0';
+    return '3.6.0';
   }
 })();
 
@@ -141,6 +141,11 @@ const TOOLS = [
         category: { type: 'string', description: '可选：自然人话分类' },
         tags: { type: 'array', items: { type: 'string' }, description: '可选：更新标签列表' },
         comment_highlights: { type: 'string', description: '可选：更新评论区热评精华' },
+        plain_explainer: { type: 'string', description: '可选：更新大白话精解' },
+        deep_insights: {
+          type: 'object',
+          description: '可选：写入结构化深度精读 { core_mechanism, mental_models[], counterpoints[], concepts:[{term,plain,analogy?}], action_scenarios[], breadth_links[], follow_up_questions[], personalized_angle }',
+        },
         record_style_learning: { type: 'boolean', description: '是否把本次文字改动记入主人风格记忆' },
       },
       required: ['id'],
@@ -195,9 +200,10 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'update_config', 'add_style_rule'], description: '默认 get' },
-        config_patch: { type: 'object', description: 'action=update_config 时传入的部分配置对象（如 {"platform_scopes":{"douyin":["favorite"],"bilibili":["favorite","like"]}} 或 {"schedule":{"time":"22:30"}} 或 {"storage":{"max_limit_gb":15,"warn_thresholds_gb":[1,3,5,8,12]}}）' },
+        action: { type: 'string', enum: ['get', 'update_config', 'add_style_rule', 'update_reader_profile'], description: '默认 get' },
+        config_patch: { type: 'object', description: 'action=update_config 时传入的部分配置对象（如 {"platform_scopes":{"douyin":["favorite"],"bilibili":[]}}，空数组 [] 表示暂停该平台抓取）' },
         style_rule: { type: 'string', description: 'action=add_style_rule 时传入的一条风格偏好规则' },
+        reader_profile: { type: 'object', description: 'action=update_reader_profile 时传入的主人认知画像 {identity, current_focus, knowledge_level, reading_depth, preferred_lenses, anti_preferences, custom_prompt_note}' },
       },
     },
   },
@@ -442,7 +448,8 @@ async function handleToolCall(name, args = {}) {
     if (name === 'clipvault_get_video') {
       const item = store.getItemById(Number(args.id));
       if (!item) return { error: `未找到 ID=${args.id} 的视频条目` };
-      return item;
+      const styleMem = store.getStyleMemory();
+      return { ...item, reader_profile: styleMem.reader_profile };
     }
 
     if (name === 'clipvault_list_recent') {
@@ -476,6 +483,8 @@ async function handleToolCall(name, args = {}) {
       if (args.category !== undefined) patch.category = String(args.category);
       if (Array.isArray(args.tags)) patch.tags = args.tags;
       if (args.comment_highlights !== undefined) patch.comment_highlights = String(args.comment_highlights);
+      if (args.plain_explainer !== undefined) patch.plain_explainer = String(args.plain_explainer);
+      if (args.deep_insights && typeof args.deep_insights === 'object') patch.deep_insights = args.deep_insights;
       if (args.record_style_learning !== undefined) patch.record_style_learning = Boolean(args.record_style_learning);
       const updated = store.updateItem(Number(args.id), patch);
       return updated
@@ -563,6 +572,9 @@ async function handleToolCall(name, args = {}) {
       }
       if (action === 'add_style_rule' && args.style_rule) {
         return { ok: true, style_memory: store.addStyleRule(String(args.style_rule)) };
+      }
+      if (action === 'update_reader_profile' && args.reader_profile && typeof args.reader_profile === 'object') {
+        return { ok: true, style_memory: store.saveReaderProfile(args.reader_profile) };
       }
       return {
         ok: true,

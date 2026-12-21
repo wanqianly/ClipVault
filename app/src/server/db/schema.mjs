@@ -242,6 +242,7 @@ export function initDatabaseSchema(db) {
     ['benchmark_niche', "TEXT DEFAULT ''"],
     ['comments_checked_at', "TEXT DEFAULT ''"],
     ['media_released', 'INTEGER DEFAULT 0'],
+    ['deep_insights_json', "TEXT DEFAULT '{}'"],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);

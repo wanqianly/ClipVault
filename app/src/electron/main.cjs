@@ -487,6 +487,30 @@ function createMainWindow() {
     return { action: 'deny' };
   });
 
+  // Crash & white-screen recovery guard (reload at most once every 15s to prevent reload loops)
+  let lastCrashReloadAt = 0;
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    const now = Date.now();
+    if (!isQuitting && mainWindow && !mainWindow.isDestroyed() && details?.reason !== 'clean-exit') {
+      if (now - lastCrashReloadAt > 15_000) {
+        lastCrashReloadAt = now;
+        setTimeout(() => {
+          if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.loadURL(BASE_URL).catch(() => {});
+          }
+        }, 400);
+      } else {
+        sendDesktopNotification('ClipVault 界面异常退出', '渲染进程连续异常，请重启应用或联系排查。');
+      }
+    }
+  });
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDesc, validatedURL, isMainFrame) => {
+    if (isMainFrame && errorCode !== -3 && !isQuitting) {
+      serverLogRing.push(`[renderer] did-fail-load ${errorCode} ${errorDesc} ${validatedURL}`);
+      if (serverLogRing.length > 80) serverLogRing.shift();
+    }
+  });
+
   mainWindow.once('ready-to-show', () => {
     if (!process.argv.includes('--hidden')) {
       mainWindow.show();
@@ -649,11 +673,211 @@ function sendUpdateProgress(payload) {
 }
 
 const RELEASE_MIRRORS = [
-  { id: 'ghproxy_org', label: '国内镜像 1（gh-proxy.org）', prefix: 'https://gh-proxy.org/' },
-  { id: 'ghproxy_hk', label: '国内镜像 2（hk.gh-proxy.org）', prefix: 'https://hk.gh-proxy.org/' },
-  { id: 'wget_la', label: '国内镜像 3（wget.la）', prefix: 'https://wget.la/' },
-  { id: 'ghproxy_com', label: '国内镜像 4（gh-proxy.com）', prefix: 'https://gh-proxy.com/' },
+  { id: 'ghproxy_org', label: '国内加速 1 · gh-proxy.org', prefix: 'https://gh-proxy.org/' },
+  { id: 'ghproxy_edgeone', label: '国内加速 2 · EdgeOne', prefix: 'https://edgeone.gh-proxy.org/' },
+  { id: 'ghproxy_cdn', label: '国内加速 3 · CDN', prefix: 'https://cdn.gh-proxy.org/' },
+  { id: 'ghproxy_hk', label: '港澳加速 · hk.gh-proxy.org', prefix: 'https://hk.gh-proxy.org/' },
+  { id: 'wget_la', label: '国内加速 4 · wget.la', prefix: 'https://wget.la/' },
+  { id: 'ghproxy_com', label: '国内加速 5 · gh-proxy.com', prefix: 'https://gh-proxy.com/' },
 ];
+
+const PROBE_BYTES = 256 * 1024;
+const SLOW_SPEED_THRESHOLD_BPS = 150 * 1024;
+const SLOW_SPEED_MIN_ELAPSED_MS = 7000;
+const SLOW_SPEED_SUSTAIN_MS = 4000;
+
+function rankProbedRoutesLocal(probeResults, { directTieRatio = 0.85, fastTieMinBps = 1.5 * 1024 * 1024 } = {}) {
+  const list = Array.isArray(probeResults) ? probeResults : [];
+  const healthy = list
+    .filter((r) => r && r.ok && Number(r.speedBps) > 0)
+    .sort((a, b) => Number(b.speedBps) - Number(a.speedBps));
+  const failed = list.filter((r) => !r || !r.ok || !(Number(r.speedBps) > 0));
+  if (healthy.length >= 2) {
+    const top = healthy[0];
+    const directIdx = healthy.findIndex((r) => r.id === 'direct');
+    if (directIdx > 0) {
+      const direct = healthy[directIdx];
+      if (
+        Number(direct.speedBps) >= fastTieMinBps &&
+        Number(top.speedBps) >= fastTieMinBps &&
+        Number(direct.speedBps) >= Number(top.speedBps) * directTieRatio
+      ) {
+        healthy.splice(directIdx, 1);
+        healthy.unshift(direct);
+      }
+    }
+  }
+  return [...healthy, ...failed];
+}
+
+function shouldSwitchForSlowSpeedLocal({ elapsedMs, rollingSpeedBps, lowSpeedSinceMs, nowMs, hasAlternative }) {
+  if (!hasAlternative) return false;
+  if (Number(elapsedMs) < SLOW_SPEED_MIN_ELAPSED_MS) return false;
+  if (Number(rollingSpeedBps) >= SLOW_SPEED_THRESHOLD_BPS) return false;
+  if (lowSpeedSinceMs === null || lowSpeedSinceMs === undefined) return false;
+  return Number(nowMs) - Number(lowSpeedSinceMs) >= SLOW_SPEED_SUSTAIN_MS;
+}
+
+function probeSingleUpdateRoute(route, state, timeoutMs = 3500) {
+  return new Promise((resolve) => {
+    if (state.cancelled) return resolve({ ...route, ok: false, speedBps: 0, latencyMs: 0, error: '已取消' });
+    if (!isAllowedReleaseUrl(route.url)) {
+      return resolve({ ...route, ok: false, speedBps: 0, latencyMs: 0, error: '域名不在白名单' });
+    }
+    const startAt = Date.now();
+    let firstByteAt = 0;
+    let received = 0;
+    let peHeaderChecked = false;
+    let settled = false;
+    let redirectsUsed = 0;
+    let timer = null;
+    let headBuf = Buffer.alloc(0);
+
+    const finish = (resObj) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      state.probeReqs?.delete?.(req);
+      try { req?.abort?.(); } catch {}
+      resolve(resObj);
+    };
+
+    const req = net.request({
+      method: 'GET',
+      url: route.url,
+      redirect: 'manual',
+    });
+    req.setHeader('User-Agent', `ClipVault/${app.getVersion()} (Windows; RouteProbe)`);
+    req.setHeader('Range', `bytes=0-${PROBE_BYTES - 1}`);
+    state.probeReqs?.add?.(req);
+
+    timer = setTimeout(() => {
+      const elapsedSec = Math.max(0.05, (Date.now() - (firstByteAt || startAt)) / 1000);
+      if (peHeaderChecked && received >= 32 * 1024) {
+        finish({
+          ...route,
+          ok: true,
+          speedBps: Math.round(received / elapsedSec),
+          latencyMs: firstByteAt ? firstByteAt - startAt : timeoutMs,
+          bytes: received,
+        });
+      } else {
+        finish({ ...route, ok: false, speedBps: 0, latencyMs: timeoutMs, error: '测速超时' });
+      }
+    }, timeoutMs);
+
+    req.on('redirect', (_code, _method, redirectUrl) => {
+      if (state.cancelled) return finish({ ...route, ok: false, speedBps: 0, latencyMs: 0, error: '已取消' });
+      redirectsUsed += 1;
+      if (redirectsUsed > 6 || !isAllowedReleaseUrl(redirectUrl)) {
+        return finish({ ...route, ok: false, speedBps: 0, latencyMs: Date.now() - startAt, error: '重定向被拦截' });
+      }
+      req.followRedirect();
+    });
+
+    req.on('response', (res) => {
+      if (state.cancelled) return finish({ ...route, ok: false, speedBps: 0, latencyMs: 0, error: '已取消' });
+      if (res.statusCode !== 200 && res.statusCode !== 206) {
+        return finish({ ...route, ok: false, speedBps: 0, latencyMs: Date.now() - startAt, error: `HTTP ${res.statusCode}` });
+      }
+      res.on('data', (chunk) => {
+        if (settled || state.cancelled) return;
+        if (!firstByteAt) firstByteAt = Date.now();
+        if (!peHeaderChecked) {
+          headBuf = Buffer.concat([headBuf, chunk.subarray(0, 4)]);
+          if (headBuf.length >= 2) {
+            if (headBuf[0] !== 0x4d || headBuf[1] !== 0x5a) {
+              return finish({ ...route, ok: false, speedBps: 0, latencyMs: firstByteAt - startAt, error: '非安装包响应' });
+            }
+            peHeaderChecked = true;
+          }
+        }
+        received += chunk.length;
+        if (received >= PROBE_BYTES) {
+          const totalSec = Math.max(0.05, (Date.now() - startAt) / 1000);
+          finish({
+            ...route,
+            ok: true,
+            speedBps: Math.round(received / totalSec),
+            latencyMs: firstByteAt - startAt,
+            bytes: received,
+          });
+        }
+      });
+      res.on('end', () => {
+        if (settled) return;
+        if (peHeaderChecked && received > 0) {
+          const totalSec = Math.max(0.05, (Date.now() - startAt) / 1000);
+          finish({
+            ...route,
+            ok: true,
+            speedBps: Math.round(received / totalSec),
+            latencyMs: firstByteAt ? firstByteAt - startAt : Date.now() - startAt,
+            bytes: received,
+          });
+        } else {
+          finish({ ...route, ok: false, speedBps: 0, latencyMs: Date.now() - startAt, error: '空响应' });
+        }
+      });
+      res.on('error', (err) => finish({ ...route, ok: false, speedBps: 0, latencyMs: Date.now() - startAt, error: formatFriendlyNetError(err) }));
+    });
+
+    req.on('error', (err) => finish({ ...route, ok: false, speedBps: 0, latencyMs: Date.now() - startAt, error: formatFriendlyNetError(err) }));
+    req.end();
+  });
+}
+
+async function raceUpdateRoutes(candidates, state) {
+  const probeStartAt = Date.now();
+  const results = [];
+  let earlyDone = false;
+  let earlyTimer = null;
+
+  await new Promise((resolve) => {
+    let remaining = candidates.length;
+    if (remaining === 0) return resolve();
+
+    const finishEarly = () => {
+      if (earlyDone) return;
+      earlyDone = true;
+      if (earlyTimer) {
+        clearTimeout(earlyTimer);
+        earlyTimer = null;
+      }
+      if (state.probeReqs) {
+        for (const pr of Array.from(state.probeReqs)) {
+          try { pr.abort(); } catch {}
+        }
+        state.probeReqs.clear();
+      }
+      resolve();
+    };
+
+    for (const route of candidates) {
+      probeSingleUpdateRoute(route, state, 3500).then((res) => {
+        results.push(res);
+        remaining -= 1;
+        if (res.ok && res.speedBps >= 2.5 * 1024 * 1024 && !earlyTimer) {
+          const elapsed = Date.now() - probeStartAt;
+          const waitMore = Math.max(400, 900 - elapsed);
+          earlyTimer = setTimeout(finishEarly, waitMore);
+        }
+        if (remaining <= 0 && !earlyDone) {
+          earlyDone = true;
+          if (earlyTimer) clearTimeout(earlyTimer);
+          resolve();
+        }
+      });
+    }
+  });
+
+  const probedMap = new Map(results.map((r) => [r.id, r]));
+  const fullResults = candidates.map((c) => probedMap.get(c.id) || { ...c, ok: false, speedBps: 0, latencyMs: 0, error: '已跳过' });
+  return rankProbedRoutesLocal(fullResults);
+}
 
 function buildUpdateRouteCandidates(rawUrl, useMirror = false) {
   const clean = String(rawUrl || '').trim();
@@ -721,6 +945,12 @@ function verifyPeExecutable(filePath, expectedSha256 = '') {
 ipcMain.handle('clipvault:cancel-update-download', () => {
   if (activeUpdateDownload) {
     activeUpdateDownload.cancelled = true;
+    if (activeUpdateDownload.probeReqs) {
+      for (const pr of Array.from(activeUpdateDownload.probeReqs)) {
+        try { pr.abort(); } catch {}
+      }
+      activeUpdateDownload.probeReqs.clear();
+    }
     try { activeUpdateDownload.req?.abort?.(); } catch {}
     try { activeUpdateDownload.req?.destroy?.(); } catch {}
     try { activeUpdateDownload.ws?.destroy?.(); } catch {}
@@ -741,22 +971,36 @@ ipcMain.handle('clipvault:cancel-update-download', () => {
   return { ok: true };
 });
 
+ipcMain.handle('clipvault:switch-update-route', () => {
+  if (!activeUpdateDownload) return { ok: false, error: '当前无正在进行的下载' };
+  activeUpdateDownload.manualSwitch = true;
+  try { activeUpdateDownload.req?.abort?.(); } catch {}
+  return { ok: true };
+});
+
 ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
   const rawUrl = String(opts.url || '').trim();
   const version = String(opts.version || '').replace(/^v/i, '').trim();
   const useMirror = Boolean(opts.useMirror);
+  const routeMode = String(opts.routeMode || (useMirror ? 'mirror' : 'auto')).trim().toLowerCase();
   const expectedSha256 = String(opts.expectedSha256 || '').trim().toLowerCase();
   const rawFilename = path.basename(String(opts.filename || `ClipVault-Update-${version || 'latest'}.exe`).trim());
   const safeFilename = rawFilename.replace(/[^a-zA-Z0-9._-]/g, '_') || 'ClipVault-Update.exe';
 
-  const candidates = buildUpdateRouteCandidates(rawUrl, useMirror);
-  if (!candidates.length) {
+  const baseCandidates = buildUpdateRouteCandidates(rawUrl, routeMode === 'mirror');
+  if (!baseCandidates.length) {
     return { ok: false, error: '仅允许从 ClipVault 官方 GitHub Release 下载安装包' };
   }
 
   // Cancel any stale download first
   if (activeUpdateDownload) {
     activeUpdateDownload.cancelled = true;
+    if (activeUpdateDownload.probeReqs) {
+      for (const pr of Array.from(activeUpdateDownload.probeReqs)) {
+        try { pr.abort(); } catch {}
+      }
+      activeUpdateDownload.probeReqs.clear();
+    }
     try { activeUpdateDownload.req?.abort?.(); } catch {}
     try { activeUpdateDownload.req?.destroy?.(); } catch {}
     try { activeUpdateDownload.ws?.destroy?.(); } catch {}
@@ -795,6 +1039,8 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
 
   const state = {
     cancelled: false,
+    manualSwitch: false,
+    probeReqs: new Set(),
     req: null,
     ws: null,
     partPath,
@@ -804,9 +1050,31 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     lastEmitAt: 0,
     receivedBytes: 0,
     totalBytes: 0,
-    routeLabel: candidates[0].label,
+    routeLabel: baseCandidates[0].label,
+    probedSpeedBps: 0,
   };
   activeUpdateDownload = state;
+
+  let candidates = baseCandidates;
+  if (routeMode === 'auto' && baseCandidates.length > 1) {
+    sendUpdateProgress({
+      status: 'probing',
+      filename: safeFilename,
+      version,
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      speedBps: 0,
+      etaSec: 0,
+      routeLabel: `正在并发测速 ${baseCandidates.length} 条线路，自动分配最快节点...`,
+    });
+    candidates = await raceUpdateRoutes(baseCandidates, state);
+    if (state.cancelled) {
+      activeUpdateDownload = null;
+      return { ok: false, cancelled: true };
+    }
+    state.probedSpeedBps = Number(candidates[0]?.speedBps || 0);
+  }
 
   sendUpdateProgress({
     status: 'downloading',
@@ -815,12 +1083,13 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     receivedBytes: 0,
     totalBytes: 0,
     percent: 0,
-    speedBps: 0,
+    speedBps: state.probedSpeedBps,
+    probedSpeedBps: state.probedSpeedBps,
     etaSec: 0,
-    routeLabel: state.routeLabel,
+    routeLabel: candidates[0].label,
   });
 
-  const downloadWithRedirects = (startUrl) =>
+  const downloadWithRedirects = (startUrl, resumeOffset = 0, totalKnownBytes = 0, hasAlternative = false) =>
     new Promise((resolve, reject) => {
       if (state.cancelled) return reject(new Error('已取消下载'));
       if (!isAllowedReleaseUrl(startUrl)) return reject(new Error('下载地址不在官方发布域名白名单内'));
@@ -829,6 +1098,8 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
       let redirectsUsed = 0;
       let timeoutHandle = null;
       let wsRef = null;
+      let lowSpeedSinceMs = null;
+      const speedSamples = [];
 
       const clearTimer = () => {
         if (timeoutHandle) {
@@ -848,9 +1119,17 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
         if (settled) return;
         settled = true;
         clearTimer();
-        try { wsRef?.destroy?.(); } catch {}
-        try { req?.abort?.(); } catch {}
-        reject(err instanceof Error ? err : new Error(String(err || '下载失败')));
+        const finalize = () => {
+          try { req?.abort?.(); } catch {}
+          reject(err instanceof Error ? err : new Error(String(err || '下载失败')));
+        };
+        if (wsRef) {
+          try {
+            wsRef.end(() => finalize());
+            return;
+          } catch {}
+        }
+        finalize();
       };
 
       const armTimeout = (ms, label) => {
@@ -866,67 +1145,116 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
         redirect: 'manual',
       });
       req.setHeader('User-Agent', `ClipVault/${app.getVersion()} (Windows; InAppUpdater)`);
+      if (resumeOffset > 0) {
+        req.setHeader('Range', `bytes=${resumeOffset}-`);
+      }
       state.req = req;
+      state.manualSwitch = false;
       armTimeout(10_000, '连接超时');
 
       req.on('redirect', (_statusCode, _method, redirectUrl) => {
-        if (state.cancelled) {
-          finishErr(new Error('已取消下载'));
-          return;
+        if (state.cancelled) return finishErr(new Error('已取消下载'));
+        if (state.manualSwitch) {
+          const sw = new Error('手动切换线路');
+          sw.code = 'MANUAL_SWITCH';
+          return finishErr(sw);
         }
         redirectsUsed += 1;
-        if (redirectsUsed > 6) {
-          finishErr(new Error('下载重定向次数过多'));
-          return;
-        }
-        if (!isAllowedReleaseUrl(redirectUrl)) {
-          finishErr(new Error('重定向目标不在官方发布域名白名单内'));
-          return;
-        }
+        if (redirectsUsed > 6) return finishErr(new Error('下载重定向次数过多'));
+        if (!isAllowedReleaseUrl(redirectUrl)) return finishErr(new Error('重定向目标不在官方发布域名白名单内'));
         armTimeout(10_000, '连接超时');
         req.followRedirect();
       });
 
       req.on('response', (res) => {
-        if (state.cancelled) {
-          finishErr(new Error('已取消下载'));
-          return;
-        }
-        if (res.statusCode !== 200) {
-          finishErr(new Error(`服务器返回 HTTP ${res.statusCode}`));
-          return;
+        if (state.cancelled) return finishErr(new Error('已取消下载'));
+        const status = res.statusCode;
+        const isPartial = status === 206 && resumeOffset > 0;
+        if (status !== 200 && !isPartial) {
+          return finishErr(new Error(`服务器返回 HTTP ${status}`));
         }
 
-        const rawCl = res.headers?.['content-length'];
-        const clVal = Array.isArray(rawCl) ? rawCl[0] : rawCl;
-        state.totalBytes = Number(clVal || 0);
-        state.receivedBytes = 0;
+        let effectiveOffset = 0;
+        let expectedTotal = 0;
+        if (isPartial) {
+          const rawCr = res.headers?.['content-range'];
+          const crVal = String(Array.isArray(rawCr) ? rawCr[0] : rawCr || '');
+          const m = crVal.match(/bytes\s+(\d+)-\d+\/(\d+)/i);
+          if (m && Number(m[1]) === resumeOffset) {
+            effectiveOffset = resumeOffset;
+            expectedTotal = Number(m[2]);
+          } else {
+            effectiveOffset = 0;
+          }
+        }
+        if (!expectedTotal) {
+          const rawCl = res.headers?.['content-length'];
+          const clVal = Array.isArray(rawCl) ? rawCl[0] : rawCl;
+          const parsedCl = Number(clVal || 0);
+          expectedTotal = effectiveOffset > 0 && parsedCl > 0 ? effectiveOffset + parsedCl : parsedCl || totalKnownBytes || 0;
+        }
+
+        state.totalBytes = expectedTotal;
+        state.receivedBytes = effectiveOffset;
         state.startedAt = Date.now();
+        speedSamples.push({ t: state.startedAt, bytes: state.receivedBytes });
         armTimeout(25_000, '下载数据停滞超时');
 
-        const ws = fs.createWriteStream(partPath, { highWaterMark: 512 * 1024 });
+        const ws = fs.createWriteStream(partPath, {
+          flags: effectiveOffset > 0 ? 'a' : 'w',
+          highWaterMark: 512 * 1024,
+        });
         wsRef = ws;
         state.ws = ws;
 
         res.on('data', (chunk) => {
-          if (state.cancelled) {
-            finishErr(new Error('已取消下载'));
-            return;
+          if (state.cancelled) return finishErr(new Error('已取消下载'));
+          if (state.manualSwitch) {
+            const sw = new Error('手动切换线路');
+            sw.code = 'MANUAL_SWITCH';
+            return finishErr(sw);
           }
           armTimeout(25_000, '下载数据停滞超时');
           state.receivedBytes += chunk.length;
           ws.write(chunk);
 
           const now = Date.now();
+          speedSamples.push({ t: now, bytes: state.receivedBytes });
+          while (speedSamples.length > 2 && now - speedSamples[0].t > 5000) {
+            speedSamples.shift();
+          }
+          const oldest = speedSamples[0];
+          const winSec = Math.max(0.25, (now - oldest.t) / 1000);
+          const rollingSpeedBps = Math.max(0, Math.round((state.receivedBytes - oldest.bytes) / winSec));
+          const elapsedMs = now - state.startedAt;
+
+          if (rollingSpeedBps < SLOW_SPEED_THRESHOLD_BPS && elapsedMs >= SLOW_SPEED_MIN_ELAPSED_MS) {
+            if (lowSpeedSinceMs === null) lowSpeedSinceMs = now;
+          } else {
+            lowSpeedSinceMs = null;
+          }
+
+          if (
+            shouldSwitchForSlowSpeedLocal({
+              elapsedMs,
+              rollingSpeedBps,
+              lowSpeedSinceMs,
+              nowMs: now,
+              hasAlternative,
+            })
+          ) {
+            const slowErr = new Error(`当前线路过慢（${Math.round(rollingSpeedBps / 1024)} KB/s），正在切换更快节点`);
+            slowErr.code = 'SLOW_ROUTE';
+            return finishErr(slowErr);
+          }
+
           if (now - state.lastEmitAt >= 180) {
             state.lastEmitAt = now;
-            const elapsedSec = Math.max(0.2, (now - state.startedAt) / 1000);
-            const speedBps = Math.round(state.receivedBytes / elapsedSec);
             const percent = state.totalBytes > 0
               ? Math.min(99, Math.round((state.receivedBytes / state.totalBytes) * 1000) / 10)
               : 0;
-            const etaSec = state.totalBytes > 0 && speedBps > 0
-              ? Math.max(1, Math.round((state.totalBytes - state.receivedBytes) / speedBps))
+            const etaSec = state.totalBytes > 0 && rollingSpeedBps > 0
+              ? Math.max(1, Math.round((state.totalBytes - state.receivedBytes) / rollingSpeedBps))
               : 0;
             sendUpdateProgress({
               status: 'downloading',
@@ -935,7 +1263,8 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
               receivedBytes: state.receivedBytes,
               totalBytes: state.totalBytes,
               percent,
-              speedBps,
+              speedBps: rollingSpeedBps,
+              probedSpeedBps: state.probedSpeedBps,
               etaSec,
               routeLabel: state.routeLabel,
             });
@@ -943,36 +1272,46 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
         });
 
         res.on('end', () => {
-          if (state.cancelled) {
-            finishErr(new Error('已取消下载'));
-            return;
+          if (state.cancelled) return finishErr(new Error('已取消下载'));
+          if (state.manualSwitch) {
+            const sw = new Error('手动切换线路');
+            sw.code = 'MANUAL_SWITCH';
+            return finishErr(sw);
           }
           if (state.totalBytes > 0 && state.receivedBytes < state.totalBytes) {
-            finishErr(new Error(`下载不完整（${state.receivedBytes}/${state.totalBytes} 字节）`));
-            return;
+            return finishErr(new Error(`下载不完整（${state.receivedBytes}/${state.totalBytes} 字节）`));
           }
           clearTimer();
           ws.end(() => finishOk());
         });
 
         res.on('aborted', () => {
+          if (state.manualSwitch) {
+            const sw = new Error('手动切换线路');
+            sw.code = 'MANUAL_SWITCH';
+            return finishErr(sw);
+          }
           finishErr(new Error(state.cancelled ? '已取消下载' : '下载连接意外中断'));
         });
-
-        res.on('error', (err) => {
-          finishErr(err);
-        });
-
-        ws.on('error', (err) => {
-          finishErr(err);
-        });
+        res.on('error', (err) => finishErr(err));
+        ws.on('error', (err) => finishErr(err));
       });
 
       req.on('error', (err) => {
+        if (state.manualSwitch) {
+          const sw = new Error('手动切换线路');
+          sw.code = 'MANUAL_SWITCH';
+          return finishErr(sw);
+        }
         finishErr(err);
       });
 
       req.on('abort', () => {
+        if (state.manualSwitch) {
+          const sw = new Error('手动切换线路');
+          sw.code = 'MANUAL_SWITCH';
+          return finishErr(sw);
+        }
         if (!settled) finishErr(new Error(state.cancelled ? '已取消下载' : '请求已中止'));
       });
 
@@ -985,23 +1324,26 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
     for (let i = 0; i < candidates.length; i++) {
       const route = candidates[i];
       if (state.cancelled) throw new Error('已取消下载');
+      const existingSize = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+      const resumeOffset = existingSize >= 64 * 1024 ? existingSize : 0;
       state.routeLabel = route.label;
-      state.receivedBytes = 0;
-      state.totalBytes = 0;
-      try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+      state.probedSpeedBps = Number(route.speedBps || 0);
+      const hasAlternative = i < candidates.length - 1;
+
       sendUpdateProgress({
         status: 'downloading',
         filename: safeFilename,
         version,
-        receivedBytes: 0,
-        totalBytes: 0,
-        percent: 0,
-        speedBps: 0,
+        receivedBytes: resumeOffset,
+        totalBytes: state.totalBytes,
+        percent: state.totalBytes > 0 ? Math.min(99, Math.round((resumeOffset / state.totalBytes) * 1000) / 10) : 0,
+        speedBps: state.probedSpeedBps,
+        probedSpeedBps: state.probedSpeedBps,
         etaSec: 0,
-        routeLabel: i > 0 ? `自动切换至 ${route.label}` : route.label,
+        routeLabel: i > 0 ? `自动切换至 ${route.label}${resumeOffset > 0 ? '（续传）' : ''}` : route.label,
       });
       try {
-        await downloadWithRedirects(route.url);
+        await downloadWithRedirects(route.url, resumeOffset, state.totalBytes, hasAlternative);
         sendUpdateProgress({
           status: 'verifying',
           filename: safeFilename,
@@ -1022,8 +1364,11 @@ ipcMain.handle('clipvault:download-update', async (_event, opts = {}) => {
         break;
       } catch (routeErr) {
         if (state.cancelled) throw routeErr;
+        if (routeErr?.code === 'SLOW_ROUTE' || routeErr?.code === 'MANUAL_SWITCH') {
+          routeFailures.push(`${route.label}：${routeErr.message}`);
+          continue; // Keep .part for seamless HTTP Range resume!
+        }
         routeFailures.push(`${route.label}：${formatFriendlyNetError(routeErr)}`);
-        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
       }
     }
 

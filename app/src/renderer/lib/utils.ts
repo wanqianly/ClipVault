@@ -155,12 +155,16 @@ export const PLATFORM_SCOPE_LABELS: Record<
 export function getPlatformScopeMode(
   config: { scopes?: Array<'favorite' | 'like'>; platform_scopes?: Record<string, Array<'favorite' | 'like'>> } | null | undefined,
   platformId: string
-): 'favorite' | 'like' | 'both' {
+): 'off' | 'favorite' | 'like' | 'both' {
   const p = String(platformId || 'douyin').trim().toLowerCase();
+  const hasExplicit =
+    Boolean(config?.platform_scopes && Object.prototype.hasOwnProperty.call(config.platform_scopes, p)) &&
+    Array.isArray(config?.platform_scopes?.[p]);
+  if (hasExplicit && config!.platform_scopes![p].length === 0) return 'off';
   if (p === 'channels') return 'favorite';
   const raw =
-    config?.platform_scopes?.[p] && config.platform_scopes[p].length > 0
-      ? config.platform_scopes[p]
+    hasExplicit && config!.platform_scopes![p].length > 0
+      ? config!.platform_scopes![p]
       : config?.scopes && config.scopes.length > 0
         ? config.scopes
         : ['favorite'];
@@ -178,19 +182,31 @@ export function formatPlatformScopesBrief(
     platform_scopes?: Record<string, Array<'favorite' | 'like'>>;
   } | null | undefined
 ): string {
+  if (Array.isArray(config?.platforms) && config!.platforms.length === 0) {
+    return '已暂停全部抓取';
+  }
   const platforms = Array.isArray(config?.platforms) && config.platforms.length > 0 ? config.platforms : ['douyin'];
   const entries = platforms.map((p) => {
     const id = String(p || '').trim().toLowerCase();
     const short = PLATFORM_META[id]?.short || id;
     const mode = getPlatformScopeMode(config, id);
     const meta = PLATFORM_SCOPE_LABELS[id] || { favorite: '仅收藏', like: '仅喜爱', both: '收藏+喜爱' };
-    const modeLabel = mode === 'both' ? meta.both : mode === 'like' ? meta.like : meta.favorite;
+    const modeLabel =
+      mode === 'off'
+        ? '已关闭'
+        : mode === 'both'
+          ? meta.both
+          : mode === 'like'
+            ? meta.like
+            : meta.favorite;
     return { id, short, mode, modeLabel };
   });
   if (entries.length === 1) return `${entries[0].short} · ${entries[0].modeLabel}`;
-  const multiScopeEntries = entries.filter((e) => e.id !== 'channels');
+  const activeEntries = entries.filter((e) => e.mode !== 'off');
+  if (activeEntries.length === 0) return '已暂停全部抓取';
+  const multiScopeEntries = entries.filter((e) => e.id !== 'channels' && e.mode !== 'off');
   const distinctModes = new Set(multiScopeEntries.map((e) => e.mode));
-  if (distinctModes.size <= 1 && multiScopeEntries.length > 0) {
+  if (distinctModes.size <= 1 && multiScopeEntries.length > 0 && activeEntries.length === entries.length) {
     const sharedMode = multiScopeEntries[0].mode;
     const sharedLabel = sharedMode === 'both' ? '收藏+喜爱/点赞' : sharedMode === 'like' ? '仅喜爱/点赞' : '仅收藏';
     return `${entries.map((e) => e.short).join('/')} · ${sharedLabel}`;
@@ -303,6 +319,27 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+export interface DeepInsightsLike {
+  core_mechanism?: string;
+  mental_models?: string[];
+  counterpoints?: string[];
+  concepts?: Array<{ term: string; plain: string; analogy?: string }>;
+  action_scenarios?: string[];
+  breadth_links?: string[];
+  follow_up_questions?: string[];
+  personalized_angle?: string;
+}
+
+export interface ReaderProfileLike {
+  identity?: string;
+  current_focus?: string;
+  knowledge_level?: 'beginner' | 'intermediate' | 'advanced';
+  reading_depth?: 'concise' | 'balanced' | 'deep';
+  preferred_lenses?: string[];
+  anti_preferences?: string;
+  custom_prompt_note?: string;
+}
+
 export interface CoreIdeaVideoLike {
   title: string;
   platform?: string;
@@ -311,6 +348,7 @@ export interface CoreIdeaVideoLike {
   content_type?: string;
   tldr?: string;
   plain_explainer?: string;
+  deep_insights?: DeepInsightsLike;
   key_points?: string[];
   steps?: string[];
   pitfalls?: string;
@@ -324,7 +362,10 @@ export interface CoreIdeaVideoLike {
  * designed to paste straight into any AI Agent (Doubao, Codex, Claude, Antigravity, etc.)
  * so the Agent immediately absorbs and reuses the video's methodology without transcript bloat.
  */
-export function buildAgentCoreIdeaPrompt(item: CoreIdeaVideoLike): string {
+export function buildAgentCoreIdeaPrompt(
+  item: CoreIdeaVideoLike,
+  readerProfile?: ReaderProfileLike | null
+): string {
   const plat = PLATFORM_META[item.platform || '']?.label || item.platform || '短视频';
   const ctype = item.content_type ? formatContentType(item.content_type) : '';
   const metaBits = [plat, item.author ? `@${item.author}` : '', item.category || '', ctype].filter(Boolean);
@@ -335,12 +376,54 @@ export function buildAgentCoreIdeaPrompt(item: CoreIdeaVideoLike): string {
     '',
   ];
 
+  if (readerProfile && (readerProfile.identity || readerProfile.current_focus || (readerProfile.preferred_lenses && readerProfile.preferred_lenses.length > 0))) {
+    const depthMap = { concise: '精简速读', balanced: '均衡实用', deep: '深度拆解' };
+    const pBits = [
+      readerProfile.identity ? `身份：${readerProfile.identity}` : '',
+      readerProfile.current_focus ? `关注：${readerProfile.current_focus}` : '',
+      readerProfile.reading_depth ? `深度：${depthMap[readerProfile.reading_depth] || readerProfile.reading_depth}` : '',
+      readerProfile.preferred_lenses?.length ? `视角：${readerProfile.preferred_lenses.join(' / ')}` : '',
+    ].filter(Boolean);
+    if (pBits.length > 0) {
+      lines.push(`> 我的读者画像：${pBits.join(' · ')}`, '');
+    }
+  }
+
   if (item.tldr?.trim()) {
     lines.push('## 一、核心思想（一句话结论）', item.tldr.trim(), '');
   }
 
   if (item.plain_explainer?.trim()) {
     lines.push('## 二、底层逻辑与通俗拆解', item.plain_explainer.trim(), '');
+  }
+
+  const di = item.deep_insights;
+  if (di) {
+    if (di.core_mechanism?.trim()) {
+      lines.push('## 深度 · 底层原理与核心机制', di.core_mechanism.trim(), '');
+    }
+    if (Array.isArray(di.mental_models) && di.mental_models.length > 0) {
+      lines.push('## 深度 · 可迁移心智模型', ...di.mental_models.map((m) => `- ${m}`), '');
+    }
+    if (Array.isArray(di.concepts) && di.concepts.length > 0) {
+      lines.push(
+        '## 深度 · 核心概念白话词典',
+        ...di.concepts.map((c) => `- **${c.term}**：${c.plain}${c.analogy ? `（类比：${c.analogy}）` : ''}`),
+        ''
+      );
+    }
+    if (Array.isArray(di.counterpoints) && di.counterpoints.length > 0) {
+      lines.push('## 深度 · 反方视角与适用边界', ...di.counterpoints.map((a) => `- ${a}`), '');
+    }
+    if (Array.isArray(di.action_scenarios) && di.action_scenarios.length > 0) {
+      lines.push('## 深度 · 落地应用场景', ...di.action_scenarios.map((s) => `- ${s}`), '');
+    }
+    if (Array.isArray(di.breadth_links) && di.breadth_links.length > 0) {
+      lines.push('## 深度 · 跨界关联延展', ...di.breadth_links.map((b) => `- ${b}`), '');
+    }
+    if (di.personalized_angle?.trim()) {
+      lines.push('## 深度 · 个性化视角', di.personalized_angle.trim(), '');
+    }
   }
 
   const keyPoints = (Array.isArray(item.key_points) ? item.key_points : [])
@@ -375,9 +458,34 @@ export function buildAgentCoreIdeaPrompt(item: CoreIdeaVideoLike): string {
   lines.push(
     '---',
     '【给 AI Agent 的直接复用指令】',
-    '请直接内化并复用以上核心思想、判断框架、实操步骤与避坑边界（无需复述原文），直接应用到我接下来给你的具体任务/项目里，输出可落地的方案或执行结果。'
+    readerProfile?.custom_prompt_note
+      ? `请直接内化以上核心思想与深度框架，特别遵循：「${readerProfile.custom_prompt_note}」，应用到我接下来给你的具体任务/项目里。`
+      : '请直接内化并复用以上核心思想、判断框架、实操步骤与避坑边界（无需复述原文），直接应用到我接下来给你的具体任务/项目里，输出可落地的方案或执行结果。'
   );
 
+  return lines.join('\n');
+}
+
+export function buildAgentDeepFollowupPrompt(
+  item: CoreIdeaVideoLike,
+  question: string,
+  readerProfile?: ReaderProfileLike | null
+): string {
+  const plat = PLATFORM_META[item.platform || '']?.label || item.platform || '短视频';
+  const lines = [
+    `请结合 ClipVault 库里的视频《${item.title}》（${plat}${item.author ? ` · @${item.author}` : ''}），帮我深入拆解下面这个问题：`,
+    '',
+    `**追问**：${question.trim()}`,
+  ];
+  if (item.tldr?.trim()) {
+    lines.push('', `> 原视频核心结论：${item.tldr.trim()}`);
+  }
+  if (readerProfile?.identity || readerProfile?.current_focus) {
+    lines.push(
+      `> 我的背景：${[readerProfile.identity, readerProfile.current_focus].filter(Boolean).join(' · ')}`
+    );
+  }
+  lines.push('', '请给出：① 底层逻辑拆解 ② 反方风险/边界条件 ③ 我可以直接执行的下一步动作。');
   return lines.join('\n');
 }
 

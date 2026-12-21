@@ -29,6 +29,7 @@ import {
   type FilterState,
   type IntegrationInfo,
   type PenetrationProgress,
+  type ReaderProfile,
   type StorageStatus,
   type SyncLiveStatus,
   type UpdateCheckResult,
@@ -49,6 +50,7 @@ import {
   type VisualEffectsMode,
 } from './lib/utils';
 import { Button } from './components/ui/button';
+import { formatVersionIterationLabel } from './lib/buildMeta';
 import { SegmentedControl } from './components/ui/segmented-control';
 import { Sidebar } from './components/Sidebar';
 import { HeroDigest } from './components/HeroDigest';
@@ -185,6 +187,7 @@ export default function App() {
   const [stats, setStats] = React.useState<VaultStats | null>(null);
   const [config, setConfig] = React.useState<AppConfig | null>(null);
   const [integration, setIntegration] = React.useState<IntegrationInfo | null>(null);
+  const [readerProfile, setReaderProfile] = React.useState<ReaderProfile | null>(null);
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [drawerFallbackItem, setDrawerFallbackItem] = React.useState<VideoItem | null>(null);
@@ -413,6 +416,14 @@ export default function App() {
       particleFieldRef.current?.clear();
     }
   }, [settingsOpen, restorePreviewShell]);
+
+  React.useEffect(() => {
+    api.getStyleMemory()
+      .then((sm) => {
+        if (sm?.reader_profile) setReaderProfile(sm.reader_profile);
+      })
+      .catch(() => {});
+  }, []);
 
   React.useEffect(() => {
     try {
@@ -1783,6 +1794,14 @@ export default function App() {
             />
           </div>
 
+          <footer
+            data-vault-footer="true"
+            className="mt-8 pt-3 pb-5 px-4 sm:px-6 border-t border-[var(--cv-border)]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--cv-ink-muted)] font-mono-num select-none"
+          >
+            <span>{formatVersionIterationLabel()} · 100% 本地优先</span>
+            <span>MIT Open Source · GitHub: wanqianly/ClipVault</span>
+          </footer>
+
           {/* Gentle Q-Bounce Back-to-Top Floating Button when scrolling deep into the vault */}
           <AnimatePresence>
             {showBackTop && !overlayOpen && selectedId === null && (
@@ -1930,6 +1949,11 @@ export default function App() {
             onMoveToBenchmark={handleMoveVideoToBenchmark}
             onMoveToVault={handleMoveVideoToVault}
             onDeconstructUpdated={handleDeconstructUpdated}
+            readerProfile={readerProfile}
+            onOpenPersonalization={() => {
+              setSettingsTab('memory');
+              setSettingsOpen(true);
+            }}
             distilledNotes={distilledNotes}
             onDistilledNoteSaved={async () => {
               await fetchAll();
@@ -2097,6 +2121,7 @@ export default function App() {
             onCheckUpdate={refreshUpdate}
             onToggleUpdateAutoPush={handleToggleUpdateAutoPush}
             onPreviewUpdatePush={() => setUpdatePreviewOpen(true)}
+            onReaderProfileSaved={(p) => setReaderProfile(p)}
             onOpenPenetrationReports={() => {
               setHubTab('reports');
               setHubOpen(true);

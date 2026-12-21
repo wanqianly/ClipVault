@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP } from './parser.mjs';
+import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP, normalizeDeepInsights } from './parser.mjs';
 import { buildShowcaseDemoItems, DEMO_VIDEO_KEY } from './demo-showcase.mjs';
 import { initFtsEngine, scoreSearchMatch } from './fts-search.mjs';
 import { DEFAULT_CONFIG, initDatabaseSchema } from './db/schema.mjs';
@@ -50,26 +50,69 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     } catch {}
   }
 
+  const DEFAULT_READER_PROFILE = {
+    identity: '',
+    current_focus: '',
+    knowledge_level: 'intermediate', // 'beginner' | 'intermediate' | 'advanced'
+    reading_depth: 'balanced', // 'concise' | 'balanced' | 'deep'
+    preferred_lenses: ['底层原理', '实操落地', '反例避坑'],
+    anti_preferences: '',
+    custom_prompt_note: '',
+  };
+
+  function normalizeReaderProfile(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const validLevels = ['beginner', 'intermediate', 'advanced'];
+    const validDepths = ['concise', 'balanced', 'deep'];
+    const lenses = Array.isArray(src.preferred_lenses)
+      ? [...new Set(src.preferred_lenses.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 8)
+      : [...DEFAULT_READER_PROFILE.preferred_lenses];
+    return {
+      identity: String(src.identity || '').trim().slice(0, 120),
+      current_focus: String(src.current_focus || '').trim().slice(0, 200),
+      knowledge_level: validLevels.includes(src.knowledge_level) ? src.knowledge_level : DEFAULT_READER_PROFILE.knowledge_level,
+      reading_depth: validDepths.includes(src.reading_depth) ? src.reading_depth : DEFAULT_READER_PROFILE.reading_depth,
+      preferred_lenses: lenses,
+      anti_preferences: String(src.anti_preferences || '').trim().slice(0, 160),
+      custom_prompt_note: String(src.custom_prompt_note || '').trim().slice(0, 240),
+    };
+  }
+
   function getStyleMemory() {
     const row = db.prepare("SELECT value_json FROM app_settings WHERE key = 'style_memory'").get();
     const saved = row ? safeJsonParse(row.value_json, {}) : {};
     const mem = {
       rules: Array.isArray(saved.rules) ? saved.rules : [],
       examples: Array.isArray(saved.examples) ? saved.examples : [],
+      reader_profile: normalizeReaderProfile(saved.reader_profile),
     };
     if (!fs.existsSync(styleMemoryMirrorPath)) writeStyleMemoryMirror(mem);
     return mem;
   }
 
   function saveStyleMemory(mem) {
+    const existing = (() => {
+      const row = db.prepare("SELECT value_json FROM app_settings WHERE key = 'style_memory'").get();
+      return row ? safeJsonParse(row.value_json, {}) : {};
+    })();
     const clean = {
       rules: (Array.isArray(mem.rules) ? mem.rules : []).map((r) => String(r || '').trim()).filter(Boolean).slice(0, 20),
       examples: (Array.isArray(mem.examples) ? mem.examples : []).slice(0, 12),
+      reader_profile: normalizeReaderProfile(mem.reader_profile !== undefined ? mem.reader_profile : existing.reader_profile),
     };
     db.prepare("INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('style_memory', ?, ?)")
       .run(JSON.stringify(clean), new Date().toISOString());
     writeStyleMemoryMirror(clean);
     return clean;
+  }
+
+  function saveReaderProfile(patch) {
+    const cur = getStyleMemory();
+    const merged = {
+      ...cur.reader_profile,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    };
+    return saveStyleMemory({ ...cur, reader_profile: merged });
   }
 
   function addStyleRule(rule) {
@@ -161,7 +204,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         if (/^[a-z0-9_-]{2,24}$/.test(pn)) keys.add(pn);
       }
     }
-    for (const p of (Array.isArray(platforms) ? platforms : ['douyin'])) {
+    for (const p of (Array.isArray(platforms) ? platforms : [])) {
       const pn = String(p || '').trim().toLowerCase();
       if (/^[a-z0-9_-]{2,24}$/.test(pn)) keys.add(pn);
     }
@@ -217,10 +260,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const freq = ['daily', 'every_3_days', 'weekly', 'manual'].includes(savedSched.frequency)
       ? savedSched.frequency
       : (savedSched.enabled === false ? 'manual' : 'daily');
-    const normalizedPlatforms = Array.isArray(saved.platforms) && saved.platforms.length > 0
+    const normalizedPlatforms = Array.isArray(saved.platforms)
       ? [...new Set(saved.platforms.map((p) => String(p || '').trim().toLowerCase()).filter((p) => /^[a-z0-9_-]{2,24}$/.test(p)))]
       : [...DEFAULT_CONFIG.platforms];
-    const safePlatforms = normalizedPlatforms.length > 0 ? normalizedPlatforms : ['douyin'];
+    const safePlatforms = normalizedPlatforms;
     const normalizedFallbackScopes = Array.isArray(saved.scopes) && saved.scopes.length > 0
       ? [...new Set(saved.scopes.filter((s) => ['favorite', 'like'].includes(s)))]
       : [...DEFAULT_CONFIG.scopes];
@@ -273,7 +316,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     const validScopes = hasPatchScopes
       ? [...new Set(patch.scopes.filter((s) => ['favorite', 'like'].includes(s)))]
       : cur.scopes;
-    const nextPlatforms = validPlatforms.length ? validPlatforms : ['douyin'];
+    const nextPlatforms = Array.isArray(patch.platforms) ? validPlatforms : cur.platforms;
     const fallbackScopes = validScopes.length ? validScopes : ['favorite'];
     let nextPlatformScopes;
     let nextScopes;
@@ -284,7 +327,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         nextScopes = fallbackScopes;
       } else {
         const union = ['favorite', 'like'].filter((s) => nextPlatforms.some((p) => (nextPlatformScopes[p] || []).includes(s)));
-        nextScopes = union.length > 0 ? union : ['favorite'];
+        nextScopes = union.length > 0 ? union : (cur.scopes?.length ? cur.scopes : ['favorite']);
       }
     } else if (hasPatchScopes) {
       nextScopes = fallbackScopes;
@@ -408,7 +451,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       const rows = db.prepare('SELECT platform FROM platform_accounts').all();
       const upd = db.prepare('UPDATE platform_accounts SET schedule_enabled = ?, schedule_cron = ?, updated_at = ? WHERE platform = ?');
       for (const r of rows) {
-        const shouldEnable = schedEnabled && activeSet.has(String(r.platform || '').toLowerCase()) ? 1 : 0;
+        const plat = String(r.platform || '').toLowerCase();
+        const effScopes = getPlatformEffectiveScopes(plat, c.scopes, c.platform_scopes);
+        const shouldEnable = schedEnabled && activeSet.has(plat) && effScopes.length > 0 ? 1 : 0;
         upd.run(shouldEnable, cronStr, now, r.platform);
       }
     } catch {}
@@ -481,6 +526,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       resources: safeJsonParse(row.resources_json, []),
       pitfalls: row.pitfalls || '',
       plain_explainer: row.plain_explainer || '',
+      deep_insights: (() => {
+        const parsed = safeJsonParse(row.deep_insights_json, null);
+        return normalizeDeepInsights(parsed);
+      })(),
       comment_highlights: row.comment_highlights || '',
       comments: safeJsonParse(row.comments_json, []),
       comments_checked_at: row.comments_checked_at || '',
@@ -530,7 +579,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       v.digg_count, v.comment_count, v.category, v.content_type, v.tags_json, v.rating,
       v.ad_flag, v.penetration_level, v.penetration_note, v.value_score, v.keyframes_json,
       v.contact_sheet_path, v.tldr, v.key_points_json, v.steps_json, v.resources_json,
-      v.pitfalls, v.plain_explainer, v.comment_highlights, v.comments_json, v.comments_checked_at,
+      v.pitfalls, v.plain_explainer, v.deep_insights_json, v.comment_highlights, v.comments_json, v.comments_checked_at,
       v.creator_zone, v.workspace_scope, v.deconstruct_status, v.deconstruct_json,
       v.benchmark_note, v.benchmark_niche, v.extra_notes, v.user_edited, v.is_demo, v.source,
       v.created_at, v.updated_at,
@@ -576,20 +625,39 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     for (const other of candidates) {
       if (other.id === item.id) continue;
       let score = 0;
-      if (item.author && other.author && item.author === other.author) score += 1;
+      const reasons = [];
+      if (item.author && other.author && item.author === other.author) {
+        score += 1;
+        reasons.push('同博主');
+      }
       if (itemTags.size > 0 && Array.isArray(other.tags)) {
         for (const t of other.tags) {
-          if (itemTags.has(t)) score += 2;
+          if (itemTags.has(t)) {
+            score += 2;
+            if (reasons.length < 3) reasons.push(`#${t}`);
+          }
         }
       }
       if (itemHeads.length > 0 && Array.isArray(other.resources) && other.resources.length > 0) {
         const otherLower = other.resources.map((or) => String(or || '').toLowerCase());
         for (const head of itemHeads) {
-          if (otherLower.some((ol) => ol.includes(head))) score += 3;
+          if (otherLower.some((ol) => ol.includes(head))) {
+            score += 3;
+            if (reasons.length < 3) reasons.push(`同工具:${head}`);
+          }
         }
       }
       if (score >= 2) {
-        related.push({ id: other.id, title: other.title, author: other.author, platform: other.platform, rating: other.rating, score });
+        related.push({
+          id: other.id,
+          title: other.title,
+          author: other.author,
+          platform: other.platform,
+          rating: other.rating,
+          tldr: String(other.tldr || '').slice(0, 90),
+          match_reasons: reasons,
+          score,
+        });
       }
     }
     related.sort((x, y) => y.score - x.score);
@@ -656,18 +724,18 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         video_key, platform, title, url, author, author_sec_uid, author_avatar, published_at, collected_at, duration, cover_url, local_video_path,
         source_list, digg_count, comment_count, category, content_type, tags_json, rating, ad_flag,
         penetration_level, penetration_note, value_score, keyframes_json, contact_sheet_path,
-        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, comment_highlights, comments_json, creator_zone,
+        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, deep_insights_json, comment_highlights, comments_json, creator_zone,
         workspace_scope, deconstruct_status, deconstruct_json, benchmark_note, benchmark_niche,
         extra_notes, transcript, raw_text,
         is_demo, source, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const updStmt = db.prepare(`
       UPDATE videos SET
         platform = ?, title = ?, url = ?, author = ?, author_sec_uid = ?, author_avatar = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?, media_released = ?,
         source_list = ?, digg_count = ?, comment_count = ?, category = ?, content_type = ?, tags_json = ?, rating = ?, ad_flag = ?,
         penetration_level = ?, penetration_note = ?, value_score = ?, keyframes_json = ?, contact_sheet_path = ?,
-        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?,
+        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, deep_insights_json = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?,
         workspace_scope = ?, deconstruct_status = ?, deconstruct_json = ?, benchmark_note = ?, benchmark_niche = ?,
         extra_notes = ?, transcript = ?, raw_text = ?,
         is_demo = ?, source = ?, updated_at = ?
@@ -706,6 +774,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         const plat = item.platform || 'douyin';
         const incomingDeconstruct = item.deconstruct ? normalizeDeconstruct(item.deconstruct) : null;
         const incomingDeconstructJson = incomingDeconstruct ? JSON.stringify(incomingDeconstruct) : '{}';
+        const incomingDeep = item.deep_insights ? normalizeDeepInsights(item.deep_insights) : null;
+        const incomingDeepJson = incomingDeep ? JSON.stringify({ ...incomingDeep, updated_at: now }) : '{}';
         const autoBench = !isDemo && (item.workspace_scope === 'benchmark' || isBenchAuthor(plat, item.author_sec_uid, item.author));
 
         if (!ex) {
@@ -721,7 +791,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             item.source_list || (scopeVal === 'benchmark' ? '对标' : '收藏'), Number(item.digg_count || 0), Number(item.comment_count || 0),
             item.category || '未分类', item.content_type || '想法观点', tagsJson, Number(item.rating || 0), item.ad_flag || '无',
             item.penetration_level || 'L1', item.penetration_note || '', Number(item.value_score || 0), kfJson, item.contact_sheet_path || '',
-            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', item.comment_highlights || '', cmtJson,
+            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', incomingDeepJson, item.comment_highlights || '', cmtJson,
             scopeVal === 'benchmark' ? 0 : (item.creator_zone ? 1 : 0),
             scopeVal, decStatus, incomingDeconstructJson, item.benchmark_note || '', item.benchmark_niche || '',
             item.extra_notes || '', item.transcript || '', item.raw_text || '',
@@ -782,6 +852,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             resources_json: item.resources?.length && !keepEdits ? resJson : ex.resources_json,
             pitfalls: keepEdits ? (ex.pitfalls || '') : (item.pitfalls || ex.pitfalls || ''),
             plain_explainer: keepEdits ? (ex.plain_explainer || '') : (item.plain_explainer || ex.plain_explainer || ''),
+            deep_insights_json: keepEdits
+              ? (ex.deep_insights_json || '{}')
+              : (incomingDeep ? incomingDeepJson : (ex.deep_insights_json || '{}')),
             comment_highlights: keepEdits ? (ex.comment_highlights || '') : (item.comment_highlights || ex.comment_highlights || ''),
             comments_json: item.comments?.length ? cmtJson : (ex.comments_json || '[]'),
             creator_zone: nextScope === 'benchmark' ? 0 : ((item.creator_zone || ex.creator_zone) ? 1 : 0),
@@ -806,6 +879,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             next.tldr === ex.tldr &&
             next.pitfalls === (ex.pitfalls || '') &&
             next.plain_explainer === (ex.plain_explainer || '') &&
+            next.deep_insights_json === (ex.deep_insights_json || '{}') &&
             next.comment_highlights === (ex.comment_highlights || '') &&
             next.comments_json === (ex.comments_json || '[]') &&
             next.creator_zone === Number(ex.creator_zone || 0) &&
@@ -826,7 +900,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
               next.platform, next.title, next.url, next.author, next.author_sec_uid, next.author_avatar, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path, next.media_released,
               next.source_list, next.digg_count, next.comment_count, next.category, next.content_type, next.tags_json, next.rating, next.ad_flag,
               next.penetration_level, next.penetration_note, next.value_score, next.keyframes_json, next.contact_sheet_path,
-              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.comment_highlights, next.comments_json, next.creator_zone,
+              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.deep_insights_json, next.comment_highlights, next.comments_json, next.creator_zone,
               next.workspace_scope, next.deconstruct_status, next.deconstruct_json, next.benchmark_note, next.benchmark_niche,
               next.extra_notes, next.transcript, next.raw_text,
               next.is_demo, source, now, item.video_key
@@ -1137,6 +1211,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       patch.content_type !== undefined ||
       patch.pitfalls !== undefined ||
       patch.plain_explainer !== undefined ||
+      patch.deep_insights !== undefined ||
       patch.comment_highlights !== undefined ||
       patch.extra_notes !== undefined ||
       patch.key_points !== undefined ||
@@ -1153,6 +1228,12 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       const nextType = patch.content_type !== undefined && String(patch.content_type).trim() ? String(patch.content_type).trim() : existing.content_type;
       const nextPitfalls = patch.pitfalls !== undefined ? String(patch.pitfalls).trim() : existing.pitfalls;
       const nextExplainer = patch.plain_explainer !== undefined ? String(patch.plain_explainer).trim() : existing.plain_explainer;
+      const nextDeepInsights = patch.deep_insights !== undefined
+        ? normalizeDeepInsights(patch.deep_insights)
+        : existing.deep_insights;
+      const nextDeepInsightsJson = nextDeepInsights
+        ? JSON.stringify({ ...nextDeepInsights, updated_at: now })
+        : '{}';
       const nextCmtHl = patch.comment_highlights !== undefined ? String(patch.comment_highlights).trim() : existing.comment_highlights;
       const nextExtra = patch.extra_notes !== undefined ? String(patch.extra_notes).trim() : existing.extra_notes;
       const nextKp = Array.isArray(patch.key_points)
@@ -1180,13 +1261,13 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       db.prepare(`
         UPDATE videos SET
           rating = ?, ad_flag = ?, title = ?, tldr = ?, cover_url = ?, content_type = ?,
-          pitfalls = ?, plain_explainer = ?, comment_highlights = ?, extra_notes = ?,
+          pitfalls = ?, plain_explainer = ?, deep_insights_json = ?, comment_highlights = ?, extra_notes = ?,
           key_points_json = ?, steps_json = ?, resources_json = ?,
           user_edited = ?, updated_at = ?
         WHERE id = ?
       `).run(
         nextRating, nextAd, nextTitle, nextTldr, nextCover, nextType,
-        nextPitfalls, nextExplainer, nextCmtHl, nextExtra,
+        nextPitfalls, nextExplainer, nextDeepInsightsJson, nextCmtHl, nextExtra,
         JSON.stringify(nextKp), JSON.stringify(nextSteps), JSON.stringify(nextRes),
         markUserEdited, now, Number(id)
       );
@@ -1891,6 +1972,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     getSetting,
     setSetting,
     getStyleMemory,
+    saveReaderProfile,
     addStyleRule,
     deleteStyleRule,
     deleteStyleExample,

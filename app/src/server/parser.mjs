@@ -226,6 +226,69 @@ export function normalizeSourceList(raw) {
   return '收藏';
 }
 
+export function normalizeDeepInsights(raw) {
+  let obj = raw;
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    if (!trimmed) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const normArr = (val, maxLen = 6, itemMax = 180) => {
+    if (!val) return [];
+    const list = Array.isArray(val) ? val : String(val).split(/\r?\n/);
+    const out = [];
+    for (const rawItem of list) {
+      const s = String(rawItem || '').trim().replace(/^[-*•·]\s*/, '').trim();
+      if (s && !out.includes(s)) out.push(s.slice(0, itemMax));
+      if (out.length >= maxLen) break;
+    }
+    return out;
+  };
+  const concepts = Array.isArray(obj.concepts)
+    ? obj.concepts
+        .filter((c) => c && typeof c === 'object')
+        .map((c) => ({
+          term: String(c.term || c.name || '').trim().slice(0, 48),
+          plain: String(c.plain || c.meaning || c.desc || '').trim().slice(0, 220),
+          ...(c.analogy ? { analogy: String(c.analogy).trim().slice(0, 140) } : {}),
+        }))
+        .filter((c) => c.term && c.plain)
+        .slice(0, 8)
+    : [];
+  const coreMechanism = String(obj.core_mechanism || '').trim().slice(0, 600);
+  const personalizedAngle = String(obj.personalized_angle || '').trim().slice(0, 400);
+  const mentalModels = normArr(obj.mental_models, 6, 160);
+  const counterpoints = normArr(obj.counterpoints, 6, 200);
+  const actionScenarios = normArr(obj.action_scenarios, 6, 200);
+  const breadthLinks = normArr(obj.breadth_links, 6, 180);
+  const followUpQuestions = normArr(obj.follow_up_questions, 5, 160);
+  const hasAny =
+    Boolean(coreMechanism || personalizedAngle) ||
+    mentalModels.length > 0 ||
+    counterpoints.length > 0 ||
+    concepts.length > 0 ||
+    actionScenarios.length > 0 ||
+    breadthLinks.length > 0 ||
+    followUpQuestions.length > 0;
+  if (!hasAny) return null;
+  return {
+    core_mechanism: coreMechanism,
+    mental_models: mentalModels,
+    counterpoints,
+    concepts,
+    action_scenarios: actionScenarios,
+    breadth_links: breadthLinks,
+    follow_up_questions: followUpQuestions,
+    personalized_angle: personalizedAngle,
+    ...(obj.updated_at ? { updated_at: String(obj.updated_at) } : {}),
+  };
+}
+
 export function normalizeDeconstruct(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const hookType = String(raw.hook_type || '').trim().slice(0, 32);
@@ -458,6 +521,7 @@ function normalizeRecord(rawObj, rawText = '') {
   const resources = normalizeList(rawObj.resources || rawObj.tools || rawObj['提及资源'] || rawObj['工具资源'] || rawObj['工具']);
   const pitfalls = cleanPlaceholder(rawObj.pitfalls || rawObj.caveats || rawObj.prerequisites || rawObj['前提与避坑'] || rawObj['避坑提醒'] || rawObj['前提限制']);
   const plainExplainer = cleanPlaceholder(rawObj.plain_explainer || rawObj.explainer || rawObj['通俗解读'] || rawObj['背景补充']);
+  const deepInsights = normalizeDeepInsights(rawObj.deep_insights || rawObj.deep_insights_json);
   const commentHighlights = cleanPlaceholder(rawObj.comment_highlights || rawObj['评论区精华'] || rawObj['热评总结'] || '');
   const comments = normalizeComments(rawObj.comments || rawObj.top_comments);
   const creatorZone = Boolean(rawObj.creator_zone);
@@ -540,6 +604,7 @@ function normalizeRecord(rawObj, rawText = '') {
     resources,
     pitfalls,
     plain_explainer: plainExplainer,
+    deep_insights: deepInsights,
     comment_highlights: commentHighlights,
     comments,
     creator_zone: workspaceScope === 'benchmark' ? false : creatorZone,

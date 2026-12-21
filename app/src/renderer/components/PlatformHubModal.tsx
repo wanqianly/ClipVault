@@ -121,22 +121,24 @@ export function PlatformHubModal({
     if (!draft) return;
     const exists = draft.platforms.includes(id);
     const next = exists ? draft.platforms.filter((p) => p !== id) : [...draft.platforms, id];
-    if (!next.length) {
-      toast.info('至少保留 1 个视频平台');
-      return;
-    }
     setDraft({ ...draft, platforms: next });
   };
 
-  const setScopeMode = (mode: 'favorite' | 'like' | 'both') => {
+  const setScopeMode = (mode: 'off' | 'favorite' | 'like' | 'both') => {
     if (!draft) return;
-    const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
+    const targetIds = draft.platforms.length > 0 ? draft.platforms : adapters.map((a) => a.id);
     const nextMap: Record<string, Array<'favorite' | 'like'>> = { ...(draft.platform_scopes || {}) };
-    for (const pid of draft.platforms) {
+    if (mode === 'off') {
+      for (const pid of targetIds) nextMap[pid] = [];
+      setDraft({ ...draft, platform_scopes: nextMap });
+      return;
+    }
+    const scopes: Array<'favorite' | 'like'> = mode === 'both' ? ['favorite', 'like'] : [mode];
+    for (const pid of targetIds) {
       nextMap[pid] = pid === 'channels' ? ['favorite'] : [...scopes];
     }
     const union = ['favorite', 'like'].filter((s) =>
-      draft.platforms.some((pid) => (nextMap[pid] || []).includes(s as 'favorite' | 'like'))
+      targetIds.some((pid) => (nextMap[pid] || []).includes(s as 'favorite' | 'like'))
     ) as Array<'favorite' | 'like'>;
     setDraft({
       ...draft,
@@ -145,24 +147,31 @@ export function PlatformHubModal({
     });
   };
 
-  const setPlatformScope = (platformId: string, mode: 'favorite' | 'like' | 'both') => {
+  const setPlatformScope = (platformId: string, mode: 'off' | 'favorite' | 'like' | 'both') => {
     if (!draft) return;
     const pid = String(platformId || '').trim().toLowerCase();
     const scopes: Array<'favorite' | 'like'> =
-      pid === 'channels' ? ['favorite'] : mode === 'both' ? ['favorite', 'like'] : [mode];
+      mode === 'off'
+        ? []
+        : pid === 'channels'
+          ? ['favorite']
+          : mode === 'both'
+            ? ['favorite', 'like']
+            : [mode];
     const nextMap: Record<string, Array<'favorite' | 'like'>> = {
       ...(draft.platform_scopes || {}),
       [pid]: scopes,
     };
     const union = ['favorite', 'like'].filter((s) =>
       draft.platforms.some((p) => {
-        const eff = nextMap[p] && nextMap[p].length > 0 ? nextMap[p] : draft.scopes;
-        return p === 'channels' ? s === 'favorite' : eff.includes(s as 'favorite' | 'like');
+        const hasKey = Object.prototype.hasOwnProperty.call(nextMap, p) && Array.isArray(nextMap[p]);
+        const eff = hasKey ? nextMap[p] : draft.scopes;
+        return p === 'channels' ? eff.length > 0 && s === 'favorite' : eff.includes(s as 'favorite' | 'like');
       })
     ) as Array<'favorite' | 'like'>;
     setDraft({
       ...draft,
-      scopes: union.length ? union : ['favorite'],
+      scopes: union.length ? union : (draft.scopes?.length ? draft.scopes : ['favorite']),
       platform_scopes: nextMap,
     });
   };
@@ -338,7 +347,7 @@ export function PlatformHubModal({
                                       ))}
                                     </div>
                                   )}
-                                  {/* Per-Platform Independent Capture Scope Selector */}
+                                  {/* Per-Platform Independent Capture Scope Selector (Always Closable / Re-openable) */}
                                   <div
                                     data-platform-scope={ad.id}
                                     onClick={(e) => e.stopPropagation()}
@@ -348,8 +357,8 @@ export function PlatformHubModal({
                                       抓取范围
                                     </span>
                                     {(ad.scopes || []).includes('like') ? (
-                                      <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
-                                        {(['favorite', 'like', 'both'] as const).map((scVal) => {
+                                      <div className="inline-flex items-center p-0.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex-wrap">
+                                        {(['off', 'favorite', 'like', 'both'] as const).map((scVal) => {
                                           const curSc = getPlatformScopeMode(draft, ad.id);
                                           const active = curSc === scVal;
                                           const lbls = PLATFORM_SCOPE_LABELS[ad.id] || {
@@ -357,6 +366,7 @@ export function PlatformHubModal({
                                             like: '仅喜爱',
                                             both: '都要',
                                           };
+                                          const txt = scVal === 'off' ? '关闭' : lbls[scVal];
                                           return (
                                             <button
                                               key={scVal}
@@ -366,19 +376,39 @@ export function PlatformHubModal({
                                               className={cn(
                                                 'px-2 py-0.5 rounded-[5px] text-[10.5px] font-medium transition-colors cursor-pointer',
                                                 active
-                                                  ? 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
+                                                  ? scVal === 'off'
+                                                    ? 'bg-slate-500 text-white font-semibold'
+                                                    : 'bg-[var(--cv-ink)] text-[var(--cv-surface)] font-semibold'
                                                   : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
                                               )}
                                             >
-                                              {lbls[scVal]}
+                                              {txt}
                                             </button>
                                           );
                                         })}
                                       </div>
                                     ) : (
-                                      <span className="px-2 py-0.5 rounded-md text-[10.5px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
-                                        仅本地 MP4 / 收件箱 · 无网页点赞列表
-                                      </span>
+                                      <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                        <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-[var(--cv-surface)] border border-[var(--cv-border)] text-[var(--cv-ink-muted)]">
+                                          仅本地 MP4 / 收件箱
+                                        </span>
+                                        <button
+                                          type="button"
+                                          data-scope-toggle={ad.id}
+                                          onClick={() => {
+                                            const curSc = getPlatformScopeMode(draft, ad.id);
+                                            setPlatformScope(ad.id, curSc === 'off' ? 'favorite' : 'off');
+                                          }}
+                                          className={cn(
+                                            'px-2 py-0.5 rounded-[6px] text-[10.5px] font-semibold border cursor-pointer transition-colors',
+                                            getPlatformScopeMode(draft, ad.id) === 'off'
+                                              ? 'bg-slate-500/15 border-slate-400/50 text-[var(--cv-ink-muted)]'
+                                              : 'bg-[var(--cv-done-soft)] border-[var(--cv-done)]/40 text-[var(--cv-done)]'
+                                          )}
+                                        >
+                                          {getPlatformScopeMode(draft, ad.id) === 'off' ? '已关闭' : '已开启'}
+                                        </button>
+                                      </div>
                                     )}
                                   </div>
                                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--cv-border)]/70">

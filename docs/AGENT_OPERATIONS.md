@@ -52,3 +52,11 @@
 3. **单条视频无法播放**：先确认是否为图文/长文笔记（本来就无视频流，放映室展示高清图文轮播）；若是普通视频缺缓存或时长错配，跑 `repair` 或 `cache-video --id <ID>` 修复。
 4. **硬盘占用接近上限**：查 `clipvault_storage` 获取「软件本体 + 本地视频 + 知识库」明细，用大白话报给主人，并给两个明确选项：「调大空间上限（如 15G/20G）」或「自动清理最久没看且未标星的旧视频缓存（文字笔记与关键帧永久保留）」。
 5. **前台「选片口味 / 先收起」与后台收录隔离**：主人在桌面端临时收起某分类/博主/已看视频只影响前台展示（默认重启自动回归），绝不据此跳过后台穿透或删除数据。
+
+
+## v3.6.0 运维与接口补充
+
+- **按平台暂停抓取**：`platform_scopes[platform] = []` 或 `platforms = []` 代表主人主动暂停，`plan` 与 `classifySyncScopes` 会安全跳过（`effectiveMode: 'paused'`）。
+- **读者画像更新**：`PUT /api/style-memory/profile` 或 MCP `clipvault_manage_config`（`action: "update_reader_profile"`）。
+- **关键帧精修接口**：`POST /api/items/:id/keyframes/capture`、`POST /api/items/:id/keyframes/reextract`、`POST /api/items/:id/keyframes/remove`。
+- **更新器并发测速**：支持官方直连 + 6 条加速节点并发测速自动选优、`<150 KB/s` 慢速自动切换与 HTTP `Range` 断点续传。

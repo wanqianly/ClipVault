@@ -53,6 +53,7 @@ import {
   type DistilledNote,
   type FollowedCreator,
   type KeyframeItem,
+  type ReaderProfile,
   type StorageStatus,
   type VideoItem,
 } from '@/lib/api';
@@ -88,6 +89,7 @@ import {
   resolveLiveMotionOrigin,
 } from '@/lib/motionOrigin';
 import { resolveSceneFx, useFxPreferencesValue } from '@/lib/fxPreferences';
+import { setPortraitAdaptEnabled, usePortraitAdaptEnabled } from '@/lib/readingPrefs';
 import { ConfirmDialog } from './ConfirmDialog';
 import {
   buildInitialEditForm,
@@ -120,12 +122,26 @@ interface CaptureDesktopBridge {
   captureRect?: (rect: ParticleRect) => Promise<RawBgraBitmap | null>;
 }
 
+function isSameOriginMediaSrc(src: string): boolean {
+  if (!src || typeof window === 'undefined') return false;
+  const s = src.trim();
+  if (!s) return false;
+  if (s.startsWith('/') || s.startsWith('data:') || s.startsWith('blob:')) return true;
+  try {
+    return new URL(s, window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function findCachedLoadedImage(src: string): HTMLImageElement | null {
-  if (!src || typeof document === 'undefined') return null;
+  if (!src || typeof document === 'undefined' || !isSameOriginMediaSrc(src)) return null;
   const imgs = document.querySelectorAll('img');
   for (let i = 0; i < imgs.length; i++) {
     const img = imgs[i];
     if (!img.complete || img.naturalWidth <= 0) continue;
+    const liveSrc = img.currentSrc || img.src || '';
+    if (!isSameOriginMediaSrc(liveSrc)) continue;
     const attrSrc = img.getAttribute('src') || '';
     if (attrSrc === src || img.src === src || (src.startsWith('/') && img.src.endsWith(src))) {
       return img;
@@ -149,6 +165,8 @@ interface ReadingDrawerProps {
   onMoveToBenchmark?: (item: VideoItem) => Promise<void>;
   onMoveToVault?: (item: VideoItem) => Promise<void>;
   onDeconstructUpdated?: (updated: VideoItem) => void;
+  readerProfile?: ReaderProfile | null;
+  onOpenPersonalization?: () => void;
   distilledNotes?: DistilledNote[];
   onDistilledNoteSaved?: (note: DistilledNote) => Promise<void> | void;
   onOpenDistillery?: (noteId?: number) => void;
@@ -176,6 +194,8 @@ export function ReadingDrawer({
   onMoveToBenchmark,
   onMoveToVault,
   onDeconstructUpdated,
+  readerProfile = null,
+  onOpenPersonalization,
   distilledNotes = [],
   onDistilledNoteSaved,
   onOpenDistillery,
@@ -234,6 +254,17 @@ export function ReadingDrawer({
   const tabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Structured Edit Mode + Precision Stacked Distill Mode + Confirmation Guards
+  const portraitAdaptEnabled = usePortraitAdaptEnabled();
+  const [mediaAspect, setMediaAspect] = React.useState<{ width: number; height: number } | null>(null);
+  const [capturingFrame, setCapturingFrame] = React.useState(false);
+  const [reextractingFrames, setReextractingFrames] = React.useState(false);
+  const isPortraitVideo = Boolean(mediaAspect && mediaAspect.height > mediaAspect.width * 1.15);
+  const handleMediaAspectDetected = React.useCallback((w: number, h: number) => {
+    if (w > 0 && h > 0) {
+      setMediaAspect((prev) => (prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+    }
+  }, []);
+
   const [editMode, setEditMode] = React.useState(false);
   const [editSection, setEditSection] = React.useState<EditSectionId>('basic');
   const [savingEdit, setSavingEdit] = React.useState(false);
@@ -249,6 +280,12 @@ export function ReadingDrawer({
     pitfalls: '',
     comment_highlights: '',
     plain_explainer: '',
+    core_mechanism: '',
+    mental_models_text: '',
+    counterpoints_text: '',
+    action_scenarios_text: '',
+    breadth_links_text: '',
+    follow_up_questions_text: '',
     resources: [],
     transcript: '',
   }));
@@ -263,21 +300,28 @@ export function ReadingDrawer({
     pitfalls: '',
     comment_highlights: '',
     plain_explainer: '',
+    core_mechanism: '',
+    mental_models_text: '',
+    counterpoints_text: '',
+    action_scenarios_text: '',
+    breadth_links_text: '',
+    follow_up_questions_text: '',
     resources: [],
     transcript: '',
   }));
   const [distillMode, setDistillMode] = React.useState(false);
+  const portraitAdapted = Boolean(!distillMode && portraitAdaptEnabled && isPortraitVideo);
   const [stackFront, setStackFront] = React.useState<'video' | 'companion'>('video');
   const [distillDirty, setDistillDirty] = React.useState(false);
   const [copiedCoreIdea, setCopiedCoreIdea] = React.useState(false);
   const handleCopyCoreIdea = React.useCallback(async () => {
     if (!item) return;
-    const text = buildAgentCoreIdeaPrompt(item);
+    const text = buildAgentCoreIdeaPrompt(item, readerProfile);
     await copyToClipboard(text);
     setCopiedCoreIdea(true);
     toast.success(`已复制 AI 核心思想复用包（${text.length} 字），直接粘贴发给你的 Agent 即可复用`);
     window.setTimeout(() => setCopiedCoreIdea(false), 2000);
-  }, [item]);
+  }, [item, readerProfile]);
   const [confirmSaveEditOpen, setConfirmSaveEditOpen] = React.useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
   const [deletingItem, setDeletingItem] = React.useState(false);
@@ -424,6 +468,7 @@ export function ReadingDrawer({
     setMediaDuration(0);
     setBufferedPct(0);
     setSlideIdx(0);
+    setMediaAspect(null);
     setCachingVideo(false);
     setHudBadge(null);
     lastSavedPlaybackAtRef.current = 0;
@@ -721,7 +766,15 @@ export function ReadingDrawer({
     if (!item) return;
     setSavingEdit(true);
     try {
-      const patch = {
+      const deepChanged =
+        editForm.core_mechanism.trim() !== editInitialForm.core_mechanism.trim() ||
+        editForm.mental_models_text.trim() !== editInitialForm.mental_models_text.trim() ||
+        editForm.counterpoints_text.trim() !== editInitialForm.counterpoints_text.trim() ||
+        editForm.action_scenarios_text.trim() !== editInitialForm.action_scenarios_text.trim() ||
+        editForm.breadth_links_text.trim() !== editInitialForm.breadth_links_text.trim() ||
+        editForm.follow_up_questions_text.trim() !== editInitialForm.follow_up_questions_text.trim();
+      const splitLines = (txt: string) => txt.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const patch: Partial<VideoItem> & { record_style_learning?: boolean } = {
         title: editForm.title.trim() || item.title,
         tldr: editForm.tldr.trim(),
         category: editForm.category.trim() || '未分类',
@@ -736,6 +789,18 @@ export function ReadingDrawer({
         transcript: editForm.transcript.trim(),
         record_style_learning: rememberStyle,
       };
+      if (deepChanged) {
+        patch.deep_insights = {
+          core_mechanism: editForm.core_mechanism.trim(),
+          mental_models: splitLines(editForm.mental_models_text),
+          counterpoints: splitLines(editForm.counterpoints_text),
+          concepts: item.deep_insights?.concepts || [],
+          action_scenarios: splitLines(editForm.action_scenarios_text),
+          breadth_links: splitLines(editForm.breadth_links_text),
+          follow_up_questions: splitLines(editForm.follow_up_questions_text),
+          personalized_angle: item.deep_insights?.personalized_angle || '',
+        };
+      }
       const updated = await onPatch(item.id, patch);
       setConfirmSaveEditOpen(false);
       setEditMode(false);
@@ -956,6 +1021,49 @@ export function ReadingDrawer({
       toast.success('已复制完整复刻素材包（含本地原片与关键帧绝对路径 + 节奏骨架 + 你的人设）');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '复制素材包失败');
+    }
+  };
+
+  const handleCaptureKeyframeHere = async () => {
+    if (!item || capturingFrame) return;
+    setCapturingFrame(true);
+    try {
+      const ts = Math.max(0, Math.round(effectiveTimeSec * 10) / 10);
+      const res = await api.captureKeyframe(item.id, {
+        timestamp_sec: ts,
+        caption: currentChapter?.text?.slice(0, 42) || `手动截取 ${formatClock(ts)}`,
+      });
+      if (res.item) onDeconstructUpdated?.(res.item);
+      toast.success(`已截取 ${formatClock(ts)} 高清关键帧`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '截取关键帧失败');
+    } finally {
+      setCapturingFrame(false);
+    }
+  };
+
+  const handleReextractKeyframesHere = async () => {
+    if (!item || reextractingFrames) return;
+    setReextractingFrames(true);
+    try {
+      const res = await api.reextractKeyframes(item.id, {});
+      if (res.item) onDeconstructUpdated?.(res.item);
+      toast.success(`智能重抽完成，共更新 ${res.count ?? res.keyframes?.length ?? 0} 张关键帧`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '智能重抽关键帧失败');
+    } finally {
+      setReextractingFrames(false);
+    }
+  };
+
+  const handleRemoveKeyframeHere = async (kf: KeyframeItem) => {
+    if (!item) return;
+    try {
+      const res = await api.removeKeyframe(item.id, { src: kf.src, timestamp: kf.timestamp });
+      if (res.item) onDeconstructUpdated?.(res.item);
+      toast.success('已移除该关键帧');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '移除关键帧失败');
     }
   };
 
@@ -1202,8 +1310,9 @@ export function ReadingDrawer({
   React.useLayoutEffect(() => {
     const isDark = document.documentElement.dataset.theme === 'starry-obsidian';
     const accentHex = getCategoryAccentHex(catSlot, isDark);
-    const activeCoverSrc =
-      coverUrl || (keyframes.length > 0 ? safeMediaSrc(keyframes[0]?.src) : '');
+    const localKeyframeSrc = keyframes.map((k) => safeMediaSrc(k.src)).find((s) => isSameOriginMediaSrc(s)) || '';
+    const safeSameOriginCover = isSameOriginMediaSrc(coverUrl) ? coverUrl : '';
+    const activeCoverSrc = localKeyframeSrc || safeSameOriginCover;
     const shell = dialogShellRef.current;
     const readRect = (): ParticleRect | null => measureFinalLayoutRect(shell);
 
@@ -1494,11 +1603,14 @@ export function ReadingDrawer({
                 <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
                   <div
                     data-distill-stack={distillMode ? stackFront : 'off'}
+                    data-portrait-adapted={portraitAdapted ? 'true' : 'false'}
                     className={cn(
                       'min-h-0 overflow-hidden',
                       distillMode
                         ? 'relative flex-1 lg:flex-none lg:w-[49%] bg-[var(--cv-inset)]/82'
-                        : 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1.46fr)_minmax(0,1fr)]'
+                        : portraitAdapted
+                          ? 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(310px,380px)_minmax(0,1fr)]'
+                          : 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1.46fr)_minmax(0,1fr)]'
                     )}
                   >
                     <ReadingVideoStage
@@ -1555,6 +1667,20 @@ export function ReadingDrawer({
                       onSetLightboxFrame={setLightboxFrame}
                       onSetCoverFrame={(kf) => void handleSetCoverFrame(kf)}
                       onPatch={onPatch}
+                      isPortraitVideo={isPortraitVideo}
+                      portraitAdaptEnabled={portraitAdaptEnabled}
+                      portraitAdapted={portraitAdapted}
+                      onTogglePortraitAdapt={() => {
+                        const next = !portraitAdaptEnabled;
+                        setPortraitAdaptEnabled(next);
+                        toast.success(next ? '已开启双栏竖屏视频自适应布局' : '已关闭竖屏适配，恢复默认比例');
+                      }}
+                      onMediaAspectDetected={handleMediaAspectDetected}
+                      capturingFrame={capturingFrame}
+                      reextractingFrames={reextractingFrames}
+                      onCaptureKeyframe={() => void handleCaptureKeyframeHere()}
+                      onReextractKeyframes={() => void handleReextractKeyframesHere()}
+                      onRemoveKeyframe={(kf) => void handleRemoveKeyframeHere(kf)}
                     />
 
                     <ReadingCompanionDeck
@@ -1612,6 +1738,15 @@ export function ReadingDrawer({
                       autoFollow={autoFollow}
                       onToggleAutoFollow={() => setAutoFollow((v) => !v)}
                       onRequestDelete={() => setConfirmDeleteOpen(true)}
+                      readerProfile={readerProfile}
+                      onOpenPersonalization={
+                        onOpenPersonalization
+                          ? () => {
+                              onClose();
+                              onOpenPersonalization();
+                            }
+                          : undefined
+                      }
                     />
                   </div>
 

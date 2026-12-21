@@ -6,6 +6,28 @@ export interface KeyframeItem {
   caption?: string;
 }
 
+export interface DeepInsights {
+  core_mechanism?: string;
+  mental_models?: string[];
+  counterpoints?: string[];
+  concepts?: Array<{ term: string; plain: string; analogy?: string }>;
+  action_scenarios?: string[];
+  breadth_links?: string[];
+  follow_up_questions?: string[];
+  personalized_angle?: string;
+  updated_at?: string;
+}
+
+export interface ReaderProfile {
+  identity: string;
+  current_focus: string;
+  knowledge_level: 'beginner' | 'intermediate' | 'advanced';
+  reading_depth: 'concise' | 'balanced' | 'deep';
+  preferred_lenses: string[];
+  anti_preferences: string;
+  custom_prompt_note: string;
+}
+
 export interface RelatedItem {
   id: number;
   title: string;
@@ -13,6 +35,8 @@ export interface RelatedItem {
   platform: string;
   rating: number;
   score: number;
+  tldr?: string;
+  match_reasons?: string[];
 }
 
 export interface CommentItem {
@@ -257,6 +281,7 @@ export interface VideoItem {
   resources: string[];
   pitfalls: string;
   plain_explainer: string;
+  deep_insights?: DeepInsights;
   comment_highlights?: string;
   comments?: CommentItem[];
   creator_zone?: boolean;
@@ -531,6 +556,7 @@ export interface StyleMemoryExample {
 export interface StyleMemory {
   rules: string[];
   examples: StyleMemoryExample[];
+  reader_profile?: ReaderProfile;
   path?: string;
 }
 
@@ -882,6 +908,42 @@ export const api = {
     reqJson<StyleMemory>(`/api/style-memory/examples/${idx}`, { method: 'DELETE' }),
   clearStyleMemory: () =>
     reqJson<StyleMemory>('/api/style-memory/clear', { method: 'POST' }),
+  saveReaderProfile: (profile: Partial<ReaderProfile>) =>
+    reqJson<StyleMemory>(
+      '/api/style-memory/profile',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(profile),
+      }
+    ),
+  captureKeyframe: (id: number, payload: { timestamp_sec: number; caption?: string }) =>
+    reqJson<{ ok: boolean; item: VideoItem; keyframe?: KeyframeItem; keyframes?: KeyframeItem[] }>(
+      `/api/items/${id}/keyframes/capture`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  reextractKeyframes: (id: number, payload?: { max_keyframes?: number }) =>
+    reqJson<{ ok: boolean; item: VideoItem; keyframes?: KeyframeItem[]; count?: number }>(
+      `/api/items/${id}/keyframes/reextract`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      }
+    ),
+  removeKeyframe: (id: number, payload: { src?: string; timestamp?: string }) =>
+    reqJson<{ ok: boolean; item: VideoItem; keyframes?: KeyframeItem[] }>(
+      `/api/items/${id}/keyframes/remove`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
   getHealth: () => reqJson<HealthInfo>('/api/health'),
   checkUpdate: (force = false) =>
     reqJson<UpdateCheckResult>(`/api/update-check${force ? '?force=1' : ''}`),
