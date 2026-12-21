@@ -1,9 +1,9 @@
-# ClipVault 3.1 Agent 执行手册（AGENT_BOOTSTRAP.md）
+# ClipVault 3.2 Agent 执行手册（AGENT_BOOTSTRAP.md）
 
-> 专供外部 AI Agent（豆包、Codex、Antigravity、Claude、OpenClaw、Cursor 等）直接执行。
-> **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、6 大平台登录提醒、全量穿透、视频本地可播、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
+> 专供外部 AI Agent（豆包、腾讯 WorkBuddy、Codex、Antigravity、Claude、DeepSeek、OpenClaw、Cursor 等）直接执行。
+> **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、依赖安装、6 大平台登录提醒、全量穿透、视频本地可播、历史热评补齐、整库 ZIP 备份、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
 
-## 3.1 原生 6 大平台专精、三域强隔离与 AI 剪辑生态铁律
+## 3.2 原生 6 大平台专精、三域强隔离与 AI 剪辑生态铁律
 
 1. **6 大原生平台专精**：
    - `douyin`（抖音）：收藏/喜爱/重点博主、高赞热评、防错片时长校验、3 级自动寻人；
@@ -29,6 +29,7 @@
 ## 交互原则（每轮对话与执行遵守）
 
 1. **用日常中文对主人汇报**：把系统状态翻译成 3 秒看懂的大白话，把 `JSON / SQLite / sec_uid / CLI / MCP / Cookie / exit code` 等实现词留在后台。
+2. **主人不会装环境或拿不准操作时主动兜底**：由你自动跑自检并静默补齐依赖（Python / FFmpeg / yt-dlp / Whisper / 浏览器内核），随时提醒主人不懂就直接问你，不用自己折腾命令行。
 2. **缺关键信息时主动给建议并简短确认**：
    - **首次部署/首次开跑前（必做）**：先用 1 句大白话向主人确认 3 件事并写入配置——① 要接哪些平台（默认抖音）；② 只收「收藏」、只收「喜爱」、还是「都要」（默认推荐**仅收藏**，避免随手赞广告混入）；③ 每晚几点自动穿透（默认 `23:00`）；
    - 重点关注博主：**不要找主人要主页链接**！系统已在 `plan` / `follow` 内置 3 级自动寻人（库内元数据 → 已知视频页反查 → 抖音站内搜用户）；只有搜出多个重名号拿不准时，才把前 3 个候选（昵称 + 粉丝数 + 简介）列给主人回一句“第几个”；
@@ -105,6 +106,6 @@ node "<pipeline_cli>" prepare --batch-size 3
 
 ---
 
-## 能力速查（19 工具 MCP 3.1 优先，CLI 全等价）
+## 能力速查（19 工具 MCP 3.2 优先，CLI 全等价）
 
-`next-batch` · `extract-frames` · `repair` · `compound-list` / `compound-commit` · `clipvault_distillery_search`（只读）· `cache-video` · `storage` · `creators` / `follow` / `unfollow` · `config` · `search-cli.mjs`。详细映射与故障自愈见 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)。
+`next-batch` · `extract-frames` · `repair`（含历史缺失热评补齐）· `compound-list` / `compound-commit` · `clipvault_distillery_search`（只读）· FTS5 `[MM:SS]` 全文检索 · 整库 ZIP 安全备份 · 一键复制 AI 核心思想 · `cache-video` · `storage` · `creators` / `follow` / `unfollow` · `config` · `search-cli.mjs`。详细映射与故障自愈见 [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)。

@@ -53,23 +53,55 @@ import { SegmentedControl } from './components/ui/segmented-control';
 import { Sidebar } from './components/Sidebar';
 import { HeroDigest } from './components/HeroDigest';
 import { VideoCard } from './components/VideoCard';
-import { ReadingDrawer } from './components/ReadingDrawer';
-import { CinemaParticleField, type CinemaParticleHandle, type CinemaParticleTrigger, type ParticleRect, type RawBgraBitmap } from './components/CinemaParticleField';
-import { CommandPalette } from './components/CommandPalette';
-import { PlatformHubModal } from './components/PlatformHubModal';
-import { ImportModal } from './components/ImportModal';
-import { SettingsModal, type SettingsTabId } from './components/SettingsModal';
-import { CreatorZoneView } from './components/CreatorZoneView';
-import { CompoundStudioView } from './components/CompoundStudioView';
-import { DistilleryView } from './components/DistilleryView';
-import { AiEditingHandoffModal } from './components/AduDirectorHandoffModal';
-import { StarFeedbackDialog } from './components/StarFeedbackDialog';
-import { UpdatePromptDialog } from './components/UpdatePromptDialog';
+import type { CinemaParticleHandle, CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './components/CinemaParticleField';
+import type { SettingsTabId } from './components/SettingsModal';
 import { BulkActionBar } from './components/BulkActionBar';
 import { ChannelsDropOverlay } from './components/ChannelsDropOverlay';
 import { SyncLiveBanner } from './components/SyncLiveBanner';
 import { ViewingFocusPopover } from './components/ViewingFocusPopover';
-import { OnboardingGuide, type OnboardingMode } from './components/OnboardingGuide';
+import type { OnboardingMode } from './components/OnboardingGuide';
+
+const ReadingDrawer = React.lazy(() => import('./components/ReadingDrawer').then((m) => ({ default: m.ReadingDrawer })));
+const CinemaParticleField = React.lazy(() =>
+  import('./components/CinemaParticleField').then((m) => ({ default: m.CinemaParticleField }))
+);
+const CommandPalette = React.lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const PlatformHubModal = React.lazy(() =>
+  import('./components/PlatformHubModal').then((m) => ({ default: m.PlatformHubModal }))
+);
+const ImportModal = React.lazy(() => import('./components/ImportModal').then((m) => ({ default: m.ImportModal })));
+const SettingsModal = React.lazy(() => import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })));
+const CreatorZoneView = React.lazy(() =>
+  import('./components/CreatorZoneView').then((m) => ({ default: m.CreatorZoneView }))
+);
+const CompoundStudioView = React.lazy(() =>
+  import('./components/CompoundStudioView').then((m) => ({ default: m.CompoundStudioView }))
+);
+const DistilleryView = React.lazy(() =>
+  import('./components/DistilleryView').then((m) => ({ default: m.DistilleryView }))
+);
+const AiEditingHandoffModal = React.lazy(() =>
+  import('./components/AduDirectorHandoffModal').then((m) => ({ default: m.AiEditingHandoffModal }))
+);
+const StarFeedbackDialog = React.lazy(() =>
+  import('./components/StarFeedbackDialog').then((m) => ({ default: m.StarFeedbackDialog }))
+);
+const UpdatePromptDialog = React.lazy(() =>
+  import('./components/UpdatePromptDialog').then((m) => ({ default: m.UpdatePromptDialog }))
+);
+const OnboardingGuide = React.lazy(() =>
+  import('./components/OnboardingGuide').then((m) => ({ default: m.OnboardingGuide }))
+);
+
+function useStickyMounted(active: boolean) {
+  const [mounted, setMounted] = React.useState(active);
+  React.useEffect(() => {
+    if (active) setMounted(true);
+  }, [active]);
+  return mounted;
+}
 import {
   applyViewingFocus,
   countPinnedRules,
@@ -1082,6 +1114,19 @@ export default function App() {
   }, [visibleItems, view, filters.date_field]);
 
   const totalInDb = (stats?.counts.all ?? 0) + (stats?.counts.trash ?? 0);
+  const updateDialogOpen = Boolean(
+    updatePreviewOpen || (updateInfo?.should_prompt && !updateBannerHidden && updateInfo?.auto_push_enabled !== false)
+  );
+  const drawerMounted = useStickyMounted(Boolean(selectedItem));
+  const settingsMounted = useStickyMounted(settingsOpen);
+  const cmdMounted = useStickyMounted(cmdOpen);
+  const hubMounted = useStickyMounted(hubOpen);
+  const importMounted = useStickyMounted(importOpen);
+  const aiEditingMounted = useStickyMounted(aiEditingOpen);
+  const starMounted = useStickyMounted(starDialogOpen);
+  const updateMounted = useStickyMounted(updateDialogOpen);
+  const tourMounted = useStickyMounted(tourPhase !== 'closed');
+  const particleMounted = useStickyMounted(fxMode === 'particle' || settingsOpen);
 
   return (
     <>
@@ -1791,51 +1836,55 @@ export default function App() {
       {/* Immersive Apple Cover Flow Creator Zone (Left = Newest, Right = Oldest) */}
       <AnimatePresence>
         {creatorZoneOpen && (
-          <CreatorZoneView
-            stats={stats}
-            initialCreatorId={creatorZoneInitId}
-            fxMode={fxMode}
-            backgroundPaused={selectedId !== null}
-            snoozedVideoIds={viewingFocus.snoozedVideoIds}
-            onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
-            onRestoreSnoozedVideos={() => {
-              updateViewingFocus((prev) => ({ ...prev, snoozedVideoIds: [] }));
-              toast.success('已恢复显示略过的视频');
-            }}
-            onToggleStarVideo={async (it) => {
-              await handlePatchItem(it.id, { starred: !it.starred });
-            }}
-            onExit={() => {
-              setCreatorZoneOpen(false);
-              setDrawerListOverride(null);
-            }}
-            onOpenItem={(it, list) => {
-              setDrawerListOverride(list);
-              setDrawerFallbackItem(it);
-              setSelectedId(it.id);
-            }}
-            onRefreshVault={fetchAll}
-          />
+          <React.Suspense fallback={null}>
+            <CreatorZoneView
+              stats={stats}
+              initialCreatorId={creatorZoneInitId}
+              fxMode={fxMode}
+              backgroundPaused={selectedId !== null}
+              snoozedVideoIds={viewingFocus.snoozedVideoIds}
+              onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
+              onRestoreSnoozedVideos={() => {
+                updateViewingFocus((prev) => ({ ...prev, snoozedVideoIds: [] }));
+                toast.success('已恢复显示略过的视频');
+              }}
+              onToggleStarVideo={async (it) => {
+                await handlePatchItem(it.id, { starred: !it.starred });
+              }}
+              onExit={() => {
+                setCreatorZoneOpen(false);
+                setDrawerListOverride(null);
+              }}
+              onOpenItem={(it, list) => {
+                setDrawerListOverride(list);
+                setDrawerFallbackItem(it);
+                setSelectedId(it.id);
+              }}
+              onRefreshVault={fetchAll}
+            />
+          </React.Suspense>
         )}
       </AnimatePresence>
 
       {/* v3.0 Isolated Compound Video Studio (复利视频工作站 · 对标博主与爆款拆解隔离区) */}
       <AnimatePresence>
         {compoundStudioOpen && (
-          <CompoundStudioView
-            fxMode={fxMode}
-            integration={integration}
-            onExit={() => {
-              setCompoundStudioOpen(false);
-              setDrawerListOverride(null);
-            }}
-            onOpenItem={(it, list) => {
-              setDrawerListOverride(list);
-              setDrawerFallbackItem(it);
-              setSelectedId(it.id);
-            }}
-            onRefreshVault={fetchAll}
-          />
+          <React.Suspense fallback={null}>
+            <CompoundStudioView
+              fxMode={fxMode}
+              integration={integration}
+              onExit={() => {
+                setCompoundStudioOpen(false);
+                setDrawerListOverride(null);
+              }}
+              onOpenItem={(it, list) => {
+                setDrawerListOverride(list);
+                setDrawerFallbackItem(it);
+                setSelectedId(it.id);
+              }}
+              onRefreshVault={fetchAll}
+            />
+          </React.Suspense>
         )}
       </AnimatePresence>
 
@@ -1850,122 +1899,136 @@ export default function App() {
             transition={{ duration: fxMode === 'basic' ? 0.1 : 0.22 }}
             className="fixed inset-0 z-40"
           >
-            <DistilleryView
-              initialNoteId={distilleryInitNoteId}
-              fxMode={fxMode}
-              onParticleTrigger={handleParticleTrigger}
-              onExit={() => {
-                setDistilleryOpen(false);
-                setDistilleryInitNoteId(null);
-              }}
-              onJumpToVideo={async (vid) => {
-                const fresh = await api.getItem(vid).catch(() => null);
-                if (fresh) {
-                  setDrawerFallbackItem(fresh);
-                  setSelectedId(fresh.id);
-                } else {
-                  toast.info('该原视频已释放或移除，你的沉淀笔记已安全保存在这里');
-                }
-              }}
-              onNotesChanged={async () => {
-                await fetchAll();
-                void refreshStorage();
-              }}
-              onOpenExternal={(url) => {
-                const desktop = (window as unknown as { clipvaultDesktop?: { openExternal?: (u: string) => void } }).clipvaultDesktop;
-                if (desktop?.openExternal) desktop.openExternal(url);
-                else window.open(url, '_blank', 'noopener,noreferrer');
-              }}
-            />
+            <React.Suspense fallback={null}>
+              <DistilleryView
+                initialNoteId={distilleryInitNoteId}
+                fxMode={fxMode}
+                onParticleTrigger={handleParticleTrigger}
+                onExit={() => {
+                  setDistilleryOpen(false);
+                  setDistilleryInitNoteId(null);
+                }}
+                onJumpToVideo={async (vid) => {
+                  const fresh = await api.getItem(vid).catch(() => null);
+                  if (fresh) {
+                    setDrawerFallbackItem(fresh);
+                    setSelectedId(fresh.id);
+                  } else {
+                    toast.info('该原视频已释放或移除，你的沉淀笔记已安全保存在这里');
+                  }
+                }}
+                onNotesChanged={async () => {
+                  await fetchAll();
+                  void refreshStorage();
+                }}
+                onOpenExternal={(url) => {
+                  const desktop = (window as unknown as { clipvaultDesktop?: { openExternal?: (u: string) => void } }).clipvaultDesktop;
+                  if (desktop?.openExternal) desktop.openExternal(url);
+                  else window.open(url, '_blank', 'noopener,noreferrer');
+                }}
+              />
+            </React.Suspense>
           </motion.div>
         )}
       </AnimatePresence>
 
       {/* Dual-Pane Cinema Study Studio */}
-      <ReadingDrawer
-        item={selectedItem}
-        initialSeekSec={activeSeekSec}
-        positionLabel={positionLabel}
-        tourActive={tourPhase === 'tour' || tourPhase === 'demo-cleanup'}
-        fxMode={fxMode}
-        onParticleTrigger={handleParticleTrigger}
-        followedCreators={stats?.followed_creators ?? []}
-        onToggleFollowCreator={handleToggleFollowCreator}
-        onOpenCreatorZone={handleOpenCreatorZone}
-        isSnoozed={Boolean(selectedItem && viewingFocus.snoozedVideoIds.includes(selectedItem.id))}
-        onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
-        onMoveToBenchmark={handleMoveVideoToBenchmark}
-        onMoveToVault={handleMoveVideoToVault}
-        onDeconstructUpdated={handleDeconstructUpdated}
-        distilledNotes={distilledNotes}
-        onDistilledNoteSaved={async () => {
-          await fetchAll();
-        }}
-        onOpenDistillery={(noteId) => handleOpenDistillery(noteId ?? null)}
-        onReleaseVideoMedia={handleReleaseVideoMedia}
-        onClose={() => {
-          const closingDemo = Boolean(selectedItem?.is_demo);
-          setSelectedId(null);
-          setActiveSeekSec(null);
-          setDrawerFallbackItem(null);
-          if (!creatorZoneOpen && !compoundStudioOpen) setDrawerListOverride(null);
-          if (closingDemo && demoOpenedForTourRef.current && (tourPhase === 'closed' || tourPhase === 'tour')) {
-            setTourPhase('demo-cleanup');
-            return;
-          }
-          if (pendingStarPromptRef.current && !starPromptedRef.current) {
-            pendingStarPromptRef.current = false;
-            starPromptedRef.current = true;
-            window.setTimeout(() => setStarDialogOpen(true), 450);
-          }
-        }}
-        onStep={handleStepDrawer}
-        onPatch={handlePatchItem}
-        onVideoCached={(updated, nextStorage) => {
-          setItems((prev) => prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)));
-          setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)) : prev));
-          if (drawerFallbackItem?.id === updated.id) setDrawerFallbackItem(updated);
-          if (nextStorage) setStorage(nextStorage);
-          else void refreshStorage();
-        }}
-        onHardDelete={handleHardDelete}
-        onJumpRelated={handleJumpRelated}
-      />
+      {drawerMounted && (
+        <React.Suspense fallback={null}>
+          <ReadingDrawer
+            item={selectedItem}
+            initialSeekSec={activeSeekSec}
+            positionLabel={positionLabel}
+            tourActive={tourPhase === 'tour' || tourPhase === 'demo-cleanup'}
+            fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
+            followedCreators={stats?.followed_creators ?? []}
+            onToggleFollowCreator={handleToggleFollowCreator}
+            onOpenCreatorZone={handleOpenCreatorZone}
+            isSnoozed={Boolean(selectedItem && viewingFocus.snoozedVideoIds.includes(selectedItem.id))}
+            onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
+            onMoveToBenchmark={handleMoveVideoToBenchmark}
+            onMoveToVault={handleMoveVideoToVault}
+            onDeconstructUpdated={handleDeconstructUpdated}
+            distilledNotes={distilledNotes}
+            onDistilledNoteSaved={async () => {
+              await fetchAll();
+            }}
+            onOpenDistillery={(noteId) => handleOpenDistillery(noteId ?? null)}
+            onReleaseVideoMedia={handleReleaseVideoMedia}
+            onClose={() => {
+              const closingDemo = Boolean(selectedItem?.is_demo);
+              setSelectedId(null);
+              setActiveSeekSec(null);
+              setDrawerFallbackItem(null);
+              if (!creatorZoneOpen && !compoundStudioOpen) setDrawerListOverride(null);
+              if (closingDemo && demoOpenedForTourRef.current && (tourPhase === 'closed' || tourPhase === 'tour')) {
+                setTourPhase('demo-cleanup');
+                return;
+              }
+              if (pendingStarPromptRef.current && !starPromptedRef.current) {
+                pendingStarPromptRef.current = false;
+                starPromptedRef.current = true;
+                window.setTimeout(() => setStarDialogOpen(true), 450);
+              }
+            }}
+            onStep={handleStepDrawer}
+            onPatch={handlePatchItem}
+            onVideoCached={(updated, nextStorage) => {
+              setItems((prev) => prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)));
+              setDrawerListOverride((prev) => (prev ? prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it)) : prev));
+              if (drawerFallbackItem?.id === updated.id) setDrawerFallbackItem(updated);
+              if (nextStorage) setStorage(nextStorage);
+              else void refreshStorage();
+            }}
+            onHardDelete={handleHardDelete}
+            onJumpRelated={handleJumpRelated}
+          />
+        </React.Suspense>
+      )}
 
       {/* Raycast/Linear Ctrl+K Command Palette */}
-      <CommandPalette
-        open={cmdOpen}
-        onOpenChange={setCmdOpen}
-        items={items}
-        onSelectItem={(id) => {
-          setDrawerFallbackItem(null);
-          setSelectedId(id);
-        }}
-        onThemeChange={(t) => {
-          setTheme(t);
-          const names: Record<ThemeId, string> = {
-            'liquid-glass': '苹果液态玻璃',
-            'warm-paper': '高级暖白纸感',
-            'starry-obsidian': '黑色星空',
-          };
-          toast.success(`已切换至「${names[t]}」`);
-        }}
-        onUpdateFilters={updateFilters}
-        onOpenPlatformHub={() => setHubOpen(true)}
-        onOpenImport={() => setImportOpen(true)}
-        onExportMd={handleExportMd}
-      />
+      {cmdMounted && (
+        <React.Suspense fallback={null}>
+          <CommandPalette
+            open={cmdOpen}
+            onOpenChange={setCmdOpen}
+            items={items}
+            onSelectItem={(id) => {
+              setDrawerFallbackItem(null);
+              setSelectedId(id);
+            }}
+            onThemeChange={(t) => {
+              setTheme(t);
+              const names: Record<ThemeId, string> = {
+                'liquid-glass': '苹果液态玻璃',
+                'warm-paper': '高级暖白纸感',
+                'starry-obsidian': '黑色星空',
+              };
+              toast.success(`已切换至「${names[t]}」`);
+            }}
+            onUpdateFilters={updateFilters}
+            onOpenPlatformHub={() => setHubOpen(true)}
+            onOpenImport={() => setImportOpen(true)}
+            onExportMd={handleExportMd}
+          />
+        </React.Suspense>
+      )}
 
       {/* Platform Hub & Strategy & Penetration Reports Modal */}
-      <PlatformHubModal
-        open={hubOpen}
-        defaultTab={hubTab}
-        onOpenChange={setHubOpen}
-        stats={stats}
-        config={config}
-        integration={integration}
-        onSaveConfig={handleSaveConfig}
-      />
+      {hubMounted && (
+        <React.Suspense fallback={null}>
+          <PlatformHubModal
+            open={hubOpen}
+            defaultTab={hubTab}
+            onOpenChange={setHubOpen}
+            stats={stats}
+            config={config}
+            integration={integration}
+            onSaveConfig={handleSaveConfig}
+          />
+        </React.Suspense>
+      )}
 
       {/* Floating Multi-Select Bulk Action Bar */}
       <BulkActionBar
@@ -1989,130 +2052,158 @@ export default function App() {
       <ChannelsDropOverlay onUploaded={() => void fetchAll()} />
 
       {/* Backup Manual Import Modal */}
-      <ImportModal
-        open={importOpen}
-        onOpenChange={setImportOpen}
-        onImported={async () => {
-          await fetchAll();
-        }}
-      />
+      {importMounted && (
+        <React.Suspense fallback={null}>
+          <ImportModal
+            open={importOpen}
+            onOpenChange={setImportOpen}
+            onImported={async () => {
+              await fetchAll();
+            }}
+          />
+        </React.Suspense>
+      )}
 
       {/* Bottom-Left Settings, Storage Guard, Guide, Style Memory & Version Modal */}
-      <SettingsModal
-        open={settingsOpen}
-        defaultTab={settingsTab}
-        onOpenChange={setSettingsOpen}
-        theme={theme}
-        onThemeChange={(t) => {
-          setTheme(t);
-          const names: Record<ThemeId, string> = {
-            'liquid-glass': '苹果液态玻璃',
-            'warm-paper': '高级暖白纸感',
-            'starry-obsidian': '黑色星空',
-          };
-          toast.success(`已切换至「${names[t]}」`);
-        }}
-        fxMode={fxMode}
-        onFxModeChange={(m) => {
-          setFxMode(m);
-          const names: Record<VisualEffectsMode, string> = {
-            basic: '普通效果（极速低负载）',
-            smooth: '流畅效果（均衡推荐）',
-            particle: '粒子特效（双栏彩色粒子聚散）',
-          };
-          toast.success(`动效档位已切换为「${names[m]}」`);
-        }}
-        onPreviewParticles={handlePreviewParticles}
-        config={config}
-        storage={storage}
-        onSaveConfig={handleSaveConfig}
-        onRefreshStorage={refreshStorage}
-        integration={integration}
-        updateInfo={updateInfo}
-        onCheckUpdate={refreshUpdate}
-        onToggleUpdateAutoPush={handleToggleUpdateAutoPush}
-        onPreviewUpdatePush={() => setUpdatePreviewOpen(true)}
-        onOpenPenetrationReports={() => {
-          setHubTab('reports');
-          setHubOpen(true);
-        }}
-        feedbackStatus={feedbackStatus}
-        onOpenStarDialog={() => {
-          setSettingsOpen(false);
-          window.setTimeout(() => setStarDialogOpen(true), 120);
-        }}
-        onStartTour={handleStartTour}
-        onLaunchDemoVideo={() => void handleLoadDemo(true)}
-        onOpenAiEditing={() => setAiEditingOpen(true)}
-      />
+      {settingsMounted && (
+        <React.Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            defaultTab={settingsTab}
+            onOpenChange={setSettingsOpen}
+            theme={theme}
+            onThemeChange={(t) => {
+              setTheme(t);
+              const names: Record<ThemeId, string> = {
+                'liquid-glass': '苹果液态玻璃',
+                'warm-paper': '高级暖白纸感',
+                'starry-obsidian': '黑色星空',
+              };
+              toast.success(`已切换至「${names[t]}」`);
+            }}
+            fxMode={fxMode}
+            onFxModeChange={(m) => {
+              setFxMode(m);
+              const names: Record<VisualEffectsMode, string> = {
+                basic: '普通效果（极速低负载）',
+                smooth: '流畅效果（均衡推荐）',
+                particle: '粒子特效（双栏彩色粒子聚散）',
+              };
+              toast.success(`动效档位已切换为「${names[m]}」`);
+            }}
+            onPreviewParticles={handlePreviewParticles}
+            config={config}
+            storage={storage}
+            onSaveConfig={handleSaveConfig}
+            onRefreshStorage={refreshStorage}
+            integration={integration}
+            updateInfo={updateInfo}
+            onCheckUpdate={refreshUpdate}
+            onToggleUpdateAutoPush={handleToggleUpdateAutoPush}
+            onPreviewUpdatePush={() => setUpdatePreviewOpen(true)}
+            onOpenPenetrationReports={() => {
+              setHubTab('reports');
+              setHubOpen(true);
+            }}
+            feedbackStatus={feedbackStatus}
+            onOpenStarDialog={() => {
+              setSettingsOpen(false);
+              window.setTimeout(() => setStarDialogOpen(true), 120);
+            }}
+            onStartTour={handleStartTour}
+            onLaunchDemoVideo={() => void handleLoadDemo(true)}
+            onOpenAiEditing={() => setAiEditingOpen(true)}
+          />
+        </React.Suspense>
+      )}
 
       {/* Global Open AI Editing Tools Hub (Doubao/Codex, AduDirector, Remotion/FFmpeg, Jianying) */}
-      <AiEditingHandoffModal
-        open={aiEditingOpen}
-        context={{ kind: 'setup' }}
-        onClose={() => setAiEditingOpen(false)}
-        onOpenExternal={openExternalLink}
-      />
+      {aiEditingMounted && (
+        <React.Suspense fallback={null}>
+          <AiEditingHandoffModal
+            open={aiEditingOpen}
+            context={{ kind: 'setup' }}
+            onClose={() => setAiEditingOpen(false)}
+            onOpenExternal={openExternalLink}
+          />
+        </React.Suspense>
+      )}
 
       {/* First-Run / On-Demand Pink-Heart Spotlight Onboarding & Post-Demo Cleanup Prompt */}
-      <OnboardingGuide
-        phase={tourPhase}
-        mode={tourMode}
-        stepIndex={tourStepIndex}
-        onChooseMode={(m) => handleStartTour(m)}
-        onSkip={handleSkipTour}
-        onStepChange={setTourStepIndex}
-        onFinishTour={handleFinishTour}
-        onCloseDemoAndClear={async () => {
-          setTourPhase('closed');
-          await handleClearDemo();
-        }}
-        onKeepDemo={() => {
-          demoOpenedForTourRef.current = false;
-          setTourPhase('closed');
-          toast.info('已为你保留演示视频，随时可在侧栏底部一键清空');
-        }}
-        onEnsureDemoCinema={handleEnsureDemoCinemaForTour}
-        onEnsureMainView={handleEnsureMainViewForTour}
-      />
+      {tourMounted && (
+        <React.Suspense fallback={null}>
+          <OnboardingGuide
+            phase={tourPhase}
+            mode={tourMode}
+            stepIndex={tourStepIndex}
+            onChooseMode={(m) => handleStartTour(m)}
+            onSkip={handleSkipTour}
+            onStepChange={setTourStepIndex}
+            onFinishTour={handleFinishTour}
+            onCloseDemoAndClear={async () => {
+              setTourPhase('closed');
+              await handleClearDemo();
+            }}
+            onKeepDemo={() => {
+              demoOpenedForTourRef.current = false;
+              setTourPhase('closed');
+              toast.info('已为你保留演示视频，随时可在侧栏底部一键清空');
+            }}
+            onEnsureDemoCinema={handleEnsureDemoCinemaForTour}
+            onEnsureMainView={handleEnsureMainViewForTour}
+          />
+        </React.Suspense>
+      )}
 
       {/* Native <dialog> + <input type="range"> 1-5 Star Rating & GitHub Star / Complaint Modal */}
-      <StarFeedbackDialog
-        open={starDialogOpen}
-        onOpenChange={setStarDialogOpen}
-        feedback={feedbackStatus}
-        onFeedbackUpdated={setFeedbackStatus}
-      />
+      {starMounted && (
+        <React.Suspense fallback={null}>
+          <StarFeedbackDialog
+            open={starDialogOpen}
+            onOpenChange={setStarDialogOpen}
+            feedback={feedbackStatus}
+            onFeedbackUpdated={setFeedbackStatus}
+          />
+        </React.Suspense>
+      )}
 
       {/* Sleek Floating Auto-Update Push Card (with Cancel Auto-Push & Skip Version) */}
-      <UpdatePromptDialog
-        open={Boolean(updatePreviewOpen || (updateInfo?.should_prompt && !updateBannerHidden && updateInfo?.auto_push_enabled !== false))}
-        updateInfo={updateInfo}
-        previewMode={updatePreviewOpen && !(updateInfo?.has_update)}
-        onCloseSession={() => {
-          setUpdatePreviewOpen(false);
-          setUpdateBannerHidden(true);
-        }}
-        onSkipVersion={async (ver) => {
-          setUpdatePreviewOpen(false);
-          setUpdateBannerHidden(true);
-          if (updateInfo?.has_update) {
-            await api.dismissUpdate(ver).catch(() => {});
-            setUpdateInfo((prev) => (prev ? { ...prev, should_prompt: false, dismissed_version: ver } : prev));
-          }
-          toast.info(`已跳过 v${ver} 更新提醒，随时可在「设置 → 版本与更新」手动检测`);
-        }}
-        onDisableAutoPush={() => void handleToggleUpdateAutoPush(false)}
-        onOpenExternal={openExternalLink}
-        onOpenAboutSettings={() => {
-          setUpdatePreviewOpen(false);
-          setSettingsTab('about');
-          setSettingsOpen(true);
-        }}
-      />
+      {updateMounted && (
+        <React.Suspense fallback={null}>
+          <UpdatePromptDialog
+            open={updateDialogOpen}
+            updateInfo={updateInfo}
+            previewMode={updatePreviewOpen && !(updateInfo?.has_update)}
+            onCloseSession={() => {
+              setUpdatePreviewOpen(false);
+              setUpdateBannerHidden(true);
+            }}
+            onSkipVersion={async (ver) => {
+              setUpdatePreviewOpen(false);
+              setUpdateBannerHidden(true);
+              if (updateInfo?.has_update) {
+                await api.dismissUpdate(ver).catch(() => {});
+                setUpdateInfo((prev) => (prev ? { ...prev, should_prompt: false, dismissed_version: ver } : prev));
+              }
+              toast.info(`已跳过 v${ver} 更新提醒，随时可在「设置 → 版本与更新」手动检测`);
+            }}
+            onDisableAutoPush={() => void handleToggleUpdateAutoPush(false)}
+            onOpenExternal={openExternalLink}
+            onOpenAboutSettings={() => {
+              setUpdatePreviewOpen(false);
+              setSettingsTab('about');
+              setSettingsOpen(true);
+            }}
+          />
+        </React.Suspense>
+      )}
 
       {/* Apple / HarmonyOS-Style Iridescent Dual-Pane Fluid Micro-Sand Engine (Pre-warmed in particle mode, 0% idle cost) */}
-      <CinemaParticleField ref={particleFieldRef} enabled={fxMode === 'particle'} />
+      {particleMounted && (
+        <React.Suspense fallback={null}>
+          <CinemaParticleField ref={particleFieldRef} enabled={fxMode === 'particle'} />
+        </React.Suspense>
+      )}
     </>
   );
 }

@@ -25,8 +25,8 @@ const BRIEF_STEPS: TourStep[] = [
     id: 'agent-setup',
     target: 'agent-setup',
     title: '一条指令接管 6 大平台 + 每晚自动整理',
-    body: '点这里打开「设置 → 平台与抓取 / 操作指南」：可自由启用抖音、微信视频号、B站、小红书、快手、YouTube 并选择收藏或喜爱，再一键复制 3.1 指令发给豆包 / Codex / Claude / Antigravity 即可全权接管。',
-    hint: '旧版用户升级后把 3.1 指令发给你的 Agent 一遍即可解锁全部新能力！',
+    body: '点这里打开「设置 → 平台与抓取 / 操作指南」：可自由启用抖音、微信视频号、B站、小红书、快手、YouTube 并选择收藏或喜爱，再一键复制 3.2 指令发给豆包 / 腾讯 WorkBuddy / Codex / Claude / Antigravity 即可全权接管。',
+    hint: '旧版用户升级或不懂装环境？把 3.2 指令发给你的 Agent，不用自己折腾命令行！',
     shape: 'heart',
     requiresMainView: true,
   },
@@ -57,8 +57,8 @@ const BRIEF_STEPS: TourStep[] = [
   {
     id: 'cinema-stage',
     target: 'cinema-stage',
-    title: '双栏影音放映室（已为你载入 3.1 实机演示片）',
-    body: '左边是内置 3.1 实机中文口播演示片！点顶部「✦ 沉淀笔记」可将左栏秒切为精密双层堆叠（不中断播片边写笔记），点黄色重点或蓝色 [MM:SS] 时间码精准秒跳。',
+    title: '双栏影音放映室（已为你载入 3.2 旗舰演示片）',
+    body: '左边是内置 3.2 旗舰中文口播演示片！点顶部「✦ 沉淀笔记」可将左栏秒切为精密双层堆叠（不中断播片边写笔记），点黄色重点或蓝色 [MM:SS] 时间码精准秒跳。',
     hint: '现在就可以直接点播放体验，还能试试顶栏的「✦ 沉淀笔记」和「4 分区编辑」！',
     shape: 'rounded-heart',
     requiresDemoCinema: true,
@@ -101,7 +101,7 @@ const DETAILED_STEPS: TourStep[] = [
     target: 'cinema-notes',
     title: '右栏伴读 · 4 分区编辑 & 沉淀笔记堆叠',
     body: '视频播到哪段右侧就高亮哪段；点顶栏「编辑」进入 4-Tab 结构化编辑再也不迷路，点「✦ 沉淀笔记」边播视频边写个人精华（所有重要修改与删除均需二次确认）。',
-    hint: '点「完成体验」后，你可以选择一键关闭并移除这条 3.1 演示视频。',
+    hint: '点「完成体验」后，你可以选择一键关闭并移除这条 3.2 演示视频。',
     shape: 'rounded-heart',
     requiresDemoCinema: true,
     allowTargetClick: true,
@@ -415,7 +415,7 @@ export function OnboardingGuide({
                     欢迎来到 ClipVault 3.2
                   </h2>
                   <p className="m-0 mt-0.5 text-[12.5px] text-[var(--cv-ink-2)]">
-                    花 30 秒带你快速上手 6 平台收纳、复利工作站、个人沉淀池与 AI 剪辑联动。
+                    不会装环境或拿不准怎么配？别自己折腾，直接复制一句话问你的 Agent 就行。
                   </p>
               </div>
             </div>
@@ -429,13 +429,13 @@ export function OnboardingGuide({
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-2 text-[14px] font-bold text-[var(--cv-ink)]">
                     <Sparkles className="w-4 h-4 text-pink-500" />
-                    <span>3.1 简短引导</span>
+                    <span>3.2 简短引导</span>
                     <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-pink-500 text-white font-semibold">
                       推荐 · 约 35 秒
                     </span>
                   </div>
                   <p className="m-0 text-[12px] text-[var(--cv-ink-2)]">
-                    5 步直抓核心：6 平台指令 → 复利工作站 → 个人沉淀池 → 接入 AI 剪辑 → 体验 3.1 实机有声放映室。
+                    5 步直抓核心：6 平台指令 → 复利工作站 → 个人沉淀池 → 接入 AI 剪辑 → 体验 3.2 旗舰有声放映室。
                   </p>
                 </div>
                 <ArrowRight className="w-4 h-4 text-pink-500 shrink-0 group-hover:translate-x-0.5 transition-transform" />
@@ -631,7 +631,7 @@ export function OnboardingGuide({
             </div>
 
             <p className="m-0 text-[12.5px] leading-relaxed text-[var(--cv-ink-2)]">
-              {busyDemo ? '正在为你载入内置 3.1 实机有声演示视频...' : activeStep.body}
+              {busyDemo ? '正在为你载入内置 3.2 旗舰有声演示视频...' : activeStep.body}
             </p>
 
             {activeStep.hint && (

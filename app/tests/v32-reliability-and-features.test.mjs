@@ -10,6 +10,7 @@ import { createDatabase } from '../src/server/db.mjs';
 import { DEMO_VIDEO_KEY } from '../src/server/demo-showcase.mjs';
 import { createVaultBackup, restoreVaultBackup } from '../src/server/backup-manager.mjs';
 import { buildDownloadCandidates, isAllowedReleaseUrl, parseSha256SumsText, verifyDownloadedBinary } from '../src/server/updater-utils.mjs';
+import { isAllowedLocalRequest } from '../src/server/request-guard.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -282,6 +283,15 @@ describe('v3.2 Reliability, FTS5 Search, Bulk Ops, Backup Privacy & Updater Secu
     }
   });
 
+  it('blocks DNS rebinding Hosts and non-local mutating Origins while allowing CLI & local dev UI', () => {
+    assert.equal(isAllowedLocalRequest({ method: 'POST', headers: { host: '127.0.0.1:4688' } }).ok, true);
+    assert.equal(isAllowedLocalRequest({ method: 'POST', headers: { host: 'localhost:4688', origin: 'http://localhost:5178' } }).ok, true);
+    assert.equal(isAllowedLocalRequest({ method: 'POST', headers: { host: '127.0.0.1:4688', origin: 'null' } }).ok, true);
+    assert.equal(isAllowedLocalRequest({ method: 'POST', headers: { host: '127.0.0.1:4688', origin: 'file://' } }).ok, true);
+    assert.equal(isAllowedLocalRequest({ method: 'POST', headers: { host: '127.0.0.1:4688', origin: 'https://evil.example.com' } }).ok, false);
+    assert.equal(isAllowedLocalRequest({ method: 'GET', headers: { host: 'evil.example.com:4688' } }).ok, false);
+  });
+
   it('doctor.mjs reports yt-dlp and ffprobe status cleanly in JSON mode', () => {
     const out = execFileSync(process.execPath, [path.join(APP_ROOT, 'src', 'server', 'doctor.mjs'), '--json'], {
       encoding: 'utf8',
@@ -404,5 +414,16 @@ describe('v3.2 HTTP Endpoints: Batch Ops, Channels Inbox Drop, Repair Summary & 
     assert.equal(dl.headers.get('content-type'), 'application/zip');
     const zipBytes = await dl.arrayBuffer();
     assert.ok(zipBytes.byteLength > 200);
+
+    // 7. Reject cross-origin mutating browser requests with HTTP 403
+    const csrfRes = await fetch(`${BASE}/api/batch/videos`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example.com',
+      },
+      body: JSON.stringify({ ids: [1], action: 'status', status: 'done' }),
+    });
+    assert.equal(csrfRes.status, 403);
   });
 });

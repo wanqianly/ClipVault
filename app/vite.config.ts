@@ -26,5 +26,19 @@ export default defineConfig({
     outDir: path.resolve(__dirname, 'dist/renderer'),
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react';
+          if (/node_modules\/(motion|framer-motion)\//.test(id)) return 'vendor-motion';
+          if (/node_modules\/(@radix-ui|radix-ui)\//.test(id)) return 'vendor-radix';
+          if (/node_modules\/(lucide-react|sonner|cmdk|clsx|tailwind-merge|class-variance-authority)\//.test(id)) {
+            return 'vendor-ui';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

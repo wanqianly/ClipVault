@@ -50,6 +50,7 @@ import {
 import { cn, copyToClipboard, type ThemeId, type VisualEffectsMode } from '@/lib/utils';
 import { Button } from './ui/button';
 import { VaultBackupAndRepairPanel } from './VaultBackupAndRepairPanel';
+import { AgentHelpPromptsCard } from './AgentHelpPromptsCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import type { ParticleRect } from './CinemaParticleField';
 
@@ -1262,7 +1263,7 @@ export function SettingsModal({
                               }}
                             >
                               <Play className="w-3.5 h-3.5 text-[var(--cv-accent)]" />
-                              <span>看 3.1 演示片</span>
+                              <span>看 3.2 演示片</span>
                             </Button>
                           )}
                         </div>
@@ -1300,9 +1301,9 @@ export function SettingsModal({
                     <section className="p-4 rounded-[14px] border border-emerald-500/30 bg-emerald-500/[0.05] space-y-2.5">
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="text-[12.5px] font-bold text-emerald-700 dark:text-emerald-300">
-                          ✦ ClipVault 3.1 更新速览教程（旧版 2.x 无损升级指南）
+                          ✦ ClipVault 3.2 更新速览教程（旧版 2.x/3.1 无损升级指南）
                         </div>
-                        <span className="text-[11px] text-[var(--cv-ink-muted)]">数据 100% 保留 · 升级后给 Agent 发一遍 3.1 指令即可</span>
+                        <span className="text-[11px] text-[var(--cv-ink-muted)]">数据 100% 保留 · 升级后给 Agent 发一遍 3.2 指令即可</span>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11.5px] text-[var(--cv-ink-2)] leading-relaxed">
                         <div className="p-2.5 rounded-[10px] bg-[var(--cv-surface)] border border-[var(--cv-border)]">
@@ -1346,7 +1347,10 @@ export function SettingsModal({
                       ))}
                     </section>
 
-                    {/* 1-Click Copy 3.1 Agent Full Playbook Prompt */}
+                    {/* Quick "Ask Your Agent" Help Card */}
+                    <AgentHelpPromptsCard />
+
+                    {/* 1-Click Copy 3.2 Agent Full Playbook Prompt */}
                     {integration?.agent_prompt && (
                       <section
                         className="p-4 rounded-[12px] border space-y-2"
@@ -1358,10 +1362,10 @@ export function SettingsModal({
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
                             <h3 className="text-[12.5px] font-bold text-[var(--cv-ink)] m-0">
-                              一键教会你的 Agent 干活（发给豆包 / Claude / Codex / OpenClaw 等）
+                              一键教会你的 Agent 干活（发给豆包 / 腾讯 WorkBuddy / Codex / Claude / DeepSeek / Antigravity 等）
                             </h3>
                             <p className="text-[11.5px] text-[var(--cv-ink-2)] m-0 mt-0.5">
-                              已内置 3.1 全能力：6 大原生平台（抖音/视频号/B站/小红书/快手/YouTube）+ 独立「复利视频工作站」+ 永久「个人沉淀池」只读保护 + AI 剪辑工具联动（豆包/Codex、阿杜导演等）+ 19 工具 MCP。
+                              已内置 3.2 全能力：6 大原生平台 + FTS5 时间码跳播与批量瘦身 + 整库 ZIP 备份与静默补评 + 独立「复利视频工作站」+ 永久「个人沉淀池」只读保护 + AI 剪辑生态 + 19 工具 MCP。
                             </p>
                           </div>
                           <Button
@@ -1370,11 +1374,11 @@ export function SettingsModal({
                             className="shrink-0"
                             onClick={async () => {
                               await copyToClipboard(integration.agent_prompt);
-                              toast.success('已复制 ClipVault 3.1 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
+                              toast.success('已复制 ClipVault 3.2 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
                             }}
                           >
                             <Copy className="w-3.5 h-3.5" />
-                            <span>一键复制 3.1 指令</span>
+                            <span>一键复制 3.2 指令</span>
                           </Button>
                         </div>
                         <pre className="m-0 p-2.5 max-h-[112px] overflow-y-auto cv-scroller rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink-2)]">
@@ -1414,7 +1418,7 @@ export function SettingsModal({
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault 3.1 MCP 配置 JSON');
+                            toast.success('已复制 ClipVault 3.2 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />
@@ -1422,10 +1426,10 @@ export function SettingsModal({
                         </Button>
                       </div>
                       <p className="text-[12px] text-[var(--cv-ink-2)] m-0 leading-relaxed">
-                        • <strong>任意 Agent 通用（如豆包）</strong>：直接让它读本地目录索引{' '}
+                        • <strong>任意 Agent 通用（如豆包 / 腾讯 WorkBuddy）</strong>：直接让它读本地目录索引{' '}
                         <code className="font-mono text-[11px]">{integration?.catalog_index_path || 'data/catalog_index.md'}</code>{' '}
                         或运行 <code className="font-mono text-[11px]">node search-cli.mjs search "关键词"</code>。<br />
-                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Codex / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 19 个工具（含 3.1 个人沉淀池只读检索 <code className="font-mono text-[11px]">clipvault_distillery_search</code>、复利工作站 <code className="font-mono text-[11px]">clipvault_compound_list / manage / commit</code>、分批领活 <code className="font-mono text-[11px]">clipvault_next_batch</code>、定点抽帧 <code className="font-mono text-[11px]">clipvault_extract_frames</code>、失败自动补录 <code className="font-mono text-[11px]">clipvault_repair_queue</code>、重点博主与存储守护）。
+                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Codex / 腾讯 WorkBuddy / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 19 个工具（含个人沉淀池只读检索 <code className="font-mono text-[11px]">clipvault_distillery_search</code>、复利工作站 <code className="font-mono text-[11px]">clipvault_compound_list / manage / commit</code>、分批领活 <code className="font-mono text-[11px]">clipvault_next_batch</code>、定点抽帧 <code className="font-mono text-[11px]">clipvault_extract_frames</code>、失败自动补录 <code className="font-mono text-[11px]">clipvault_repair_queue</code>、重点博主与存储守护）。
                       </p>
                       <pre className="m-0 p-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] overflow-x-auto">
                         {mcpSnippet}

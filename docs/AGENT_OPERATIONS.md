@@ -1,7 +1,7 @@
-# ClipVault 3.1 Agent 日常运维与故障自愈参考（AGENT_OPERATIONS.md）
+# ClipVault 3.2 Agent 日常运维与故障自愈参考（AGENT_OPERATIONS.md）
 
 > 按需查阅的参考手册（标准穿透流水线见 [AGENT_BOOTSTRAP.md](../AGENT_BOOTSTRAP.md)，术语表见 [GLOSSARY.md](../GLOSSARY.md)，升级教程见 [UPDATE_TUTORIAL_V3.1.md](UPDATE_TUTORIAL_V3.1.md)）。
-> 所有维护操作优先通过 19 工具 MCP 3.1 Server 执行，无 MCP 环境等价调用 `pipeline.mjs` / `search-cli.mjs`。
+> 所有维护操作优先通过 19 工具 MCP 3.2 Server 执行，无 MCP 环境等价调用 `pipeline.mjs` / `search-cli.mjs`。
 
 ---
 
@@ -33,6 +33,8 @@
 | “查一下我在个人沉淀池里写过哪些关于 XX 的笔记” | `clipvault_distillery_search(query="XX")`（严格只读！严禁未经主人确认擅改或删除任何个人沉淀笔记） |
 | “把这条对标分镜或沉淀笔记直接剪成短视频成片” | 读取 `clipvault_compound_list` / `clipvault_distillery_search` 及本机素材路径，优先按主人选定的 AI 剪辑工具（豆包 / Codex 本机 FFmpeg/Remotion 自动剪辑、阿杜导演 `.motion`/MEP、或剪映草稿）完成出片 |
 | “接入其他自定义视频平台” | 阅读 `app/src/adapters/ADAPTER_SPEC.md`，按 3 命令协议新增适配器 |
+| “帮我补齐历史缺失的评论区热评” | 调用 `GET /api/repair/summary` 查看缺失清单，或引导主人在「设置 → 视频与存储」点击「一键静默补齐缺失评论」（抖音纯评论轻量补抓不重下视频） |
+| “帮我打包备份整库 / 换电脑迁移” | 引导主人在「设置 → 视频与存储」点击「一键导出备份 ZIP」（自动剔除 Cookie 与 `auth/`，还原前自动生成回滚点） |
 
 ---
 
