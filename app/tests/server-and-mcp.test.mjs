@@ -156,7 +156,7 @@ describe('HTTP Server & MCP 19-Tool End-to-End Integration', () => {
     assert.equal(zoneEmpty.total, 0);
   });
 
-  it('exposes all 19 MCP tools cleanly via stdio JSON-RPC (with read-only distillery search)', async () => {
+  it('exposes all 20 MCP tools cleanly via stdio JSON-RPC (with read-only distillery search & extract_music)', async () => {
     const mcp = spawn(process.execPath, [path.join(APP_ROOT, 'src', 'mcp', 'mcp-server.mjs')], {
       cwd: APP_ROOT,
       env: { ...process.env, CLIPVAULT_DATA_DIR: tmpDir, CLIPVAULT_PORT: String(PORT) },
@@ -200,10 +200,11 @@ describe('HTTP Server & MCP 19-Tool End-to-End Integration', () => {
     mcp.kill();
 
     const tools = toolsResp?.result?.tools || [];
-    assert.equal(tools.length, 19, `expected 19 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 20, `expected 20 MCP tools, got ${tools.length}`);
     const names = new Set(tools.map((t) => t.name));
     assert.ok(names.has('clipvault_next_batch'));
     assert.ok(names.has('clipvault_extract_frames'));
+    assert.ok(names.has('clipvault_extract_music'));
     assert.ok(names.has('clipvault_repair_queue'));
     assert.ok(names.has('clipvault_unfollow_creator'));
     assert.ok(names.has('clipvault_compound_list'));

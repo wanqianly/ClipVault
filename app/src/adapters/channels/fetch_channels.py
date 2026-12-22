@@ -80,6 +80,45 @@ def probe_duration_sec(path: Path) -> float:
         return 0.0
 
 
+def probe_format_tags(path: Path) -> dict:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-print_format", "json",
+                "-show_entries", "format_tags=title,artist,album,comment",
+                str(path),
+            ],
+            stderr=subprocess.DEVNULL, timeout=10, text=True, encoding="utf-8",
+        )
+        data = json.loads(out or "{}")
+        tags = (data.get("format") or {}).get("tags") or {}
+        return {str(k).lower(): str(v).strip() for k, v in tags.items() if v}
+    except Exception:
+        return {}
+
+
+def build_channels_music_meta(video_path: Path, side: dict) -> dict | None:
+    tags = probe_format_tags(video_path) if video_path and video_path.exists() else {}
+    title = str(side.get("music_title") or side.get("bgm") or tags.get("title") or "").strip()
+    author = str(side.get("music_author") or tags.get("artist") or "").strip()
+    album = str(side.get("music_album") or tags.get("album") or "").strip()
+    if not title and not author:
+        return None
+    is_orig = bool("原声" in title and not album)
+    return {
+        "title": title[:120],
+        "author": author[:80],
+        "album": album[:100],
+        "music_id": "",
+        "platform": "channels",
+        "source_kind": "original_sound" if is_orig else "bgm",
+        "is_original_sound": is_orig,
+        "duration_sec": 0.0,
+        "cover_url": "",
+        "detected_via": "channels_sidecar_or_tags",
+    }
+
+
 def read_sidecar_meta(video_path: Path) -> dict:
     meta = {}
     json_side = video_path.with_suffix(".json")
@@ -101,6 +140,10 @@ def read_sidecar_meta(video_path: Path) -> dict:
                     meta["author"] = ln.split(":", 1)[-1].split("：", 1)[-1].strip()
                 elif ln.startswith("http://") or ln.startswith("https://"):
                     meta["url"] = ln
+                elif ln.startswith(("音乐:", "音乐：", "BGM:", "BGM：", "bgm:", "bgm：")):
+                    meta["music_title"] = ln.split(":", 1)[-1].split("：", 1)[-1].strip()
+                elif ln.startswith(("音乐人:", "音乐人：", "歌手:", "歌手：")):
+                    meta["music_author"] = ln.split(":", 1)[-1].split("：", 1)[-1].strip()
         except Exception:
             pass
     return meta
@@ -228,6 +271,7 @@ def action_catalog(auth_file: str, max_items: int):
                 "source_list": str(side.get("source_list") or "收藏"),
                 "stream_url": str(fp),
                 "local_source_path": str(fp),
+                "music_meta": build_channels_music_meta(fp, side),
             }
         )
 
@@ -279,6 +323,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
     shutil.copy2(matched, out_p)
     actual_dur = probe_duration_sec(out_p)
     side = read_sidecar_meta(matched)
+    music_meta = build_channels_music_meta(out_p, side)
     if out_meta:
         Path(out_meta).parent.mkdir(parents=True, exist_ok=True)
         Path(out_meta).write_text(
@@ -290,6 +335,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
                     "author": side.get("author") or "视频号创作者",
                     "actual_duration_sec": actual_dur,
                     "top_comments": side.get("top_comments") or [],
+                    "music_meta": music_meta,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -304,6 +350,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
             "path": str(out_p),
             "size_bytes": out_p.stat().st_size,
             "actual_duration_sec": actual_dur,
+            "music_meta": music_meta,
             "media_kind": "video",
         }
     )

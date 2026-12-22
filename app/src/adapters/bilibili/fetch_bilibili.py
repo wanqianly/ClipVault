@@ -428,11 +428,35 @@ def action_creator_catalog(auth_file: str, sec_uid: str, creator_url: str, max_i
         emit({"ok": False, "platform": "bilibili", "error": str(e), "items": []})
 
 
-def fetch_official_subtitle(bvid: str, cid: int, cookie: str, mixin_key: str) -> str:
+def extract_bilibili_music(bgm_info: dict | None) -> dict | None:
+    if not isinstance(bgm_info, dict) or not bgm_info:
+        return None
+    title = str(bgm_info.get("music_title") or "").strip()
+    music_id = str(bgm_info.get("music_id") or "").strip()
+    if not title and not music_id:
+        return None
+    return {
+        "title": title[:120],
+        "author": "",
+        "album": "",
+        "music_id": music_id[:64],
+        "platform": "bilibili",
+        "source_kind": "bgm",
+        "is_original_sound": False,
+        "duration_sec": 0.0,
+        "cover_url": "",
+        "detected_via": "bilibili_bgm_info",
+    }
+
+
+def fetch_player_v2_bundle(bvid: str, cid: int, cookie: str, mixin_key: str) -> tuple[str, dict | None]:
+    music_meta = None
     try:
         qs = sign_wbi({"bvid": bvid, "cid": cid}, mixin_key)
         res = http_get_json(f"https://api.bilibili.com/x/player/wbi/v2?{qs}", cookie)
-        subs = (((res.get("data") or {}).get("subtitle")) or {}).get("subtitles") or []
+        data = res.get("data") or {}
+        music_meta = extract_bilibili_music(data.get("bgm_info"))
+        subs = (data.get("subtitle") or {}).get("subtitles") or []
         chosen = None
         for s in subs:
             lan = str(s.get("lan") or "")
@@ -442,7 +466,7 @@ def fetch_official_subtitle(bvid: str, cid: int, cookie: str, mixin_key: str) ->
         if not chosen and subs:
             chosen = subs[0]
         if not chosen or not chosen.get("subtitle_url"):
-            return ""
+            return "", music_meta
         sub_url = str(chosen["subtitle_url"])
         if sub_url.startswith("//"):
             sub_url = "https:" + sub_url
@@ -455,9 +479,14 @@ def fetch_official_subtitle(bvid: str, cid: int, cookie: str, mixin_key: str) ->
                 continue
             ts = format_clock(float(seg.get("from") or 0))
             lines.append(f"[{ts}] {txt}")
-        return "\n".join(lines)
+        return "\n".join(lines), music_meta
     except Exception:
-        return ""
+        return "", music_meta
+
+
+def fetch_official_subtitle(bvid: str, cid: int, cookie: str, mixin_key: str) -> str:
+    transcript, _ = fetch_player_v2_bundle(bvid, cid, cookie, mixin_key)
+    return transcript
 
 
 def fetch_top_comments(aid: int, cookie: str) -> list:
@@ -503,7 +532,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
 
         aid = int(vdata.get("aid") or 0)
         cid = int(vdata.get("cid"))
-        subtitle_transcript = fetch_official_subtitle(bvid, cid, cookie, nav["mixin_key"])
+        subtitle_transcript, music_meta = fetch_player_v2_bundle(bvid, cid, cookie, nav["mixin_key"])
         top_comments = [] if no_comments or not aid else fetch_top_comments(aid, cookie)
 
         # Fetch DASH H.264 stream (prefer 720p/1080p for crisp visual fidelity & fast download)
@@ -565,6 +594,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
                         "subtitle_transcript": subtitle_transcript,
                         "has_official_subtitle": bool(subtitle_transcript),
                         "top_comments": top_comments,
+                        "music_meta": music_meta,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -580,6 +610,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
                 "size_bytes": out_p.stat().st_size,
                 "actual_duration_sec": actual_dur,
                 "has_official_subtitle": bool(subtitle_transcript),
+                "music_meta": music_meta,
                 "media_kind": "video",
             }
         )

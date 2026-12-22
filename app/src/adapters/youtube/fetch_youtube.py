@@ -534,6 +534,28 @@ def action_resolve_creator(args):
         emit({"ok": True, "resolved": False, "candidates": candidates[:5]})
 
 
+def extract_youtube_music(info: dict) -> dict | None:
+    if not isinstance(info, dict):
+        return None
+    track = str(info.get("track") or "").strip()
+    if not track:
+        return None
+    artist = str(info.get("artist") or info.get("creator") or "").strip()
+    album = str(info.get("album") or "").strip()
+    return {
+        "title": track[:120],
+        "author": artist[:80],
+        "album": album[:100],
+        "music_id": "",
+        "platform": "youtube",
+        "source_kind": "bgm",
+        "is_original_sound": False,
+        "duration_sec": 0.0,
+        "cover_url": "",
+        "detected_via": "youtube_info_json",
+    }
+
+
 def action_download(args):
     yt_cmd = find_yt_dlp()
     if not yt_cmd:
@@ -619,6 +641,28 @@ def action_download(args):
             video_saved = str(out_path)
             probed_sec = probe_mp4_duration(video_saved)
 
+        music_meta = extract_youtube_music(info)
+        if args.out_meta:
+            Path(args.out_meta).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out_meta).write_text(
+                json.dumps(
+                    {
+                        "platform": "youtube",
+                        "video_id": vid,
+                        "title": str(info.get("title") or ""),
+                        "author": str(info.get("channel") or info.get("uploader") or ""),
+                        "actual_duration_sec": int(probed_sec or info.get("duration") or 0),
+                        "subtitle_transcript": subtitle_transcript,
+                        "chapters": chapters,
+                        "top_comments": top_comments,
+                        "music_meta": music_meta,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
         ok = bool(video_saved or subtitle_transcript)
         emit({
             "ok": ok,
@@ -635,6 +679,7 @@ def action_download(args):
             "subtitle_source": sub_file,
             "chapters": chapters,
             "top_comments": top_comments,
+            "music_meta": music_meta,
             "reason": "" if ok else (proc.stderr or proc.stdout or "YouTube 下载失败")[:300],
         })
     finally:
@@ -719,6 +764,7 @@ def main():
     parser.add_argument("--nickname", default="")
     parser.add_argument("--url", default="")
     parser.add_argument("--output", default="")
+    parser.add_argument("--out-meta", default="")
     args, _ = parser.parse_known_args()
 
     if args.action == "check-auth":

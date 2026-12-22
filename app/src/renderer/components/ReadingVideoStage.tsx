@@ -117,6 +117,7 @@ interface ReadingVideoStageProps {
   onCaptureKeyframe?: () => void;
   onReextractKeyframes?: () => void;
   onRemoveKeyframe?: (frame: KeyframeItem) => void;
+  onOpenMusicTab?: () => void;
 }
 
 export function ReadingVideoStage({
@@ -183,6 +184,7 @@ export function ReadingVideoStage({
   onCaptureKeyframe,
   onReextractKeyframes,
   onRemoveKeyframe,
+  onOpenMusicTab,
 }: ReadingVideoStageProps) {
   const isPortraitStudio = portraitAdapted && !distillMode && !isImageNoteItem(item);
   const hasFilmstripPanel = keyframes.length > 0 || Boolean(sheetUrl) || Boolean(localVideoSrc);
@@ -1262,6 +1264,19 @@ export function ReadingVideoStage({
             {!isPortraitStudio && item.tags.slice(0, 4).map((t) => (
               <span key={t} className="text-[11px]">#{t}</span>
             ))}
+            {item.music_meta && (item.music_meta.title || item.music_meta.bpm > 0) && onOpenMusicTab && (
+              <button
+                type="button"
+                onClick={onOpenMusicTab}
+                title="点击查看音乐与节拍卡点面板"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[10.5px] font-medium cursor-pointer whitespace-nowrap max-w-[160px] truncate"
+              >
+                <span className="truncate">
+                  ♪ {item.music_meta.title || '原声'}
+                  {item.music_meta.bpm > 0 ? ` · ${item.music_meta.bpm} BPM` : ''}
+                </span>
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
             <select

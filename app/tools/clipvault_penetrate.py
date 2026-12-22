@@ -83,7 +83,17 @@ def parse_ts_to_seconds(raw: str) -> float:
 
 
 def probe_video(ffprobe_bin: str, video_path: Path) -> dict:
-    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False, "fps": 25.0}
+    info = {
+        "duration": 0.0,
+        "width": 0,
+        "height": 0,
+        "has_audio": False,
+        "has_video": False,
+        "fps": 25.0,
+        "audio_codec": "",
+        "audio_bitrate_kbps": 0,
+        "format_tags": {},
+    }
     if not ffprobe_bin:
         return info
     cmd = [
@@ -99,7 +109,11 @@ def probe_video(ffprobe_bin: str, video_path: Path) -> dict:
         if res.returncode != 0:
             return info
         data = json.loads(res.stdout)
-        info["duration"] = float(data.get("format", {}).get("duration") or 0.0)
+        fmt = data.get("format", {}) or {}
+        info["duration"] = float(fmt.get("duration") or 0.0)
+        raw_tags = fmt.get("tags") or {}
+        if isinstance(raw_tags, dict):
+            info["format_tags"] = {str(k).lower(): str(v).strip() for k, v in raw_tags.items() if v}
         for s in data.get("streams", []):
             ctype = s.get("codec_type")
             if ctype == "video":
@@ -115,6 +129,11 @@ def probe_video(ffprobe_bin: str, video_path: Path) -> dict:
                             info["fps"] = fps_val
             elif ctype == "audio":
                 info["has_audio"] = True
+                if not info["audio_codec"]:
+                    info["audio_codec"] = str(s.get("codec_name") or "").lower()
+                br = s.get("bit_rate")
+                if br and str(br).isdigit():
+                    info["audio_bitrate_kbps"] = int(round(int(br) / 1000.0))
     except Exception:
         pass
     return info
@@ -1010,6 +1029,244 @@ def transcribe_audio(ffmpeg_bin: str, video_path: Path, whisper_model: str = "sm
             return {"transcript": "", "segments": [], "language": "", "device": "", "error": f"转写失败: {e}"}
 
 
+def analyze_audio_rhythm_np(wav_path: Path) -> dict:
+    """
+    Pure NumPy audio rhythm & waveform analyzer (zero extra Python dependencies):
+    - 48-bucket RMS energy waveform profile (0..100)
+    - Spectral-flux onset envelope over 60Hz..4000Hz
+    - Autocorrelation BPM estimator (65..175 BPM with gentle 115 BPM prior) + honest confidence
+    - Ordered beat marker timestamps & spaced high-energy highlight beat timestamps
+    """
+    empty = {
+        "duration_sec": 0.0,
+        "bpm": 0,
+        "beat_confidence": 0.0,
+        "beat_markers_sec": [],
+        "highlight_beats_sec": [],
+        "energy_profile": [],
+    }
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            n_ch = wf.getnchannels()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames)
+        if sr <= 0 or not raw:
+            return empty
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if n_ch > 1:
+            samples = samples.reshape(-1, n_ch).mean(axis=1)
+        dur = float(samples.size) / float(sr)
+        if dur < 0.8 or samples.size < 1024:
+            return {**empty, "duration_sec": round(dur, 2)}
+
+        # 1. 48-bucket RMS energy waveform
+        buckets = 48
+        edges = np.linspace(0, samples.size, buckets + 1, dtype=np.int64)
+        rms = np.zeros(buckets, dtype=np.float32)
+        for i in range(buckets):
+            seg = samples[edges[i]:edges[i + 1]]
+            if seg.size > 0:
+                rms[i] = float(np.sqrt(np.mean(seg * seg)))
+        peak_rms = float(np.percentile(rms, 97)) if rms.size > 0 else 0.0
+        if peak_rms > 1e-6:
+            norm_rms = np.clip((rms / peak_rms) * 100.0, 0.0, 100.0)
+        else:
+            norm_rms = np.zeros(buckets, dtype=np.float32)
+        energy_profile = [int(round(float(v))) for v in norm_rms]
+
+        if dur < 4.0:
+            return {
+                **empty,
+                "duration_sec": round(dur, 2),
+                "energy_profile": energy_profile,
+            }
+
+        # 2. Pure NumPy STFT spectral flux onset envelope (60Hz..4000Hz)
+        n_fft = 1024
+        hop = 256
+        # Cap analysis to first 180s for snappy runtime on long videos
+        max_samples = int(sr * 180)
+        work = samples[:max_samples]
+        n_hops = (work.size - n_fft) // hop + 1
+        if n_hops < 24:
+            return {
+                **empty,
+                "duration_sec": round(dur, 2),
+                "energy_profile": energy_profile,
+            }
+        # Strided frame matrix
+        idx = np.arange(n_fft)[None, :] + (np.arange(n_hops) * hop)[:, None]
+        frames = work[idx] * np.hanning(n_fft)[None, :]
+        spec = np.abs(np.fft.rfft(frames, axis=1))
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+        band = (freqs >= 60.0) & (freqs <= 4000.0)
+        log_mag = np.log1p(spec[:, band] * 10.0)
+        diff = np.diff(log_mag, axis=0)
+        flux = np.sum(np.maximum(diff, 0.0), axis=1).astype(np.float32)
+
+        # Smooth & subtract local moving mean
+        k_smooth = 3
+        flux_sm = np.convolve(flux, np.ones(k_smooth, dtype=np.float32) / k_smooth, mode="same")
+        k_mean = max(7, int(round(0.45 * sr / hop)))
+        local_mean = np.convolve(flux_sm, np.ones(k_mean, dtype=np.float32) / k_mean, mode="same")
+        onset_env = np.maximum(flux_sm - local_mean * 1.05, 0.0)
+        env_std = float(np.std(onset_env))
+        if env_std < 1e-6:
+            return {
+                **empty,
+                "duration_sec": round(dur, 2),
+                "energy_profile": energy_profile,
+            }
+
+        # 3. Autocorrelation BPM estimator (65..175 BPM with gentle 115 BPM prior)
+        fps = float(sr) / float(hop)
+        min_lag = max(2, int(round(fps * 60.0 / 175.0)))
+        max_lag = min(onset_env.size // 2, int(round(fps * 60.0 / 65.0)))
+        env_zm = onset_env - float(np.mean(onset_env))
+        ac_full = np.correlate(env_zm, env_zm, mode="full")[onset_env.size - 1:]
+        denom = float(ac_full[0]) if ac_full.size > 0 and ac_full[0] > 1e-8 else 1.0
+        ac = ac_full / denom
+
+        bpm = 0
+        beat_conf = 0.0
+        if max_lag > min_lag + 2:
+            lags = np.arange(min_lag, max_lag + 1)
+            bpms = 60.0 * fps / lags
+            # Gentle Gaussian prior centered at 115 BPM to curb octave/half-tempo flips
+            prior = np.exp(-0.5 * ((np.log2(bpms / 115.0)) / 0.58) ** 2)
+            raw_scores = ac[lags]
+            weighted = raw_scores * (0.65 + 0.35 * prior)
+            best_i = int(np.argmax(weighted))
+            best_lag = int(lags[best_i])
+            beat_conf = max(0.0, min(1.0, float(raw_scores[best_i])))
+            if beat_conf >= 0.16:
+                bpm = int(round(60.0 * fps / float(best_lag)))
+            else:
+                bpm = 0
+
+        # 4. Local peak picking for beat markers (up to 160 timestamps)
+        pos_vals = onset_env[onset_env > 0]
+        thr = float(np.mean(pos_vals) + 0.55 * np.std(pos_vals)) if pos_vals.size > 0 else 0.0
+        min_sep_hops = max(4, int(round((60.0 / float(bpm)) * fps * 0.72))) if bpm > 0 else max(6, int(round(0.38 * fps)))
+        peaks = []
+        last_p = -min_sep_hops
+        for i in range(1, onset_env.size - 1):
+            v = float(onset_env[i])
+            if v >= thr and v >= float(onset_env[i - 1]) and v >= float(onset_env[i + 1]):
+                if i - last_p >= min_sep_hops:
+                    peaks.append((i, v))
+                    last_p = i
+                elif peaks and v > peaks[-1][1]:
+                    peaks[-1] = (i, v)
+                    last_p = i
+
+        # Keep strongest up to 160 peaks sorted by time
+        if len(peaks) > 160:
+            peaks = sorted(peaks, key=lambda x: -x[1])[:160]
+        peaks.sort(key=lambda x: x[0])
+        beat_markers_sec = [round((idx_h + 0.5) / fps, 2) for idx_h, _ in peaks]
+
+        # Highlight beats: top peaks spaced >= 2.0s apart (up to 24)
+        hl_cands = sorted(peaks, key=lambda x: -x[1])
+        hl_times = []
+        for idx_h, _ in hl_cands:
+            t_sec = round((idx_h + 0.5) / fps, 2)
+            if all(abs(t_sec - prev) >= 2.0 for prev in hl_times):
+                hl_times.append(t_sec)
+                if len(hl_times) >= 24:
+                    break
+        hl_times.sort()
+
+        return {
+            "duration_sec": round(dur, 2),
+            "bpm": bpm,
+            "beat_confidence": round(beat_conf, 3),
+            "beat_markers_sec": beat_markers_sec,
+            "highlight_beats_sec": hl_times,
+            "energy_profile": energy_profile,
+        }
+    except Exception:
+        return empty
+
+
+def extract_music_and_beats(ffmpeg_bin: str, ffprobe_bin: str, video_path: Path, out_media_dir: Path, safe_key: str) -> dict:
+    if not ffmpeg_bin:
+        return {"ok": False, "error": "ffmpeg 缺失，无法提取独立音轨"}
+    probe = probe_video(ffprobe_bin, video_path)
+    if not probe.get("has_audio"):
+        return {"ok": False, "error": "当前视频不含可用音轨"}
+
+    out_media_dir.mkdir(parents=True, exist_ok=True)
+    audio_dest = out_media_dir / "audio.m4a"
+    audio_codec = probe.get("audio_codec") or ""
+    audio_br = int(probe.get("audio_bitrate_kbps") or 0)
+
+    # Prefer lossless stream copy when source is reasonable AAC
+    extracted = False
+    if audio_codec == "aac" and (audio_br == 0 or audio_br <= 256):
+        cmd_copy = [
+            ffmpeg_bin, "-y", "-i", str(video_path),
+            "-vn", "-c:a", "copy", "-movflags", "+faststart",
+            str(audio_dest),
+        ]
+        res_copy = subprocess.run(cmd_copy, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
+        if res_copy.returncode == 0 and audio_dest.exists() and audio_dest.stat().st_size > 2048:
+            extracted = True
+
+    if not extracted:
+        cmd_enc = [
+            ffmpeg_bin, "-y", "-i", str(video_path),
+            "-vn", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+            str(audio_dest),
+        ]
+        res_enc = subprocess.run(cmd_enc, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=180)
+        if res_enc.returncode != 0 or not audio_dest.exists() or audio_dest.stat().st_size < 2048:
+            return {"ok": False, "error": (res_enc.stderr or "提取独立音轨失败").strip()[:240]}
+
+    # Analyze rhythm via temporary 22050Hz mono PCM16 WAV
+    rhythm = {
+        "duration_sec": round(probe.get("duration") or 0.0, 2),
+        "bpm": 0,
+        "beat_confidence": 0.0,
+        "beat_markers_sec": [],
+        "highlight_beats_sec": [],
+        "energy_profile": [],
+    }
+    with tempfile.TemporaryDirectory(prefix="cv_beat_") as td:
+        wav_tmp = Path(td) / "rhythm.wav"
+        cmd_wav = [
+            ffmpeg_bin, "-y", "-i", str(audio_dest),
+            "-vn", "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le",
+            str(wav_tmp),
+        ]
+        res_wav = subprocess.run(cmd_wav, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
+        if res_wav.returncode == 0 and wav_tmp.exists() and wav_tmp.stat().st_size > 2048:
+            rhythm = analyze_audio_rhythm_np(wav_tmp)
+
+    a_probe = probe_video(ffprobe_bin, audio_dest)
+    fmt_tags = probe.get("format_tags") or {}
+    size_bytes = int(audio_dest.stat().st_size)
+    music_meta = {
+        "title": str(fmt_tags.get("title") or "")[:120],
+        "author": str(fmt_tags.get("artist") or "")[:80],
+        "album": str(fmt_tags.get("album") or "")[:100],
+        "local_audio_path": f"/api/media/{safe_key}/audio.m4a",
+        "audio_codec": a_probe.get("audio_codec") or "aac",
+        "audio_bitrate_kbps": int(a_probe.get("audio_bitrate_kbps") or audio_br or 128),
+        "audio_size_bytes": size_bytes,
+        "duration_sec": round(float(a_probe.get("duration") or rhythm.get("duration_sec") or probe.get("duration") or 0.0), 2),
+        "bpm": int(rhythm.get("bpm") or 0),
+        "beat_confidence": float(rhythm.get("beat_confidence") or 0.0),
+        "beat_markers_sec": rhythm.get("beat_markers_sec") or [],
+        "highlight_beats_sec": rhythm.get("highlight_beats_sec") or [],
+        "energy_profile": rhythm.get("energy_profile") or [],
+        "detected_via": "ffmpeg_numpy_rhythm",
+        "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    return {"ok": True, "music_meta": music_meta}
+
+
 def determine_level(transcript: str, keyframes: list, is_talking_head: bool, media_kind: str = "video") -> tuple[str, str]:
     clean_len = len(transcript.strip())
     kf_count = len(keyframes)
@@ -1061,6 +1318,8 @@ def main():
     parser.add_argument("--capture-at", type=float, default=-1.0, help="快速截取单帧时间点（秒），±0.25s 选最清晰帧")
     parser.add_argument("--caption", default="", help="与 --capture-at 配套的画面说明")
     parser.add_argument("--jitter-sec", type=float, default=1.2, help="定点抽帧防糊帧微调窗口半径（秒，默认 1.2）")
+    parser.add_argument("--extract-music", action="store_true", help="仅提取独立音轨 audio.m4a 与节拍/能量波形分析")
+    parser.add_argument("--with-music", action="store_true", help="常规全量穿透时顺带提取独立音轨与节拍分析")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -1082,6 +1341,16 @@ def main():
     ffprobe_bin = find_binary("ffprobe")
     probe = probe_video(ffprobe_bin, video_path) if has_video_file else {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False}
     build_sheet = not args.no_contact_sheet
+
+    # Ultra-fast dedicated mode: extract independent audio.m4a + BPM/beat/energy profile
+    if args.extract_music:
+        if not has_video_file:
+            print(json.dumps({"ok": False, "error": "本地视频文件不存在，无法提取音轨"}, ensure_ascii=False))
+            sys.exit(1)
+        mres = extract_music_and_beats(ffmpeg_bin, ffprobe_bin, video_path, out_media_dir, safe_key)
+        mres["elapsed_sec"] = round(time.time() - t0, 2)
+        print(json.dumps(mres, ensure_ascii=False))
+        sys.exit(0 if mres.get("ok") else 1)
 
     # Ultra-fast single frame capture mode (used by in-app "+ 截当前帧" button)
     if args.capture_at is not None and args.capture_at >= 0:
@@ -1221,6 +1490,15 @@ def main():
         prefix = f"【抖音长文正文】\n{article_text}"
         final_transcript = f"{prefix}\n\n{final_transcript}".strip() if final_transcript else prefix
 
+    extracted_music = None
+    if args.with_music and has_video_file and probe["has_audio"]:
+        try:
+            mres = extract_music_and_beats(ffmpeg_bin, ffprobe_bin, video_path, out_media_dir, safe_key)
+            if mres.get("ok"):
+                extracted_music = mres.get("music_meta")
+        except Exception:
+            extracted_music = None
+
     level, note = determine_level(final_transcript, vf["keyframes"], vf["is_talking_head"], media_kind=args.media_kind)
 
     deleted_source = False
@@ -1265,6 +1543,7 @@ def main():
         "contact_sheet_abs": vf["contact_sheet_abs"],
         "local_video_path": local_video_rel,
         "transcript": final_transcript,
+        "music_meta": extracted_music,
         "language": asr.get("language", ""),
         "asr_device": asr.get("device", ""),
         "asr_error": asr.get("error", ""),

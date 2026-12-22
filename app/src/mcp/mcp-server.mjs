@@ -11,10 +11,10 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
 import { createDatabase } from '../server/db.mjs';
-import { resolveRuntimePaths } from '../server/paths.mjs';
+import { resolvePythonBin, resolveRuntimePaths } from '../server/paths.mjs';
 import { computeStorageStatus, enforceStorageGuard } from '../server/video-cache.mjs';
 import { buildBaselineDeconstruct, buildRemixAssetPack } from '../server/compound-engine.mjs';
-import { computeVideoKey, detectPlatform, getBeijingDateString } from '../server/parser.mjs';
+import { computeVideoKey, detectPlatform, getBeijingDateString, mergeMusicMeta } from '../server/parser.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -243,6 +243,17 @@ const TOOLS = [
     },
   },
   {
+    name: 'clipvault_extract_music',
+    description: '【真实音乐穿透与节拍提取】从已缓存的本地视频中提取独立音轨 audio.m4a，并用纯 NumPy 频谱分析计算 BPM、节拍置信度、卡点时间戳与 48 柱声学能量波形，与现有平台曲名/音乐人信息合并落库，直接供 ClipPro 等下游剪辑工具复用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: '视频条目 ID（与 video_key 二选一）' },
+        video_key: { type: 'string', description: '视频唯一键 video_key（可选）' },
+      },
+    },
+  },
+  {
     name: 'clipvault_repair_queue',
     description: '【失败自动补录与时长错配修复】扫描或自动修复库内的异常视频（下载失败降级 L1、本地 MP4 时长与原片严重不符、缺失本地缓存、或长片仅有 1 张弱关键帧），严格启用 ffprobe 时长校验防止错片入库。',
     inputSchema: {
@@ -411,6 +422,52 @@ async function handleToolCall(name, args = {}) {
       if (args.re_extract_frames) cliArgs.push('--re-extract-frames');
     }
     return runPipelineCacheCli(cliArgs);
+  }
+
+  if (name === 'clipvault_extract_music') {
+    const py = resolvePythonBin();
+    if (!py.ok) return { ok: false, error: '未检测到可用 Python 环境，无法提取音轨与节拍' };
+    const penPy = path.resolve(APP_ROOT, 'tools', 'clipvault_penetrate.py');
+    const store = createDatabase(DB_PATH, CONFIG_PATH);
+    try {
+      let item = null;
+      if (args.id) {
+        item = store.getItemById(Number(args.id));
+      } else if (args.video_key) {
+        const row = store.db.prepare('SELECT id FROM videos WHERE video_key = ? LIMIT 1').get(String(args.video_key).trim());
+        if (row?.id) item = store.getItemById(row.id);
+      }
+      if (!item) return { ok: false, error: '未找到对应的视频条目' };
+      if (!item.local_video_path) return { ok: false, error: '该视频尚未缓存到本地，无法提取独立音轨' };
+      const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+      const videoAbs = path.resolve(RUNTIME.mediaDir, rel);
+      const relCheck = path.relative(path.resolve(RUNTIME.mediaDir), videoAbs);
+      if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck) || !fs.existsSync(videoAbs)) {
+        return { ok: false, error: '本地视频文件不存在或路径非法' };
+      }
+      const pyRes = await new Promise((resolve) => {
+        execFile(
+          py.bin,
+          [...py.prefixArgs, penPy, '--extract-music', '--video', videoAbs, '--video-key', item.video_key, '--media-root', RUNTIME.mediaDir],
+          { cwd: APP_ROOT, encoding: 'utf8', timeout: 120_000, maxBuffer: 10 * 1024 * 1024 },
+          (err, stdout, stderr) => {
+            const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+            const last = lines[lines.length - 1] || '';
+            try {
+              resolve(JSON.parse(last));
+              return;
+            } catch {}
+            resolve({ ok: false, error: (stderr || err?.message || last || '音轨提取失败').trim().slice(0, 300) });
+          }
+        );
+      });
+      if (!pyRes.ok || !pyRes.music_meta) return { ok: false, error: pyRes.error || '音轨提取失败' };
+      const mergedMusic = mergeMusicMeta(item.music_meta, pyRes.music_meta);
+      const updated = store.updateVideoMediaMeta(item.id, { music_meta: mergedMusic });
+      return { ok: true, id: item.id, music_meta: updated?.music_meta || mergedMusic, elapsed_sec: pyRes.elapsed_sec || 0 };
+    } finally {
+      store.close();
+    }
   }
 
   const store = createDatabase(DB_PATH, CONFIG_PATH);

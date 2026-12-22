@@ -251,7 +251,9 @@ export function ReadingDrawer({
   const drawerFx = resolveSceneFx(fxMode, fxPrefs, 'drawer');
   const actionFx = resolveSceneFx(fxMode, fxPrefs, 'actions');
 
-  const [activeTab, setActiveTab] = React.useState<'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript'>('highlights');
+  const [activeTab, setActiveTab] = React.useState<'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript' | 'music'>('highlights');
+  const [extractingMusic, setExtractingMusic] = React.useState(false);
+  const [releasingMusic, setReleasingMusic] = React.useState(false);
   const [deconstructing, setDeconstructing] = React.useState(false);
   const [notesDraft, setNotesDraft] = React.useState('');
   const [saveState, setSaveState] = React.useState<'' | 'saving' | 'saved'>('');
@@ -1185,6 +1187,35 @@ export function ReadingDrawer({
     return transcriptLines.filter((l) => l.text.toLowerCase().includes(q) || l.tc.includes(q));
   }, [transcriptLines, transcriptQuery]);
 
+  const handleExtractMusicHere = async () => {
+    if (!item || extractingMusic) return;
+    setExtractingMusic(true);
+    try {
+      const res = await api.extractItemMusic(item.id);
+      if (res.item) await onPatch(item.id, { music_meta: res.item.music_meta });
+      const bpmMsg = res.music_meta?.bpm > 0 ? ` · 约 ${res.music_meta.bpm} BPM` : '';
+      toast.success(`已提取独立音轨与节拍${bpmMsg}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '提取音轨失败');
+    } finally {
+      setExtractingMusic(false);
+    }
+  };
+
+  const handleReleaseMusicHere = async () => {
+    if (!item || releasingMusic) return;
+    setReleasingMusic(true);
+    try {
+      const res = await api.releaseItemMusic(item.id);
+      if (res.item) await onPatch(item.id, { music_meta: res.item.music_meta });
+      toast.success('已释放独立音轨文件（保留曲名与节拍元数据）');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '释放音轨失败');
+    } finally {
+      setReleasingMusic(false);
+    }
+  };
+
   const commentsCount = (item?.comments?.length || 0) + (item?.comment_highlights ? 1 : 0);
 
   const preventOnboardingDismiss = (event: { target: EventTarget | null; preventDefault: () => void }) => {
@@ -1768,6 +1799,7 @@ export function ReadingDrawer({
                       onCaptureKeyframe={() => void handleCaptureKeyframeHere()}
                       onReextractKeyframes={() => void handleReextractKeyframesHere()}
                       onRemoveKeyframe={(kf) => void handleRemoveKeyframeHere(kf)}
+                      onOpenMusicTab={() => setActiveTab('music')}
                     />
 
                     <ReadingCompanionDeck
@@ -1826,6 +1858,40 @@ export function ReadingDrawer({
                       onToggleAutoFollow={() => setAutoFollow((v) => !v)}
                       onRequestDelete={() => setConfirmDeleteOpen(true)}
                       readerProfile={readerProfile}
+                      hasLocalVideo={Boolean(localVideoSrc)}
+                      extractingMusic={extractingMusic}
+                      releasingMusic={releasingMusic}
+                      onExtractMusic={() => void handleExtractMusicHere()}
+                      onReleaseMusic={() => void handleReleaseMusicHere()}
+                      onSaveMusicMeta={async (patch) => {
+                        const base = item.music_meta || {
+                          title: '',
+                          author: '',
+                          album: '',
+                          music_id: '',
+                          platform: item.platform,
+                          source_kind: '',
+                          is_original_sound: false,
+                          duration_sec: 0,
+                          cover_url: '',
+                          local_audio_path: '',
+                          audio_codec: '',
+                          audio_bitrate_kbps: 0,
+                          audio_size_bytes: 0,
+                          bpm: 0,
+                          beat_confidence: 0,
+                          beat_markers_sec: [],
+                          highlight_beats_sec: [],
+                          energy_profile: [],
+                          detected_via: '',
+                          extracted_at: '',
+                          compliance_note: '',
+                        };
+                        await onPatch(item.id, { music_meta: { ...base, ...patch } });
+                      }}
+                      onPauseVideo={() => {
+                        videoRef.current?.pause();
+                      }}
                       onOpenPersonalization={
                         onOpenPersonalization
                           ? () => {

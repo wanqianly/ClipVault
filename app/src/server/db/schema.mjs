@@ -21,6 +21,7 @@ export const DEFAULT_CONFIG = {
     keep_raw_video: false,
     prefer_keyframe_cover: true,
     whisper_model: 'small',
+    extract_music: true,
   },
   storage: {
     video_cache_enabled: true, // 默认开启：新穿透视频自动视觉无损精压缓存本地
@@ -243,6 +244,7 @@ export function initDatabaseSchema(db) {
     ['comments_checked_at', "TEXT DEFAULT ''"],
     ['media_released', 'INTEGER DEFAULT 0'],
     ['deep_insights_json', "TEXT DEFAULT '{}'"],
+    ['music_meta_json', "TEXT DEFAULT '{}'"],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);

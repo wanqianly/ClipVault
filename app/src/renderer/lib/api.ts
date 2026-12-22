@@ -6,6 +6,30 @@ export interface KeyframeItem {
   caption?: string;
 }
 
+export interface MusicMeta {
+  title: string;
+  author: string;
+  album: string;
+  music_id: string;
+  platform: string;
+  source_kind: 'original_sound' | 'bgm' | '';
+  is_original_sound: boolean;
+  duration_sec: number;
+  cover_url: string;
+  local_audio_path: string;
+  audio_codec: string;
+  audio_bitrate_kbps: number;
+  audio_size_bytes: number;
+  bpm: number;
+  beat_confidence: number;
+  beat_markers_sec: number[];
+  highlight_beats_sec: number[];
+  energy_profile: number[];
+  detected_via: string;
+  extracted_at: string;
+  compliance_note: string;
+}
+
 export interface DeepInsights {
   core_mechanism?: string;
   mental_models?: string[];
@@ -282,6 +306,7 @@ export interface VideoItem {
   pitfalls: string;
   plain_explainer: string;
   deep_insights?: DeepInsights;
+  music_meta?: MusicMeta | null;
   comment_highlights?: string;
   comments?: CommentItem[];
   creator_zone?: boolean;
@@ -336,6 +361,7 @@ export interface AppConfig {
     keep_raw_video: boolean;
     prefer_keyframe_cover?: boolean;
     whisper_model: 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo';
+    extract_music?: boolean;
   };
   storage?: {
     video_cache_enabled: boolean;
@@ -1214,6 +1240,19 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  getItemMusicDownloadUrl: (id: number) => `/api/items/${id}/music/download`,
+  extractItemMusic: (id: number) =>
+    reqJson<{ ok: boolean; item: VideoItem; music_meta: MusicMeta; elapsed_sec: number }>(`/api/items/${id}/music/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+  releaseItemMusic: (id: number) =>
+    reqJson<{ ok: boolean; freed_bytes: number; item: VideoItem; music_meta: MusicMeta | null }>(`/api/items/${id}/music/release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
   getSyncLiveStatus: () => reqJson<SyncLiveStatus>('/api/sync/live-status'),
   getDoctorReport: (refresh = false) =>
     reqJson<{ ok: boolean; report: DoctorReport }>(`/api/doctor${refresh ? '?refresh=1' : ''}`),

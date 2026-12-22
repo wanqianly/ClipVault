@@ -71,6 +71,37 @@ def download_file(url: str, dest: Path):
             f.write(chunk)
 
 
+def extract_ks_music(feed_or_detail: dict) -> dict | None:
+    if not isinstance(feed_or_detail, dict):
+        return None
+    photo = feed_or_detail.get("photo") or feed_or_detail
+    st = photo.get("soundTrack") or feed_or_detail.get("soundTrack") or photo.get("music")
+    if not isinstance(st, dict) or not st:
+        return None
+    title = str(st.get("name") or st.get("title") or "").strip()
+    user_obj = st.get("user") if isinstance(st.get("user"), dict) else {}
+    author = str(st.get("artist") or st.get("artistName") or user_obj.get("name") or "").strip()
+    music_id = str(st.get("id") or "").strip()
+    if not title and not music_id:
+        return None
+    st_type = str(st.get("type") or "").lower()
+    is_orig = bool(st.get("isOriginal") or "orig" in st_type or ("原声" in title and not author))
+    raw_dur = float(st.get("duration") or 0)
+    dur_sec = round(raw_dur / 1000.0, 1) if raw_dur > 3600 else round(raw_dur, 1)
+    return {
+        "title": title[:120],
+        "author": author[:80],
+        "album": str(st.get("album") or "")[:100],
+        "music_id": music_id[:64],
+        "platform": "kuaishou",
+        "source_kind": "original_sound" if is_orig else "bgm",
+        "is_original_sound": is_orig,
+        "duration_sec": max(0.0, dur_sec),
+        "cover_url": str(st.get("imageUrls") or st.get("coverUrl") or "") if isinstance(st.get("coverUrl"), str) else "",
+        "detected_via": "kuaishou_soundtrack",
+    }
+
+
 def parse_ks_feed(feed: dict, source_list: str) -> dict | None:
     photo = feed.get("photo") or feed
     author = feed.get("author") or {}
@@ -95,6 +126,7 @@ def parse_ks_feed(feed: dict, source_list: str) -> dict | None:
         "cover_url": str(photo.get("coverUrl") or ""),
         "source_list": source_list,
         "stream_url": str(photo.get("photoUrl") or ""),
+        "music_meta": extract_ks_music(feed),
     }
 
 
@@ -331,6 +363,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
     out_p.parent.mkdir(parents=True, exist_ok=True)
     download_file(stream_url, out_p)
     actual_dur = probe_duration_sec(out_p)
+    music_meta = extract_ks_music(detail)
     if out_meta:
         Path(out_meta).parent.mkdir(parents=True, exist_ok=True)
         Path(out_meta).write_text(
@@ -343,6 +376,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
                     "author_sec_uid": str(author.get("id") or ""),
                     "actual_duration_sec": actual_dur,
                     "top_comments": comments[:10],
+                    "music_meta": music_meta,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -357,6 +391,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
             "path": str(out_p),
             "size_bytes": out_p.stat().st_size,
             "actual_duration_sec": actual_dur,
+            "music_meta": music_meta,
             "media_kind": "video",
         }
     )

@@ -1700,6 +1700,42 @@ export function SettingsModal({
                           );
                         })}
                       </div>
+                      <label className="mt-2.5 flex items-start justify-between gap-3 p-3 rounded-[11px] border border-[var(--cv-border)] bg-[var(--cv-inset)] cursor-pointer">
+                        <div className="space-y-0.5">
+                          <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">
+                            穿透时同步提取真实音乐与节拍点
+                          </div>
+                          <p className="m-0 text-[11px] text-[var(--cv-ink-muted)] leading-relaxed">
+                            提取独立音轨（audio.m4a，约 0.9 MB/分钟）并计算 BPM、高能卡点时间戳与能量波形，供 ClipPro 直接复用；删除原视频时同步清理。
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          data-extract-music-toggle="true"
+                          checked={config?.penetration?.extract_music !== false}
+                          disabled={savingStorage || !config}
+                          onChange={async (e) => {
+                            if (!config) return;
+                            const enabled = e.target.checked;
+                            setSavingStorage(true);
+                            try {
+                              await onSaveConfig({
+                                ...config,
+                                penetration: {
+                                  ...config.penetration,
+                                  extract_music: enabled,
+                                },
+                              });
+                              toast.success(enabled ? '已开启穿透时同步提取真实音乐与节拍' : '已关闭自动提取音乐（仍可在放映室按需提取）');
+                            } catch (err) {
+                              toast.error(err instanceof Error ? err.message : '保存设置失败');
+                            } finally {
+                              setSavingStorage(false);
+                            }
+                          }}
+                          className="mt-0.5 w-4 h-4 accent-[var(--cv-accent)] shrink-0"
+                        />
+                      </label>
                     </section>
 
                     {/* Ceiling Limit & Tiered Alert Thresholds (1G / 3G / 5G / 8G / Max 10G adjustable) */}

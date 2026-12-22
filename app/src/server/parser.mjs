@@ -33,6 +33,113 @@ export const LEGACY_TYPE_MAP = {
 
 export const PENETRATION_LEVELS = ['L4', 'L3', 'L2', 'L1', 'L0'];
 
+export const MUSIC_COMPLIANCE_NOTE =
+  '仅供本地学习、音轨试听与节奏分析使用；公开或商业发布成片前，请替换为平台正版曲库或免版权授权音频。';
+
+export function normalizeMusicMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const title = String(obj.title || '').trim().slice(0, 120);
+  const author = String(obj.author || '').trim().slice(0, 80);
+  const album = String(obj.album || '').trim().slice(0, 100);
+  const musicId = String(obj.music_id || '').trim().slice(0, 64);
+  const platform = String(obj.platform || '').trim().toLowerCase().slice(0, 24);
+  const isOrig = Boolean(obj.is_original_sound || obj.source_kind === 'original_sound');
+  const sourceKind = isOrig ? 'original_sound' : (obj.source_kind === 'bgm' ? 'bgm' : '');
+  const durationSec = Math.max(0, Number(obj.duration_sec || 0) || 0);
+  const coverUrl = sanitizeHttpUrl(obj.cover_url || '');
+  const localAudioPath = sanitizeMediaRef(obj.local_audio_path || '');
+  const audioCodec = String(obj.audio_codec || '').trim().toLowerCase().slice(0, 24);
+  const audioBitrateKbps = Math.max(0, Math.round(Number(obj.audio_bitrate_kbps || 0) || 0));
+  const audioSizeBytes = Math.max(0, Math.round(Number(obj.audio_size_bytes || 0) || 0));
+  const bpm = Math.max(0, Math.min(300, Math.round(Number(obj.bpm || 0) || 0)));
+  const beatConfidence = Math.max(0, Math.min(1, Number(obj.beat_confidence || 0) || 0));
+  const beatMarkers = Array.isArray(obj.beat_markers_sec)
+    ? [...new Set(obj.beat_markers_sec.map((x) => Number(Number(x).toFixed(2))).filter((n) => Number.isFinite(n) && n >= 0))].sort((a, b) => a - b).slice(0, 160)
+    : [];
+  const highlightBeats = Array.isArray(obj.highlight_beats_sec)
+    ? [...new Set(obj.highlight_beats_sec.map((x) => Number(Number(x).toFixed(2))).filter((n) => Number.isFinite(n) && n >= 0))].sort((a, b) => a - b).slice(0, 24)
+    : [];
+  const energyProfile = Array.isArray(obj.energy_profile)
+    ? obj.energy_profile.map((x) => Math.max(0, Math.min(100, Math.round(Number(x) || 0)))).slice(0, 64)
+    : [];
+  const detectedVia = String(obj.detected_via || '').trim().slice(0, 48);
+  const extractedAt = String(obj.extracted_at || '').trim().slice(0, 40);
+
+  const hasContent = Boolean(
+    title || author || album || musicId || localAudioPath || bpm > 0 || beatMarkers.length > 0 || energyProfile.length > 0
+  );
+  if (!hasContent) return null;
+
+  return {
+    title,
+    author,
+    album,
+    music_id: musicId,
+    platform,
+    source_kind: sourceKind || (title ? 'bgm' : ''),
+    is_original_sound: isOrig,
+    duration_sec: Number(durationSec.toFixed(2)),
+    cover_url: coverUrl,
+    local_audio_path: localAudioPath,
+    audio_codec: audioCodec,
+    audio_bitrate_kbps: audioBitrateKbps,
+    audio_size_bytes: audioSizeBytes,
+    bpm,
+    beat_confidence: Number(beatConfidence.toFixed(3)),
+    beat_markers_sec: beatMarkers,
+    highlight_beats_sec: highlightBeats,
+    energy_profile: energyProfile,
+    detected_via: detectedVia,
+    extracted_at: extractedAt,
+    compliance_note: MUSIC_COMPLIANCE_NOTE,
+  };
+}
+
+export function mergeMusicMeta(existingRaw, incomingRaw) {
+  const ex = normalizeMusicMeta(existingRaw);
+  const inc = normalizeMusicMeta(incomingRaw);
+  if (!ex && !inc) return null;
+  if (!ex) return inc;
+  if (!inc) return ex;
+  const preferPlatformVia = (a, b) => {
+    const isPlat = (v) => v && v !== 'ffmpeg_numpy_rhythm';
+    if (isPlat(a)) return a;
+    if (isPlat(b)) return b;
+    return b || a;
+  };
+  return normalizeMusicMeta({
+    title: inc.title || ex.title,
+    author: inc.author || ex.author,
+    album: inc.album || ex.album,
+    music_id: inc.music_id || ex.music_id,
+    platform: ex.platform || inc.platform,
+    source_kind: ex.is_original_sound || inc.is_original_sound ? 'original_sound' : (inc.source_kind || ex.source_kind),
+    is_original_sound: Boolean(ex.is_original_sound || inc.is_original_sound),
+    duration_sec: inc.duration_sec > 0 ? inc.duration_sec : ex.duration_sec,
+    cover_url: inc.cover_url || ex.cover_url,
+    local_audio_path: inc.local_audio_path || ex.local_audio_path,
+    audio_codec: inc.audio_codec || ex.audio_codec,
+    audio_bitrate_kbps: inc.audio_bitrate_kbps || ex.audio_bitrate_kbps,
+    audio_size_bytes: inc.audio_size_bytes || ex.audio_size_bytes,
+    bpm: inc.bpm > 0 ? inc.bpm : ex.bpm,
+    beat_confidence: inc.beat_confidence > 0 ? inc.beat_confidence : ex.beat_confidence,
+    beat_markers_sec: inc.beat_markers_sec.length > 0 ? inc.beat_markers_sec : ex.beat_markers_sec,
+    highlight_beats_sec: inc.highlight_beats_sec.length > 0 ? inc.highlight_beats_sec : ex.highlight_beats_sec,
+    energy_profile: inc.energy_profile.length > 0 ? inc.energy_profile : ex.energy_profile,
+    detected_via: preferPlatformVia(ex.detected_via, inc.detected_via),
+    extracted_at: inc.extracted_at || ex.extracted_at,
+  });
+}
+
 export function getBeijingDateString(date = new Date()) {
   const parts = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai',
@@ -522,6 +629,7 @@ function normalizeRecord(rawObj, rawText = '') {
   const pitfalls = cleanPlaceholder(rawObj.pitfalls || rawObj.caveats || rawObj.prerequisites || rawObj['前提与避坑'] || rawObj['避坑提醒'] || rawObj['前提限制']);
   const plainExplainer = cleanPlaceholder(rawObj.plain_explainer || rawObj.explainer || rawObj['通俗解读'] || rawObj['背景补充']);
   const deepInsights = normalizeDeepInsights(rawObj.deep_insights || rawObj.deep_insights_json);
+  const musicMeta = normalizeMusicMeta(rawObj.music_meta || rawObj.music_meta_json);
   const commentHighlights = cleanPlaceholder(rawObj.comment_highlights || rawObj['评论区精华'] || rawObj['热评总结'] || '');
   const comments = normalizeComments(rawObj.comments || rawObj.top_comments);
   const creatorZone = Boolean(rawObj.creator_zone);
@@ -605,6 +713,7 @@ function normalizeRecord(rawObj, rawText = '') {
     pitfalls,
     plain_explainer: plainExplainer,
     deep_insights: deepInsights,
+    music_meta: musicMeta,
     comment_highlights: commentHighlights,
     comments,
     creator_zone: workspaceScope === 'benchmark' ? false : creatorZone,

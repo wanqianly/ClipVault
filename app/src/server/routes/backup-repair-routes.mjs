@@ -7,6 +7,7 @@ import { resolvePythonBin } from '../paths.mjs';
 import { compressVideoForCache, computeStorageStatus, enforceStorageGuard, invalidateStorageCache } from '../video-cache.mjs';
 import { createVaultBackup, listBackups, restoreVaultBackup } from '../backup-manager.mjs';
 import { backfillMissingComments, extractVideoIdForBackfill, scanRepairQueue } from '../repair-engine.mjs';
+import { mergeMusicMeta } from '../parser.mjs';
 
 function runPenetratePy(appRoot, pyArgs, timeoutMs = 120_000) {
   const penPy = path.resolve(appRoot, 'tools', 'clipvault_penetrate.py');
@@ -48,6 +49,7 @@ export function createBackupRepairRoutes({
 }) {
   let commentBackfillRunning = false;
   const reextractInFlight = new Set();
+  const musicExtractInFlight = new Set();
 
   return async function handleBackupRepairRoutes(ctx) {
     const { req, res, method, pathname, urlObj, getStore, setStore, sendJson, readBody, streamRequestToFile, broadcast } = ctx;
@@ -173,9 +175,17 @@ export function createBackupRepairRoutes({
             ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
             : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
         }
+        let incomingMusic = dlRes.music_meta || null;
+        if (fs.existsSync(tmpMeta)) {
+          try {
+            const parsedMeta = JSON.parse(fs.readFileSync(tmpMeta, 'utf8'));
+            if (parsedMeta?.music_meta) incomingMusic = parsedMeta.music_meta;
+          } catch {}
+        }
         const updatedItem = store.updateVideoMediaMeta(id, {
           local_video_path: relUrl,
           ...(syncedDuration ? { duration: syncedDuration } : {}),
+          ...(incomingMusic ? { music_meta: incomingMusic } : {}),
         });
         invalidateStorageCache();
         const guard = enforceStorageGuard({
@@ -325,6 +335,125 @@ export function createBackupRepairRoutes({
       }
     }
 
+    const musicExtractMatch = pathname.match(/^\/api\/items\/(\d+)\/music\/extract$/);
+    if (method === 'POST' && musicExtractMatch) {
+      const id = Number(musicExtractMatch[1]);
+      if (musicExtractInFlight.has(id)) {
+        sendJson(res, 409, { ok: false, error: '正在提取该视频的音轨与节拍，请稍候完成' });
+        return true;
+      }
+      const item = store.getItemById(id);
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+        return true;
+      }
+      if (!item.local_video_path) {
+        sendJson(res, 400, { ok: false, error: '当前视频尚未缓存到本地，请先点「一键缓存本片播放」' });
+        return true;
+      }
+      const rel = String(item.local_video_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+      const videoAbs = path.resolve(MEDIA_DIR, rel);
+      if (!isInsideDir(videoAbs, MEDIA_DIR) || !fs.existsSync(videoAbs)) {
+        sendJson(res, 404, { ok: false, error: '本地视频文件不存在' });
+        return true;
+      }
+      musicExtractInFlight.add(id);
+      try {
+        const pyRes = await runPenetratePy(
+          APP_ROOT,
+          ['--extract-music', '--video', videoAbs, '--video-key', item.video_key, '--media-root', MEDIA_DIR],
+          120_000
+        );
+        if (!pyRes.ok || !pyRes.music_meta) {
+          sendJson(res, 500, { ok: false, error: pyRes.error || '提取音轨与节拍分析失败' });
+          return true;
+        }
+        const mergedMusic = mergeMusicMeta(item.music_meta, pyRes.music_meta);
+        const updated = store.updateVideoMediaMeta(id, { music_meta: mergedMusic });
+        invalidateStorageCache();
+        broadcast('vault_updated', { reason: 'music_extracted', updated: 1, touched_ids: [id] });
+        sendJson(res, 200, {
+          ok: true,
+          item: updated,
+          music_meta: updated?.music_meta || mergedMusic,
+          elapsed_sec: pyRes.elapsed_sec || 0,
+        });
+        return true;
+      } finally {
+        musicExtractInFlight.delete(id);
+      }
+    }
+
+    const musicReleaseMatch = pathname.match(/^\/api\/items\/(\d+)\/music\/release$/);
+    if (method === 'POST' && musicReleaseMatch) {
+      const id = Number(musicReleaseMatch[1]);
+      const item = store.getItemById(id);
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: '视频条目不存在' });
+        return true;
+      }
+      const curMusic = item.music_meta || null;
+      const audioSrc = String(curMusic?.local_audio_path || '').trim();
+      let freedBytes = 0;
+      if (audioSrc.startsWith('/api/media/')) {
+        const rel = audioSrc.replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+        const abs = path.resolve(MEDIA_DIR, rel);
+        let sharedByOther = false;
+        if (store.db) {
+          try {
+            const refRow = store.db
+              .prepare('SELECT id FROM videos WHERE id != ? AND music_meta_json LIKE ? LIMIT 1')
+              .get(id, `%${audioSrc}%`);
+            sharedByOther = Boolean(refRow);
+          } catch {}
+        }
+        if (!sharedByOther && /\.(m4a|mp3|wav|aac|ogg|flac)$/i.test(abs) && isInsideDir(abs, MEDIA_DIR) && fs.existsSync(abs)) {
+          try {
+            freedBytes = fs.statSync(abs).size || 0;
+            fs.unlinkSync(abs);
+          } catch {}
+        }
+      }
+      const nextMusic = curMusic ? { ...curMusic, local_audio_path: '', audio_size_bytes: 0 } : null;
+      const updated = store.updateVideoMediaMeta(id, { music_meta: nextMusic, replace_music_meta: true });
+      invalidateStorageCache();
+      broadcast('vault_updated', { reason: 'music_released', updated: 1, touched_ids: [id] });
+      sendJson(res, 200, { ok: true, freed_bytes: freedBytes, item: updated, music_meta: updated?.music_meta || null });
+      return true;
+    }
+
+    const musicDownloadMatch = pathname.match(/^\/api\/items\/(\d+)\/music\/download$/);
+    if (method === 'GET' && musicDownloadMatch) {
+      const id = Number(musicDownloadMatch[1]);
+      const item = store.getItemById(id);
+      if (!item || !item.music_meta?.local_audio_path) {
+        sendJson(res, 404, { ok: false, error: '该视频尚未提取本地独立音轨' });
+        return true;
+      }
+      const rel = String(item.music_meta.local_audio_path).replace(/^\/api\/media\//, '').replace(/^\/+/, '');
+      const abs = path.resolve(MEDIA_DIR, rel);
+      if (!isInsideDir(abs, MEDIA_DIR) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+        sendJson(res, 404, { ok: false, error: '本地音轨文件不存在' });
+        return true;
+      }
+      const rawName = (item.music_meta.title || item.title || `clipvault_audio_${id}`)
+        .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+        .trim()
+        .slice(0, 64);
+      const ext = path.extname(abs).toLowerCase() || '.m4a';
+      const st = fs.statSync(abs);
+      res.writeHead(200, {
+        'Content-Type': ext === '.mp3' ? 'audio/mpeg' : 'audio/mp4',
+        'Content-Length': st.size,
+        'Content-Disposition': `attachment; filename="audio_${id}${ext}"; filename*=UTF-8''${encodeURIComponent(rawName + ext)}`,
+        'Cache-Control': 'no-store',
+      });
+      const stream = fs.createReadStream(abs);
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return true;
+    }
+
     const kfRemoveMatch = pathname.match(/^\/api\/items\/(\d+)\/keyframes\/remove$/);
     if (method === 'POST' && kfRemoveMatch) {
       const id = Number(kfRemoveMatch[1]);
@@ -362,7 +491,7 @@ export function createBackupRepairRoutes({
         }
         if (
           !sharedByOther &&
-          !/\.(mp4|mov|mkv|webm)$/i.test(abs) &&
+          !/\.(mp4|mov|mkv|webm|m4a|mp3|wav|aac|ogg|flac)$/i.test(abs) &&
           isInsideDir(abs, MEDIA_DIR) &&
           fs.existsSync(abs) &&
           fs.statSync(abs).isFile()

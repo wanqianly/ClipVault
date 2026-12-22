@@ -24,6 +24,7 @@ import {
   normalizeDuration,
   normalizeSourceList,
   parseClipInput,
+  mergeMusicMeta,
 } from './parser.mjs';
 import { getAdapter, runAdapter } from '../adapters/registry.mjs';
 import { resolvePythonBin, resolveRuntimePaths } from './paths.mjs';
@@ -1304,7 +1305,7 @@ async function cmdPrepare(args) {
     let mediaReady = false;
     let mediaKind = item.media_kind || 'video';
     let failReason = '';
-    let dlMeta = { comments: [], article_text: item.article_text || '', image_paths: [], author_sec_uid: item.author_sec_uid || '', author_avatar: item.author_avatar || '' };
+    let dlMeta = { comments: [], article_text: item.article_text || '', image_paths: [], author_sec_uid: item.author_sec_uid || '', author_avatar: item.author_avatar || '', music_meta: item.music_meta || null };
 
     if (localMap) {
       const mapped = localMap[item.video_key] || (item.video_id ? localMap[item.video_id] : '');
@@ -1352,12 +1353,16 @@ async function cmdPrepare(args) {
             chapters: Array.isArray(parsedMeta.chapters) ? parsedMeta.chapters : [],
             author_sec_uid: parsedMeta.author_sec_uid || item.author_sec_uid || '',
             author_avatar: parsedMeta.author_avatar || item.author_avatar || '',
+            music_meta: mergeMusicMeta(item.music_meta, parsedMeta.music_meta),
           };
           if (parsedMeta.media_kind) mediaKind = parsedMeta.media_kind;
         } catch {}
       }
       if (!dlMeta.subtitle_transcript && dlRes.subtitle_transcript) {
         dlMeta.subtitle_transcript = String(dlRes.subtitle_transcript);
+      }
+      if (dlRes.music_meta) {
+        dlMeta.music_meta = mergeMusicMeta(dlMeta.music_meta, dlRes.music_meta);
       }
       if ((!dlMeta.comments || !dlMeta.comments.length) && Array.isArray(dlRes.top_comments) && dlRes.top_comments.length) {
         dlMeta.comments = dlRes.top_comments;
@@ -1423,6 +1428,7 @@ async function cmdPrepare(args) {
           contact_sheet_path: '',
           contact_sheet_abs: '',
           transcript: '',
+          music_meta: dlMeta.music_meta || null,
           deleted_source: false,
         },
         packJsonPath
@@ -1449,6 +1455,8 @@ async function cmdPrepare(args) {
     if (!cacheVideoEnabled && deleteSource) pyArgs.push('--delete-source');
     const hasOfficialSubtitle = Boolean(dlMeta.subtitle_transcript && dlMeta.subtitle_transcript.length >= 25);
     if (skipWhisper || hasOfficialSubtitle) pyArgs.push('--skip-whisper');
+    const shouldExtractMusic = cfg.penetration?.extract_music !== false && mediaKind === 'video' && fs.existsSync(tmpMp4);
+    if (shouldExtractMusic) pyArgs.push('--with-music');
 
     const perVideoTimeoutMs = Math.max(60, Number(args.timeout) || 900) * 1000;
     const pen = await runPythonPenetrate(pyArgs, perVideoTimeoutMs);
@@ -1559,6 +1567,7 @@ async function cmdPrepare(args) {
         local_video_path: cachedVideoRel,
         video_compression: videoCompression,
         transcript: pen.transcript || '',
+        music_meta: mergeMusicMeta(dlMeta.music_meta, pen.music_meta),
         deleted_source: Boolean(pen.deleted_source),
         elapsed_sec: pen.elapsed_sec || 0,
       },
@@ -1882,6 +1891,7 @@ async function cmdCommit(args) {
       comments: Array.isArray(pack?.top_comments) && pack.top_comments.length > 0 ? pack.top_comments : (s.comments || []),
       extra_notes: s.extra_notes || '',
       transcript: pack?.transcript || s.transcript || '',
+      music_meta: mergeMusicMeta(pack?.music_meta, s.music_meta),
     });
   }
 

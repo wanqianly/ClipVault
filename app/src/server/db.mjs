@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP, normalizeDeepInsights } from './parser.mjs';
+import { getBeijingDateString, computeVideoKey, mergeSourceList, LEGACY_TYPE_MAP, normalizeDeepInsights, normalizeMusicMeta, mergeMusicMeta } from './parser.mjs';
 import { buildShowcaseDemoItems, DEMO_VIDEO_KEY } from './demo-showcase.mjs';
 import { initFtsEngine, scoreSearchMatch } from './fts-search.mjs';
 import { DEFAULT_CONFIG, initDatabaseSchema } from './db/schema.mjs';
@@ -405,6 +405,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         whisper_model: ['tiny', 'base', 'small', 'medium', 'large-v3-turbo'].includes(patch.penetration?.whisper_model)
           ? patch.penetration.whisper_model
           : cur.penetration.whisper_model,
+        extract_music: patch.penetration?.extract_music !== undefined
+          ? Boolean(patch.penetration.extract_music)
+          : (cur.penetration.extract_music !== false),
       },
       storage: {
         video_cache_enabled:
@@ -530,6 +533,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         const parsed = safeJsonParse(row.deep_insights_json, null);
         return normalizeDeepInsights(parsed);
       })(),
+      music_meta: (() => {
+        const parsed = safeJsonParse(row.music_meta_json, null);
+        return normalizeMusicMeta(parsed);
+      })(),
       comment_highlights: row.comment_highlights || '',
       comments: safeJsonParse(row.comments_json, []),
       comments_checked_at: row.comments_checked_at || '',
@@ -579,7 +586,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       v.digg_count, v.comment_count, v.category, v.content_type, v.tags_json, v.rating,
       v.ad_flag, v.penetration_level, v.penetration_note, v.value_score, v.keyframes_json,
       v.contact_sheet_path, v.tldr, v.key_points_json, v.steps_json, v.resources_json,
-      v.pitfalls, v.plain_explainer, v.deep_insights_json, v.comment_highlights, v.comments_json, v.comments_checked_at,
+      v.pitfalls, v.plain_explainer, v.deep_insights_json, v.music_meta_json, v.comment_highlights, v.comments_json, v.comments_checked_at,
       v.creator_zone, v.workspace_scope, v.deconstruct_status, v.deconstruct_json,
       v.benchmark_note, v.benchmark_niche, v.extra_notes, v.user_edited, v.is_demo, v.source,
       v.created_at, v.updated_at,
@@ -724,18 +731,18 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         video_key, platform, title, url, author, author_sec_uid, author_avatar, published_at, collected_at, duration, cover_url, local_video_path,
         source_list, digg_count, comment_count, category, content_type, tags_json, rating, ad_flag,
         penetration_level, penetration_note, value_score, keyframes_json, contact_sheet_path,
-        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, deep_insights_json, comment_highlights, comments_json, creator_zone,
+        tldr, key_points_json, steps_json, resources_json, pitfalls, plain_explainer, deep_insights_json, music_meta_json, comment_highlights, comments_json, creator_zone,
         workspace_scope, deconstruct_status, deconstruct_json, benchmark_note, benchmark_niche,
         extra_notes, transcript, raw_text,
         is_demo, source, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const updStmt = db.prepare(`
       UPDATE videos SET
         platform = ?, title = ?, url = ?, author = ?, author_sec_uid = ?, author_avatar = ?, published_at = ?, collected_at = ?, duration = ?, cover_url = ?, local_video_path = ?, media_released = ?,
         source_list = ?, digg_count = ?, comment_count = ?, category = ?, content_type = ?, tags_json = ?, rating = ?, ad_flag = ?,
         penetration_level = ?, penetration_note = ?, value_score = ?, keyframes_json = ?, contact_sheet_path = ?,
-        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, deep_insights_json = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?,
+        tldr = ?, key_points_json = ?, steps_json = ?, resources_json = ?, pitfalls = ?, plain_explainer = ?, deep_insights_json = ?, music_meta_json = ?, comment_highlights = ?, comments_json = ?, creator_zone = ?,
         workspace_scope = ?, deconstruct_status = ?, deconstruct_json = ?, benchmark_note = ?, benchmark_niche = ?,
         extra_notes = ?, transcript = ?, raw_text = ?,
         is_demo = ?, source = ?, updated_at = ?
@@ -776,6 +783,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         const incomingDeconstructJson = incomingDeconstruct ? JSON.stringify(incomingDeconstruct) : '{}';
         const incomingDeep = item.deep_insights ? normalizeDeepInsights(item.deep_insights) : null;
         const incomingDeepJson = incomingDeep ? JSON.stringify({ ...incomingDeep, updated_at: now }) : '{}';
+        const incomingMusic = item.music_meta ? normalizeMusicMeta(item.music_meta) : null;
+        const incomingMusicJson = incomingMusic ? JSON.stringify(incomingMusic) : '{}';
         const autoBench = !isDemo && (item.workspace_scope === 'benchmark' || isBenchAuthor(plat, item.author_sec_uid, item.author));
 
         if (!ex) {
@@ -791,7 +800,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             item.source_list || (scopeVal === 'benchmark' ? '对标' : '收藏'), Number(item.digg_count || 0), Number(item.comment_count || 0),
             item.category || '未分类', item.content_type || '想法观点', tagsJson, Number(item.rating || 0), item.ad_flag || '无',
             item.penetration_level || 'L1', item.penetration_note || '', Number(item.value_score || 0), kfJson, item.contact_sheet_path || '',
-            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', incomingDeepJson, item.comment_highlights || '', cmtJson,
+            item.tldr || '', kpJson, stepsJson, resJson, item.pitfalls || '', item.plain_explainer || '', incomingDeepJson, incomingMusicJson, item.comment_highlights || '', cmtJson,
             scopeVal === 'benchmark' ? 0 : (item.creator_zone ? 1 : 0),
             scopeVal, decStatus, incomingDeconstructJson, item.benchmark_note || '', item.benchmark_niche || '',
             item.extra_notes || '', item.transcript || '', item.raw_text || '',
@@ -855,6 +864,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             deep_insights_json: keepEdits
               ? (ex.deep_insights_json || '{}')
               : (incomingDeep ? incomingDeepJson : (ex.deep_insights_json || '{}')),
+            music_meta_json: (() => {
+              const mergedMusic = mergeMusicMeta(safeJsonParse(ex.music_meta_json, null), incomingMusic);
+              return mergedMusic ? JSON.stringify(mergedMusic) : (ex.music_meta_json || '{}');
+            })(),
             comment_highlights: keepEdits ? (ex.comment_highlights || '') : (item.comment_highlights || ex.comment_highlights || ''),
             comments_json: item.comments?.length ? cmtJson : (ex.comments_json || '[]'),
             creator_zone: nextScope === 'benchmark' ? 0 : ((item.creator_zone || ex.creator_zone) ? 1 : 0),
@@ -880,6 +893,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
             next.pitfalls === (ex.pitfalls || '') &&
             next.plain_explainer === (ex.plain_explainer || '') &&
             next.deep_insights_json === (ex.deep_insights_json || '{}') &&
+            next.music_meta_json === (ex.music_meta_json || '{}') &&
             next.comment_highlights === (ex.comment_highlights || '') &&
             next.comments_json === (ex.comments_json || '[]') &&
             next.creator_zone === Number(ex.creator_zone || 0) &&
@@ -900,7 +914,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
               next.platform, next.title, next.url, next.author, next.author_sec_uid, next.author_avatar, next.published_at, next.collected_at, next.duration, next.cover_url, next.local_video_path, next.media_released,
               next.source_list, next.digg_count, next.comment_count, next.category, next.content_type, next.tags_json, next.rating, next.ad_flag,
               next.penetration_level, next.penetration_note, next.value_score, next.keyframes_json, next.contact_sheet_path,
-              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.deep_insights_json, next.comment_highlights, next.comments_json, next.creator_zone,
+              next.tldr, next.key_points_json, next.steps_json, next.resources_json, next.pitfalls, next.plain_explainer, next.deep_insights_json, next.music_meta_json, next.comment_highlights, next.comments_json, next.creator_zone,
               next.workspace_scope, next.deconstruct_status, next.deconstruct_json, next.benchmark_note, next.benchmark_niche,
               next.extra_notes, next.transcript, next.raw_text,
               next.is_demo, source, now, item.video_key
@@ -1212,6 +1226,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       patch.pitfalls !== undefined ||
       patch.plain_explainer !== undefined ||
       patch.deep_insights !== undefined ||
+      patch.music_meta !== undefined ||
       patch.comment_highlights !== undefined ||
       patch.extra_notes !== undefined ||
       patch.key_points !== undefined ||
@@ -1234,6 +1249,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       const nextDeepInsightsJson = nextDeepInsights
         ? JSON.stringify({ ...nextDeepInsights, updated_at: now })
         : '{}';
+      const nextMusicMeta = patch.music_meta !== undefined
+        ? (patch.music_meta === null ? null : mergeMusicMeta(existing.music_meta, patch.music_meta))
+        : existing.music_meta;
+      const nextMusicMetaJson = nextMusicMeta ? JSON.stringify(nextMusicMeta) : '{}';
       const nextCmtHl = patch.comment_highlights !== undefined ? String(patch.comment_highlights).trim() : existing.comment_highlights;
       const nextExtra = patch.extra_notes !== undefined ? String(patch.extra_notes).trim() : existing.extra_notes;
       const nextKp = Array.isArray(patch.key_points)
@@ -1261,13 +1280,13 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       db.prepare(`
         UPDATE videos SET
           rating = ?, ad_flag = ?, title = ?, tldr = ?, cover_url = ?, content_type = ?,
-          pitfalls = ?, plain_explainer = ?, deep_insights_json = ?, comment_highlights = ?, extra_notes = ?,
+          pitfalls = ?, plain_explainer = ?, deep_insights_json = ?, music_meta_json = ?, comment_highlights = ?, extra_notes = ?,
           key_points_json = ?, steps_json = ?, resources_json = ?,
           user_edited = ?, updated_at = ?
         WHERE id = ?
       `).run(
         nextRating, nextAd, nextTitle, nextTldr, nextCover, nextType,
-        nextPitfalls, nextExplainer, nextDeepInsightsJson, nextCmtHl, nextExtra,
+        nextPitfalls, nextExplainer, nextDeepInsightsJson, nextMusicMetaJson, nextCmtHl, nextExtra,
         JSON.stringify(nextKp), JSON.stringify(nextSteps), JSON.stringify(nextRes),
         markUserEdited, now, Number(id)
       );
@@ -1319,6 +1338,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     pushRel(videoRow.local_video_path);
     pushRel(videoRow.cover_url);
     pushRel(videoRow.contact_sheet_path);
+    const vMusic = safeJsonParse(videoRow.music_meta_json, null);
+    if (vMusic && typeof vMusic === 'object') pushRel(vMusic.local_audio_path);
     const kfs = safeJsonParse(videoRow.keyframes_json, []);
     if (Array.isArray(kfs)) {
       for (const kf of kfs) {
@@ -1329,7 +1350,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
 
     // Collect references from all remaining videos so shared media assets are never unlinked
     const remainingRows = db
-      .prepare('SELECT local_video_path, cover_url, contact_sheet_path, keyframes_json FROM videos')
+      .prepare('SELECT local_video_path, cover_url, contact_sheet_path, keyframes_json, music_meta_json FROM videos')
       .all();
     const stillUsedRels = new Set();
     const recordRef = (src) => {
@@ -1342,6 +1363,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       recordRef(r.local_video_path);
       recordRef(r.cover_url);
       recordRef(r.contact_sheet_path);
+      const rMusic = safeJsonParse(r.music_meta_json, null);
+      if (rMusic && typeof rMusic === 'object') recordRef(rMusic.local_audio_path);
       const rkfs = safeJsonParse(r.keyframes_json, []);
       if (Array.isArray(rkfs)) {
         for (const kf of rkfs) {
@@ -1499,6 +1522,15 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     if (patch.penetration_note !== undefined) {
       sets.push('penetration_note = ?');
       vals.push(String(patch.penetration_note || ''));
+    }
+    if (patch.music_meta !== undefined) {
+      const nextMusic = patch.music_meta === null
+        ? null
+        : patch.replace_music_meta
+          ? normalizeMusicMeta(patch.music_meta)
+          : mergeMusicMeta(existing.music_meta, patch.music_meta);
+      sets.push('music_meta_json = ?');
+      vals.push(nextMusic ? JSON.stringify(nextMusic) : '{}');
     }
     vals.push(Number(id));
     db.prepare(`UPDATE videos SET ${sets.join(', ')} WHERE id = ?`).run(...vals);

@@ -191,6 +191,43 @@ def extract_top_comments(raw_comments: list, author_sec_uid: str = "", limit: in
     return parsed[:limit]
 
 
+def extract_douyin_music(aweme: dict) -> dict | None:
+    if not isinstance(aweme, dict):
+        return None
+    music = aweme.get("music")
+    if not isinstance(music, dict) or not music:
+        return None
+    title = str(music.get("title") or "").strip()
+    author = str(music.get("author") or music.get("owner_nickname") or "").strip()
+    album = str(music.get("album") or "").strip()
+    music_id = str(music.get("id_str") or music.get("id") or music.get("mid") or "").strip()
+    if not title and not music_id:
+        return None
+    raw_dur = float(music.get("duration") or 0)
+    dur_sec = round(raw_dur / 1000.0, 1) if raw_dur > 3600 else round(raw_dur, 1)
+    is_orig = bool(music.get("is_original") or music.get("is_original_sound"))
+    if not is_orig and "原声" in title and not album:
+        is_orig = True
+    cover_url = ""
+    for k in ("cover_medium", "cover_thumb", "cover_large"):
+        urls = (music.get(k) or {}).get("url_list") or []
+        if urls and isinstance(urls[0], str) and urls[0].startswith("http"):
+            cover_url = urls[0]
+            break
+    return {
+        "title": title[:120],
+        "author": author[:80],
+        "album": album[:100],
+        "music_id": music_id[:64],
+        "platform": "douyin",
+        "source_kind": "original_sound" if is_orig else "bgm",
+        "is_original_sound": is_orig,
+        "duration_sec": max(0.0, dur_sec),
+        "cover_url": cover_url,
+        "detected_via": "douyin_aweme_music",
+    }
+
+
 def extract_aweme_entry(aweme: dict, source_label: str) -> dict | None:
     vid = str(aweme.get("aweme_id") or "").strip()
     if not vid:
@@ -254,6 +291,7 @@ def extract_aweme_entry(aweme: dict, source_label: str) -> dict | None:
         "article_text": article_text,
         "source_list": source_label,
         "stream_url": stream_url,
+        "music_meta": extract_douyin_music(aweme),
     }
 
 
@@ -1283,6 +1321,7 @@ async def do_download(
     av_urls = (au.get("avatar_thumb") or au.get("avatar_medium") or {}).get("url_list") or []
     author_avatar = av_urls[0] if av_urls else ""
     top_comments = extract_top_comments(raw_comments, author_sec_uid=author_sec_uid, limit=15)
+    music_meta = extract_douyin_music(detail_obj)
 
     aweme_type = int(detail_obj.get("aweme_type") or 0)
     article_text = detail_obj.get("_dom_article_text") or extract_article_text(detail_obj)
@@ -1307,9 +1346,10 @@ async def do_download(
             "comments": top_comments,
             "author_sec_uid": author_sec_uid,
             "author_avatar": author_avatar,
+            "music_meta": music_meta,
         }
         write_meta(meta)
-        emit({"ok": True, "media_kind": "article", "path": "", "article_chars": len(article_text), "slides_count": len(saved_imgs), "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "article_detail"})
+        emit({"ok": True, "media_kind": "article", "path": "", "article_chars": len(article_text), "slides_count": len(saved_imgs), "comments_count": len(top_comments), "music_meta": music_meta, "meta_path": str(out_meta) if out_meta else "", "via": "article_detail"})
         return
 
     if is_image_note:
@@ -1322,9 +1362,10 @@ async def do_download(
                 "comments": top_comments,
                 "author_sec_uid": author_sec_uid,
                 "author_avatar": author_avatar,
+                "music_meta": music_meta,
             }
             write_meta(meta)
-            emit({"ok": True, "media_kind": "image_note", "path": "", "slides_count": len(saved_imgs), "comments_count": len(top_comments), "meta_path": str(out_meta) if out_meta else "", "via": "image_slides"})
+            emit({"ok": True, "media_kind": "image_note", "path": "", "slides_count": len(saved_imgs), "comments_count": len(top_comments), "music_meta": music_meta, "meta_path": str(out_meta) if out_meta else "", "via": "image_slides"})
             return
 
     # Strictly try verified aweme_detail URLs FIRST, then catalog stream_url, and ONLY last sniffed found_urls (with anti-mascot duration check!)
@@ -1361,6 +1402,7 @@ async def do_download(
                     "author_avatar": author_avatar,
                     "actual_duration_sec": round(actual_dur, 1),
                     "expected_duration_sec": round(strict_expected_dur, 1),
+                    "music_meta": music_meta,
                 }
                 write_meta(meta)
                 emit({
@@ -1371,6 +1413,7 @@ async def do_download(
                     "actual_duration_sec": round(actual_dur, 1),
                     "expected_duration_sec": round(strict_expected_dur, 1),
                     "comments_count": len(top_comments),
+                    "music_meta": music_meta,
                     "meta_path": str(out_meta) if out_meta else "",
                     "via": "page_detail" if not is_sniffed else "page_sniff_verified",
                 })
@@ -1381,8 +1424,8 @@ async def do_download(
             reject_reasons.append(str(e)[:80])
             out_path.unlink(missing_ok=True)
 
-    if top_comments or author_sec_uid:
-        write_meta({"media_kind": "unavailable", "article_text": article_text, "image_paths": [], "comments": top_comments, "author_sec_uid": author_sec_uid, "author_avatar": author_avatar})
+    if top_comments or author_sec_uid or music_meta:
+        write_meta({"media_kind": "unavailable", "article_text": article_text, "image_paths": [], "comments": top_comments, "author_sec_uid": author_sec_uid, "author_avatar": author_avatar, "music_meta": music_meta})
     err_summary = reject_reasons[0] if reject_reasons else (page_res["error"] or "视频可能已删除、设为私密或受限流影响")
     emit({
         "ok": False,

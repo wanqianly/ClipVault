@@ -236,10 +236,12 @@ export function buildRemixAssetPack(item, persona = {}, mediaDirAbs = '') {
   };
 
   const localVideoAbs = resolveMediaAbs(item.local_video_path);
+  const localAudioAbs = resolveMediaAbs(item.music_meta?.local_audio_path);
   const firstFrameAbs = Array.isArray(item.keyframes) && item.keyframes[0] ? resolveMediaAbs(item.keyframes[0].src) : '';
   const keyframeDirAbs = firstFrameAbs ? path.dirname(firstFrameAbs) : localVideoAbs ? path.dirname(localVideoAbs) : '';
   const coverAbs = resolveMediaAbs(item.cover_url);
   const dec = item.deconstruct || buildBaselineDeconstruct(item);
+  const music = item.music_meta && typeof item.music_meta === 'object' ? item.music_meta : null;
 
   const lines = [
     `# ClipVault 3.0 复利二创素材包 · 《${item.title}》`,
@@ -277,12 +279,28 @@ export function buildRemixAssetPack(item, persona = {}, mediaDirAbs = '') {
     );
   }
 
+  if (music && (music.title || music.bpm > 0 || localAudioAbs)) {
+    const hlBeats = Array.isArray(music.highlight_beats_sec) && music.highlight_beats_sec.length > 0
+      ? music.highlight_beats_sec.slice(0, 12).map((s) => formatClock(s)).join(', ')
+      : '';
+    lines.push(
+      '## 🎵 穿透音乐与节奏卡点（ClipPro 直连参考）',
+      music.title ? `- 曲名：${music.title}${music.author ? ` — ${music.author}` : ''}${music.is_original_sound ? '（原声）' : '（BGM）'}` : '',
+      music.bpm > 0 ? `- 估算 BPM：${music.bpm}（置信度 ${Math.round((music.beat_confidence || 0) * 100)}%）` : '',
+      hlBeats ? `- 高能卡点时刻：${hlBeats}` : '',
+      localAudioAbs ? `- 本地独立音轨路径：${localAudioAbs}` : '',
+      `- 版权合规提示：${music.compliance_note || '仅供本地学习与节奏分析使用；公开或商业发布前请替换为平台正版曲库或免版权授权音频。'}`,
+      ''
+    );
+  }
+
   if (item.transcript) {
     lines.push('## 七、原片带时间码逐字稿参考', item.transcript.slice(0, 3500), '');
   }
 
   return {
     local_video_abs: localVideoAbs,
+    local_audio_abs: localAudioAbs,
     keyframe_dir_abs: keyframeDirAbs,
     cover_abs: coverAbs,
     deconstruct: dec,
@@ -613,6 +631,11 @@ export function buildAiEditingHandoff({
     pack.local_video_abs ? `- 原片参考路径：${pack.local_video_abs}` : '- 原片未缓存本地（仅使用上方脚本与节奏骨架即可成片）',
     pack.keyframe_dir_abs ? `- 关键帧目录：${pack.keyframe_dir_abs}` : '',
     pack.cover_abs ? `- 封面参考图：${pack.cover_abs}` : '',
+    pack.local_audio_abs ? `- 独立音轨文件：${pack.local_audio_abs}` : '',
+    item?.music_meta?.title
+      ? `- 穿透音乐：${item.music_meta.title}${item.music_meta.author ? ` — ${item.music_meta.author}` : ''}${item.music_meta.bpm > 0 ? `（约 ${item.music_meta.bpm} BPM）` : ''}`
+      : '',
+    item?.music_meta?.compliance_note ? `- 音乐版权提醒：${item.music_meta.compliance_note}` : '',
     '',
     ...(persona && (persona.account_name || persona.niche || persona.tone)
       ? [
@@ -636,7 +659,7 @@ export function buildAiEditingHandoff({
     ecosystem: ADU_DIRECTOR_ECOSYSTEM,
     catalog: AI_EDITING_ECOSYSTEM,
     title: item?.title || '复利二创视频',
-    asset_paths: [pack.local_video_abs, pack.keyframe_dir_abs, pack.cover_abs].filter(Boolean),
+    asset_paths: [pack.local_video_abs, pack.local_audio_abs, pack.keyframe_dir_abs, pack.cover_abs].filter(Boolean),
     setup_prompt_markdown: setupPrompt,
     prompt_markdown: lines.filter((x) => x !== null && x !== undefined).join('\n'),
   };

@@ -277,6 +277,33 @@ def action_catalog(auth_file: str, scopes_str: str, max_items: int):
     )
 
 
+def extract_xhs_music(feed_note: dict) -> dict | None:
+    if not isinstance(feed_note, dict):
+        return None
+    video = feed_note.get("video") if isinstance(feed_note.get("video"), dict) else {}
+    music = video.get("music") or feed_note.get("music") or feed_note.get("audio")
+    if not isinstance(music, dict) or not music:
+        return None
+    title = str(music.get("title") or music.get("name") or music.get("music_name") or "").strip()
+    author = str(music.get("author") or music.get("singer") or music.get("artist") or "").strip()
+    music_id = str(music.get("id") or music.get("music_id") or "").strip()
+    if not title and not music_id:
+        return None
+    is_orig = bool(music.get("is_original") or ("原声" in title))
+    return {
+        "title": title[:120],
+        "author": author[:80],
+        "album": str(music.get("album") or "")[:100],
+        "music_id": music_id[:64],
+        "platform": "xiaohongshu",
+        "source_kind": "original_sound" if is_orig else "bgm",
+        "is_original_sound": is_orig,
+        "duration_sec": 0.0,
+        "cover_url": str(music.get("cover") or music.get("cover_url") or "") if isinstance(music.get("cover") or music.get("cover_url"), str) else "",
+        "detected_via": "xiaohongshu_note_music",
+    }
+
+
 def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_meta: str, no_comments: bool):
     cookies = load_cookies(auth_file)
     try:
@@ -354,6 +381,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
     title = str(feed_note.get("title") or "")
     desc = str(feed_note.get("desc") or "")
     user = feed_note.get("user") or {}
+    music_meta = extract_xhs_music(feed_note)
     meta_out = {
         "platform": "xiaohongshu",
         "video_id": str(feed_note.get("note_id") or video_id),
@@ -363,6 +391,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
         "author_avatar": str(user.get("avatar") or ""),
         "desc": desc[:2400],
         "top_comments": comments[:10],
+        "music_meta": music_meta,
     }
 
     out_p = Path(out_path)
@@ -386,6 +415,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
                     "path": str(out_p),
                     "size_bytes": out_p.stat().st_size,
                     "actual_duration_sec": actual_dur,
+                    "music_meta": music_meta,
                     "media_kind": "video",
                 }
             )
@@ -421,6 +451,7 @@ def action_download(auth_file: str, video_id: str, url: str, out_path: str, out_
             "media_kind": "image_note",
             "image_slides": slide_paths,
             "slide_count": len(slide_paths),
+            "music_meta": music_meta,
             "desc": desc[:1000],
         }
     )

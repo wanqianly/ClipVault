@@ -18,7 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { ReaderProfile, VideoItem } from '@/lib/api';
+import type { MusicMeta, ReaderProfile, VideoItem } from '@/lib/api';
 import {
   cn,
   copyToClipboard,
@@ -35,8 +35,9 @@ import {
 import { Button } from './ui/button';
 import { CardEditDeck, type CardEditFormState, type EditSectionId } from './CardEditDeck';
 import { ReadingDeepInsightsPanel } from './ReadingDeepInsightsPanel';
+import { ReadingMusicPanel } from './ReadingMusicPanel';
 
-type StudioTabId = 'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript';
+type StudioTabId = 'deconstruct' | 'highlights' | 'explainer' | 'comments' | 'transcript' | 'music';
 
 interface ReadingCompanionDeckProps {
   item: VideoItem;
@@ -95,6 +96,13 @@ interface ReadingCompanionDeckProps {
   onRequestDelete: () => void;
   readerProfile?: ReaderProfile | null;
   onOpenPersonalization?: () => void;
+  hasLocalVideo?: boolean;
+  extractingMusic?: boolean;
+  releasingMusic?: boolean;
+  onExtractMusic?: () => void;
+  onReleaseMusic?: () => void;
+  onSaveMusicMeta?: (patch: Partial<MusicMeta>) => Promise<void>;
+  onPauseVideo?: () => void;
 }
 
 export function ReadingCompanionDeck({
@@ -154,6 +162,13 @@ export function ReadingCompanionDeck({
   onRequestDelete,
   readerProfile,
   onOpenPersonalization,
+  hasLocalVideo = false,
+  extractingMusic = false,
+  releasingMusic = false,
+  onExtractMusic,
+  onReleaseMusic,
+  onSaveMusicMeta,
+  onPauseVideo,
 }: ReadingCompanionDeckProps) {
   return (
     <motion.aside
@@ -304,8 +319,8 @@ export function ReadingCompanionDeck({
               aria-label="伴读知识分栏"
               onKeyDown={(e) => {
                 const order: StudioTabId[] = isBenchmark
-                  ? ['deconstruct', 'highlights', 'explainer', 'comments', 'transcript']
-                  : ['highlights', 'explainer', 'comments', 'transcript'];
+                  ? ['deconstruct', 'highlights', 'explainer', 'comments', 'transcript', 'music']
+                  : ['highlights', 'explainer', 'comments', 'transcript', 'music'];
                 const idx = order.indexOf(activeTab);
                 if (e.key === 'ArrowRight') {
                   e.preventDefault();
@@ -329,15 +344,21 @@ export function ReadingCompanionDeck({
               }}
               className={cn(
                 'grid p-0.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-inset)]',
-                isBenchmark ? 'grid-cols-5' : 'grid-cols-4'
+                isBenchmark ? 'grid-cols-6' : 'grid-cols-5'
               )}
             >
               {[
-                ...(isBenchmark ? [{ id: 'deconstruct', label: '✦ 拆解', count: 0 }] : []),
-                { id: 'highlights', label: '重点讲解', count: parsedChapters.length },
-                { id: 'explainer', label: '深度精读', count: 0 },
-                { id: 'comments', label: '评论热评', count: commentsCount },
-                { id: 'transcript', label: '同步逐字稿', count: 0 },
+                ...(isBenchmark ? [{ id: 'deconstruct', label: '✦ 拆解', count: 0, badge: '' }] : []),
+                { id: 'highlights', label: isBenchmark ? '重点' : '重点讲解', count: parsedChapters.length, badge: '' },
+                { id: 'explainer', label: isBenchmark ? '精读' : '深度精读', count: 0, badge: '' },
+                { id: 'comments', label: isBenchmark ? '热评' : '评论热评', count: commentsCount, badge: '' },
+                { id: 'transcript', label: '逐字稿', count: 0, badge: '' },
+                {
+                  id: 'music',
+                  label: isBenchmark ? '音乐' : '音乐节拍',
+                  count: 0,
+                  badge: item.music_meta?.bpm && item.music_meta.bpm > 0 ? String(item.music_meta.bpm) : '',
+                },
               ].map((tb) => {
                 const active = activeTab === tb.id;
                 return (
@@ -369,6 +390,11 @@ export function ReadingCompanionDeck({
                     {tb.label}
                     {tb.count > 0 && (
                       <span className="ml-1 font-mono-num text-[10.5px] opacity-70">{tb.count}</span>
+                    )}
+                    {tb.badge && (
+                      <span className="ml-1 font-mono-num text-[10px] font-bold text-amber-600 dark:text-amber-300">
+                        {tb.badge}
+                      </span>
                     )}
                   </button>
                 );
@@ -875,6 +901,22 @@ export function ReadingCompanionDeck({
                   </div>
                 )}
               </>
+            )}
+
+            {activeTab === 'music' && (
+              <ReadingMusicPanel
+                item={item}
+                hasLocalVideo={hasLocalVideo}
+                extracting={extractingMusic}
+                releasing={releasingMusic}
+                onExtractMusic={() => onExtractMusic?.()}
+                onReleaseMusic={() => onReleaseMusic?.()}
+                onSaveMusicMeta={async (patch) => {
+                  if (onSaveMusicMeta) await onSaveMusicMeta(patch);
+                }}
+                onPauseVideo={onPauseVideo}
+                onSeekVideoSeconds={onSeekToSeconds}
+              />
             )}
           </div>
 
