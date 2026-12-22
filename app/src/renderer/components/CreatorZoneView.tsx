@@ -39,6 +39,7 @@ import type { CinemaParticleTrigger } from './CinemaParticleField';
 import {
   captureRectBitmap,
   computeAppleZoomDelta,
+  computeSolidExpandMotion,
   findMotionTarget,
   getLastPointerOrigin,
   isElementInViewport,
@@ -1223,44 +1224,62 @@ export function CreatorZoneView({
     }
     if (studioFx.smoothStyle === 'classic') {
       return {
-        hidden: { opacity: 0, scale: 0.985 },
-        visible: { opacity: 1, scale: 1, transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] } },
-        exit: { opacity: 0, scale: 0.99, transition: { duration: 0.18, ease: 'easeOut' } },
+        hidden: { opacity: 0.88, scale: 0.985, clipPath: 'inset(1% 1% 1% 1% round 14px)' },
+        visible: {
+          opacity: 1,
+          scale: 1,
+          clipPath: 'inset(0px 0px 0px 0px round 0px)',
+          transition: {
+            type: 'spring',
+            stiffness: 380,
+            damping: 32,
+            mass: 0.85,
+            clipPath: { duration: 0.3, ease: [0.22, 1, 0.36, 1] },
+          },
+        },
+        exit: {
+          opacity: 0,
+          scale: 0.99,
+          clipPath: 'inset(1% 1% 1% 1% round 14px)',
+          transition: { duration: 0.2, ease: 'easeOut' },
+        },
       };
     }
     return {
       hidden: () => {
         const { origin } = resolveLiveMotionOrigin('creator-zone', 'creator-zone');
-        const d = computeAppleZoomDelta(null, origin, 'zone');
-        return { opacity: 0.14, x: d.dx, y: d.dy, scale: d.scale, borderRadius: 24 };
+        const m = computeSolidExpandMotion(null, origin, 'zone');
+        void computeAppleZoomDelta;
+        return { opacity: m.opacityFrom, x: m.dx, y: m.dy, scale: m.scale, clipPath: m.clipFrom };
       },
       visible: {
         opacity: 1,
         x: 0,
         y: 0,
         scale: 1,
-        borderRadius: 0,
+        clipPath: 'inset(0px 0px 0px 0px round 0px)',
         transition: {
           type: 'spring',
-          stiffness: 330,
-          damping: 28,
-          mass: 0.82,
-          opacity: { duration: 0.14, ease: 'easeOut' },
+          stiffness: 390,
+          damping: 32,
+          mass: 0.86,
+          clipPath: { duration: 0.34, ease: [0.22, 1, 0.36, 1] },
+          opacity: { duration: 0.12, ease: 'easeOut' },
         },
       },
       exit: () => {
         const { origin } = resolveLiveMotionOrigin('creator-zone', 'creator-zone');
-        const d = computeAppleZoomDelta(null, origin, 'zone');
+        const m = computeSolidExpandMotion(null, origin, 'zone');
         return {
-          opacity: 0,
-          x: d.dx,
-          y: d.dy,
-          scale: d.scale,
-          borderRadius: 24,
+          opacity: 0.04,
+          x: m.dx,
+          y: m.dy,
+          scale: m.scale,
+          clipPath: m.clipFrom,
           transition: {
             duration: 0.24,
             ease: [0.32, 0.72, 0, 1],
-            opacity: { duration: 0.2, ease: [0.4, 0, 1, 1] },
+            opacity: { duration: 0.22, ease: [0.55, 0, 1, 1] },
           },
         };
       },

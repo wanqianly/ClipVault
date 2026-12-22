@@ -4,6 +4,7 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
   DownloadCloud,
   Film,
   Grid2x2,
@@ -183,6 +184,23 @@ export function ReadingVideoStage({
   onReextractKeyframes,
   onRemoveKeyframe,
 }: ReadingVideoStageProps) {
+  const isPortraitStudio = portraitAdapted && !distillMode && !isImageNoteItem(item);
+  const hasFilmstripPanel = keyframes.length > 0 || Boolean(sheetUrl) || Boolean(localVideoSrc);
+
+  const handleCopyAgentCapturePrompt = React.useCallback(async () => {
+    const ts = formatClock(effectiveTimeSec);
+    const prompt = `请帮我为 ClipVault 视频 id=${item.id}《${item.title}》在时间点 ${ts} 附近定点抽取关键帧，并附上简洁准确的画面说明（调用 POST /api/items/${item.id}/keyframes/capture 或重新分析该片段）。`;
+    const ok = await copyToClipboard(prompt);
+    if (ok) toast.success(`已复制定点抽帧指令（${ts}），发给 Agent 即可`);
+  }, [effectiveTimeSec, item.id, item.title]);
+
+  const handleCyclePlaybackRate = React.useCallback(() => {
+    if (!rates.length) return;
+    const idx = rates.indexOf(playbackRate);
+    const nextRate = rates[(idx + 1) % rates.length];
+    onApplyRate(nextRate);
+  }, [rates, playbackRate, onApplyRate]);
+
   return (
     <motion.section
       data-tour="cinema-stage"
@@ -218,7 +236,9 @@ export function ReadingVideoStage({
                 ? 'border-[var(--cv-border-strong)] shadow-[0_22px_50px_-14px_rgba(0,0,0,0.34)]'
                 : 'border-[var(--cv-border)] shadow-md hover:border-[var(--cv-accent)]/60'
             )
-          : 'p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller'
+          : isPortraitStudio
+            ? 'p-3 pb-2.5 gap-2 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller'
+            : 'p-4 pb-3 gap-3 border-b lg:border-b-0 lg:border-r border-[var(--cv-border)] bg-[var(--cv-inset)]/65 overflow-y-auto lg:overflow-hidden cv-scroller'
       )}
     >
       {/* Precision 52px Stack Handle Bar on Top of Video Panel (Visible in Distill Mode) */}
@@ -296,12 +316,18 @@ export function ReadingVideoStage({
             : 'contents'
         )}
       >
-        {/* TOP-LEFT HERO VIDEO / KEYFRAME SLIDESHOW STAGE */}
+        {/* TOP-LEFT HERO VIDEO / KEYFRAME SLIDESHOW STAGE (+ RIGHT VERTICAL FILMSTRIP IN PORTRAIT STUDIO) */}
+        <div className={isPortraitStudio ? 'flex-1 min-h-0 flex items-stretch gap-2' : 'contents'}>
         <div
           data-snap="video-stage"
           className={cn(
             'relative flex-1 rounded-[16px] overflow-hidden border border-[var(--cv-border-strong)] bg-[#080B13] flex items-center justify-center shadow-lg group',
-            distillMode ? 'min-h-[210px]' : 'min-h-[260px] lg:min-h-[340px]'
+            !isBasicFx && !distillMode && 'cv-unfold-left',
+            distillMode
+              ? 'min-h-[210px]'
+              : isPortraitStudio
+                ? 'min-w-0 h-full min-h-[380px]'
+                : 'min-h-[260px] lg:min-h-[340px]'
           )}
         >
           {ambientBackdropSrc && !isBasicFx && (
@@ -394,10 +420,12 @@ export function ReadingVideoStage({
               />
               <div className="absolute top-3 inset-x-3 z-30 flex items-center justify-between gap-2 pointer-events-none">
                 <div className="flex items-center gap-1.5 pointer-events-auto">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md">
-                    <Film className="w-3 h-3 text-emerald-300" />
-                    <span>{portraitAdapted ? '竖屏双栏适配' : '本地视觉无损缓存 · 秒播秒跳'}</span>
-                  </span>
+                  {!isPortraitStudio && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md whitespace-nowrap shrink-0">
+                      <Film className="w-3 h-3 text-emerald-300" />
+                      <span>本地视觉无损缓存 · 秒播秒跳</span>
+                    </span>
+                  )}
                   {isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
                     <button
                       type="button"
@@ -408,18 +436,18 @@ export function ReadingVideoStage({
                       }}
                       title="切换双栏竖屏视频自适应宽度（默认关闭，状态持久记忆）"
                       className={cn(
-                        'inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-semibold border backdrop-blur-md cursor-pointer transition-colors',
+                        'inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-semibold border backdrop-blur-md cursor-pointer transition-colors whitespace-nowrap shrink-0',
                         portraitAdaptEnabled
                           ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] border-white/30'
                           : 'bg-black/58 text-white/88 border-white/20 hover:bg-black/78'
                       )}
                     >
-                      <Smartphone className="w-3 h-3" />
+                      <Smartphone className="w-3 h-3 shrink-0" />
                       <span>{portraitAdaptEnabled ? '竖屏适配：开' : '竖屏适配：关'}</span>
                     </button>
                   )}
                 </div>
-                {currentChapter && (
+                {!isPortraitStudio && currentChapter && (
                   <span className="max-w-[46%] truncate px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[var(--cv-accent)]/90 text-white shadow-sm backdrop-blur-md">
                     {currentChapter.tc ? `${currentChapter.tc} · ` : ''}
                     {currentChapter.text}
@@ -479,31 +507,52 @@ export function ReadingVideoStage({
               )}
 
               <div className="absolute top-3 inset-x-3 z-20 flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/62 text-white/92 border border-white/15 backdrop-blur-md">
-                  <ImageIcon className="w-3 h-3 text-sky-300" />
-                  <span>
-                    {isNoteOrArticle
-                      ? `高清图文轮播 · ${slideIdx + 1}/${Math.max(1, keyframes.length)}`
-                      : keyframes.length > 0
-                        ? `关键帧放映 · ${slideIdx + 1}/${keyframes.length}${currentSlide?.timestamp ? ` (${currentSlide.timestamp})` : ''}`
-                        : '封面预览模式'}
+                {!isPortraitStudio ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/62 text-white/92 border border-white/15 backdrop-blur-md whitespace-nowrap shrink-0">
+                    <ImageIcon className="w-3 h-3 text-sky-300" />
+                    <span>
+                      {isNoteOrArticle
+                        ? `高清图文轮播 · ${slideIdx + 1}/${Math.max(1, keyframes.length)}`
+                        : keyframes.length > 0
+                          ? `关键帧放映 · ${slideIdx + 1}/${keyframes.length}${currentSlide?.timestamp ? ` (${currentSlide.timestamp})` : ''}`
+                          : '封面预览模式'}
+                    </span>
                   </span>
-                </span>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    {isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
+                      <button
+                        type="button"
+                        data-portrait-adapt-toggle="true"
+                        onClick={onTogglePortraitAdapt}
+                        className={cn(
+                          'inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[10.5px] font-semibold border backdrop-blur-md cursor-pointer transition-colors whitespace-nowrap shrink-0',
+                          portraitAdaptEnabled
+                            ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] border-white/30'
+                            : 'bg-black/58 text-white/90 border-white/20 hover:bg-black/78'
+                        )}
+                      >
+                        <Smartphone className="w-3 h-3 shrink-0" />
+                        <span>{portraitAdaptEnabled ? '竖屏适配：开' : '竖屏适配：关'}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex items-center gap-1.5">
-                  {isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
+                  {!isPortraitStudio && isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
                     <button
                       type="button"
                       data-portrait-adapt-toggle="true"
                       onClick={onTogglePortraitAdapt}
                       className={cn(
-                        'inline-flex items-center gap-1 h-8 px-2.5 rounded-full text-[11px] font-semibold border backdrop-blur-md cursor-pointer transition-colors',
+                        'inline-flex items-center gap-1 h-8 px-2.5 rounded-full text-[11px] font-semibold border backdrop-blur-md cursor-pointer transition-colors whitespace-nowrap shrink-0',
                         portraitAdaptEnabled
                           ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] border-white/30'
                           : 'bg-black/58 text-white/90 border-white/20 hover:bg-black/78'
                       )}
                     >
-                      <Smartphone className="w-3 h-3" />
+                      <Smartphone className="w-3 h-3 shrink-0" />
                       <span>{portraitAdaptEnabled ? '竖屏适配：开' : '竖屏适配：关'}</span>
                     </button>
                   )}
@@ -567,10 +616,173 @@ export function ReadingVideoStage({
           )}
         </div>
 
+        {isPortraitStudio && hasFilmstripPanel && (
+          <aside
+            data-snap="filmstrip"
+            data-portrait-filmstrip="true"
+            className={cn(
+              'w-[86px] sm:w-[92px] shrink-0 flex flex-col min-h-0 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-surface)]/90 p-1.5 gap-1.5',
+              !isBasicFx && 'cv-unfold-right'
+            )}
+          >
+            <div className="shrink-0 space-y-1">
+              <div className="text-[10.5px] font-semibold text-[var(--cv-ink-muted)] flex items-center justify-between px-0.5">
+                <span>胶片</span>
+                <span className="font-mono-num">{keyframes.length}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {localVideoSrc && onCaptureKeyframe && (
+                  <button
+                    type="button"
+                    disabled={capturingFrame}
+                    onClick={onCaptureKeyframe}
+                    title="从当前播放时间点直接截取一张高清关键帧"
+                    aria-label="截当前帧"
+                    className="h-6 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[var(--cv-ink-2)] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                  >
+                    {capturingFrame ? <Loader2 className="w-3 h-3 animate-spin" /> : <Camera className="w-3 h-3" />}
+                  </button>
+                )}
+                {localVideoSrc && onReextractKeyframes && (
+                  <button
+                    type="button"
+                    disabled={reextractingFrames}
+                    onClick={onReextractKeyframes}
+                    title="使用 v3.6 七信号智能引擎重新抽取关键帧"
+                    aria-label="智能重抽关键帧"
+                    className="h-6 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[var(--cv-ink-2)] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                  >
+                    {reextractingFrames ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  </button>
+                )}
+                {localVideoSrc && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAgentCapturePrompt()}
+                    title="复制当前时间点指令发给 Agent 定点抽帧"
+                    aria-label="让 Agent 定点抽帧"
+                    className="h-6 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[var(--cv-ink-2)] flex items-center justify-center cursor-pointer"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                  </button>
+                )}
+                {sheetUrl && keyframes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onToggleSheetMode}
+                    title={showSheetMode ? '切回胶片带' : '查看完整宫格图'}
+                    aria-label={showSheetMode ? '切回胶片带' : '查看完整宫格图'}
+                    className={cn(
+                      'h-6 rounded-[6px] border flex items-center justify-center cursor-pointer',
+                      showSheetMode
+                        ? 'border-[var(--cv-accent)] bg-[var(--cv-accent-soft)] text-[var(--cv-accent)]'
+                        : 'border-[var(--cv-border)] bg-[var(--cv-surface-elevated)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] text-[var(--cv-ink-2)]'
+                    )}
+                  >
+                    <Grid2x2 className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showSheetMode && sheetUrl ? (
+              <button
+                type="button"
+                onClick={() => onSetLightboxFrame({ timestamp: '全片宫格', src: item.contact_sheet_path, caption: item.title })}
+                title="点击放大查看全片宫格图"
+                className="flex-1 min-h-[120px] w-full rounded-[9px] overflow-hidden border border-[var(--cv-border)] bg-[var(--cv-inset)] cursor-zoom-in"
+              >
+                <img src={sheetUrl} alt="全片关键帧宫格图" className="w-full h-full object-cover" />
+              </button>
+            ) : (
+              <div className="flex-1 min-h-0 overflow-y-auto cv-scroller flex flex-col gap-1.5 pr-0.5">
+                {keyframes.map((kf, idx) => {
+                  const active = idx === activeFrameIdx;
+                  const isCover = Boolean(kf.src && item.cover_url === kf.src);
+                  const src = safeMediaSrc(kf.src);
+                  return (
+                    <div
+                      key={`${kf.timestamp}-${idx}`}
+                      className={cn('group/kf relative shrink-0 w-full', !isBasicFx && idx < 8 && 'cv-unfold-tile')}
+                      style={!isBasicFx && idx < 8 ? ({ '--cv-stagger': idx } as React.CSSProperties) : undefined}
+                    >
+                      <button
+                        ref={(el) => {
+                          frameRefs.current[idx] = el;
+                        }}
+                        type="button"
+                        onClick={() => {
+                          onSetSlideIdx(idx);
+                          if (localVideoSrc && kf.timestamp) {
+                            onSeekToSeconds(parseTimecodeToSeconds(kf.timestamp), true);
+                          }
+                        }}
+                        onDoubleClick={() => onSetLightboxFrame(kf)}
+                        title={kf.caption ? `${kf.timestamp} ${kf.caption}（双击放大）` : `${kf.timestamp}（双击放大）`}
+                        className={cn(
+                          'block w-full rounded-[9px] overflow-hidden border bg-[var(--cv-surface)] text-left cursor-pointer transition-all',
+                          active
+                            ? 'border-[var(--cv-accent)] ring-2 ring-[var(--cv-accent)]/35'
+                            : 'border-[var(--cv-border)] hover:border-[var(--cv-border-strong)] opacity-85 hover:opacity-100'
+                        )}
+                      >
+                        <div className="relative aspect-[9/14] bg-[var(--cv-inset)]">
+                          {src && <img src={src} alt={kf.caption || ''} className="w-full h-full object-cover" />}
+                          <span className="font-mono-num absolute bottom-1 right-1 px-1 py-0.2 rounded bg-black/72 text-white text-[9px] font-semibold">
+                            {kf.timestamp || `#${idx + 1}`}
+                          </span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSetCoverFrame(kf);
+                        }}
+                        title={isCover ? '当前卡片封面' : '设为卡片封面'}
+                        className={cn(
+                          'absolute top-1 left-1 px-1 py-0.5 rounded text-[9px] font-semibold backdrop-blur-md cursor-pointer transition-opacity',
+                          isCover
+                            ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] opacity-100'
+                            : 'bg-black/68 text-white/92 opacity-0 group-hover/kf:opacity-100 focus-visible:opacity-100 hover:bg-[var(--cv-accent)]'
+                        )}
+                      >
+                        {isCover ? '封面' : '设封面'}
+                      </button>
+                      {onRemoveKeyframe && keyframes.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveKeyframe(kf);
+                          }}
+                          title="移除这张关键帧"
+                          aria-label="移除关键帧"
+                          className="absolute top-1 right-1 w-4 h-4 rounded-full bg-black/70 hover:bg-rose-600 text-white flex items-center justify-center opacity-0 group-hover/kf:opacity-100 focus-visible:opacity-100 cursor-pointer transition-opacity"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </aside>
+        )}
+        </div>
+
         {/* PRECISION OPTICAL WAVEFORM PROGRESS RULER */}
         {!isImageNoteItem(item) && (
-          <div className="space-y-2 shrink-0">
+          <div
+            className={cn(
+              isPortraitStudio ? 'space-y-1.5 shrink-0' : 'space-y-2 shrink-0',
+              !isBasicFx && !distillMode && 'cv-unfold-block'
+            )}
+            style={!isBasicFx && !distillMode ? ({ '--cv-stagger': 1 } as React.CSSProperties) : undefined}
+          >
             <CinemaTimelineRuler
+              compact={isPortraitStudio}
               totalDurationSec={totalDurationSec}
               effectiveTimeSec={effectiveTimeSec}
               bufferedPct={bufferedPct}
@@ -614,6 +826,102 @@ export function ReadingVideoStage({
               </div>
             )}
 
+            {isPortraitStudio ? (
+              <div className="flex items-center justify-between gap-1.5 flex-nowrap text-[11.5px]">
+                <div className="flex items-center gap-1 min-w-0 shrink-0">
+                  {localVideoSrc ? (
+                    <Button size="sm" variant="primary" onClick={onTogglePlay} className="h-7 px-2.5 shrink-0">
+                      {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                      <span>{isPlaying ? '暂停' : '播放'}</span>
+                    </Button>
+                  ) : !isNoteOrArticle ? (
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      disabled={cachingVideo || !item.url}
+                      onClick={onCacheVideoNow}
+                      className="h-7 px-2 shrink-0"
+                    >
+                      {cachingVideo ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <DownloadCloud className="w-3.5 h-3.5" />}
+                      <span>{cachingVideo ? '压制中...' : '缓存'}</span>
+                    </Button>
+                  ) : null}
+
+                  {timelineMarkers.length > 0 && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        onClick={() => onStepMarker(-1)}
+                        title="跳到上一个重点节点"
+                        aria-label="上一重点"
+                        className="h-7 w-7 px-0 shrink-0"
+                      >
+                        <SkipBack className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        onClick={() => onStepMarker(1)}
+                        title="跳到下一个重点节点"
+                        aria-label="下一重点"
+                        className="h-7 w-7 px-0 shrink-0"
+                      >
+                        <SkipForward className="w-3.5 h-3.5" />
+                      </Button>
+                    </>
+                  )}
+
+                  <span className="font-mono-num text-[11px] text-[var(--cv-ink-2)] pl-1 whitespace-nowrap shrink-0">
+                    {formatClock(effectiveTimeSec)} / {formatClock(totalDurationSec)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {localVideoSrc && (
+                    <>
+                      <div className="group/vol inline-flex items-center gap-1 h-7 px-1.5 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)] shrink-0">
+                        <button
+                          type="button"
+                          onClick={onToggleMute}
+                          title={muted ? '取消静音 (M)' : '静音 (M)'}
+                          className="w-4.5 h-4.5 flex items-center justify-center text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] cursor-pointer"
+                        >
+                          {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={muted ? 0 : volume}
+                          aria-label="音量调节"
+                          onChange={(e) => onApplyVolume(Number(e.target.value))}
+                          className="w-10 h-1 accent-[var(--cv-accent)] cursor-pointer"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        data-portrait-rate-cycle="true"
+                        onClick={handleCyclePlaybackRate}
+                        title="点击切换倍速 (1x/1.25x/1.5x/2x)"
+                        className="h-7 px-2 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)] hover:border-[var(--cv-accent)] hover:text-[var(--cv-accent)] font-mono-num text-[11px] font-semibold text-[var(--cv-ink)] cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        {playbackRate}x
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => videoRef.current?.requestFullscreen?.().catch(() => {})}
+                        title="全屏观看 (F)"
+                        className="h-7 w-7 rounded-[7px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-center text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)] cursor-pointer shrink-0"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
               <div className="flex items-center gap-1.5">
                 {localVideoSrc ? (
@@ -716,11 +1024,30 @@ export function ReadingVideoStage({
                 )}
               </div>
             </div>
+            )}
           </div>
         )}
 
         {/* LIVE "CURRENTLY EXPLAINING" SPOTLIGHT BAR */}
         {(currentChapter || currentLyric) && (
+          isPortraitStudio ? (
+            <div
+              data-snap="spotlight"
+              title={`${currentChapter?.tc || currentLyric?.tc ? `${currentChapter?.tc || currentLyric?.tc} ` : ''}${currentChapter?.text || ''}${currentLyric?.text ? ` — “${currentLyric.text}”` : ''}`}
+              className="shrink-0 h-7 px-2.5 rounded-[9px] border bg-[var(--cv-surface)] flex items-center gap-1.5 text-[11px] min-w-0"
+              style={{ borderColor: 'color-mix(in oklab, var(--cv-accent) 36%, var(--cv-border))' }}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--cv-accent)] shrink-0" />
+              {(currentChapter?.tc || currentLyric?.tc) && (
+                <span className="font-mono-num px-1 py-0.2 rounded bg-[var(--cv-inset)] border border-[var(--cv-border)] text-[10px] font-semibold text-[var(--cv-ink)] shrink-0">
+                  {currentChapter?.tc || currentLyric?.tc}
+                </span>
+              )}
+              <span className="truncate text-[var(--cv-ink-2)] min-w-0">
+                {currentChapter ? currentChapter.text : `“${currentLyric?.text}”`}
+              </span>
+            </div>
+          ) : (
           <div
             data-snap="spotlight"
             className="shrink-0 rounded-[12px] border px-3.5 py-2.5 bg-[var(--cv-surface)] space-y-1"
@@ -748,10 +1075,11 @@ export function ReadingVideoStage({
               </p>
             )}
           </div>
+          )
         )}
 
         {/* SYNCED HORIZONTAL KEYFRAME FILMSTRIP */}
-        {(keyframes.length > 0 || sheetUrl || localVideoSrc) && (
+        {!isPortraitStudio && hasFilmstripPanel && (
           <div data-snap="filmstrip" className="shrink-0 space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--cv-ink-muted)]">
               <span className="font-semibold">关键帧同步胶片带（点击秒跳画面）</span>
@@ -897,18 +1225,23 @@ export function ReadingVideoStage({
         )}
 
         {/* SINGLE-LINE CONDENSED META BAR */}
-        <div className="shrink-0 pt-2 border-t border-[var(--cv-border)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--cv-ink-muted)] tabular-nums">
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div
+          className={cn(
+            'shrink-0 border-t border-[var(--cv-border)] flex items-center justify-between gap-2 text-[var(--cv-ink-muted)] tabular-nums',
+            isPortraitStudio ? 'pt-1.5 text-[11px] overflow-hidden' : 'pt-2 flex-wrap text-[11.5px]'
+          )}
+        >
+          <div className={cn('flex items-center gap-1.5', isPortraitStudio ? 'min-w-0 flex-nowrap' : 'flex-wrap')}>
             <span
-              className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+              className="px-2 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0"
               style={{ backgroundColor: 'var(--pigment)', color: 'var(--pigment-ink)' }}
             >
               {item.category}
             </span>
-            <span className="px-2 py-0.5 rounded-full border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)]">
+            <span className="px-2 py-0.5 rounded-full border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[var(--cv-ink-2)] whitespace-nowrap shrink-0">
               {formatContentType(item.content_type)}
             </span>
-            <span className="inline-flex items-center gap-0.5 px-1.5">
+            <span className="inline-flex items-center gap-0.5 px-1 shrink-0">
               {[1, 2, 3, 4, 5].map((n) => (
                 <button
                   key={n}
@@ -926,11 +1259,11 @@ export function ReadingVideoStage({
                 </button>
               ))}
             </span>
-            {item.tags.slice(0, 4).map((t) => (
+            {!isPortraitStudio && item.tags.slice(0, 4).map((t) => (
               <span key={t} className="text-[11px]">#{t}</span>
             ))}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
             <select
               aria-label="切换阅览状态"
               value={item.status}
@@ -954,7 +1287,7 @@ export function ReadingVideoStage({
               </span>
             )}
             <span>收藏 {item.collected_at}</span>
-            {item.published_at && <span>· 原发 {item.published_at}</span>}
+            {!isPortraitStudio && item.published_at && <span>· 原发 {item.published_at}</span>}
           </div>
         </div>
       </div>

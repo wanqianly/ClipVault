@@ -358,18 +358,34 @@ void main() {
     ) * (1.4 + 4.8 * a_rand.z) * pow(flowT, 1.45);
     posPx += totalDisp * driftMag + microScatter;
   } else if (isOpen > 0.5) {
-    // OPEN: Surge out from mouse click point (originPx) in multi-directional spiral ribbons & settle home!
+    // OPEN: Surge out from mouse click point (originPx) in multi-directional spiral ribbons
+    // + outer-region border-convergence crystallization so empty areas materialize solidly!
     vec2 originPx = u_rect.xy + u_originNorm * u_rect.zw;
     float flight = 1.0 - localT;
-    float rem = pow(localT, 1.35);
+    float rem = pow(localT, 1.28);
     float arcEnv = sin(clamp(flight, 0.0, 1.0) * 3.1415926);
     float ang0 = a_rand.w * 6.283185;
-    vec2 burstRing = vec2(cos(ang0), sin(ang0)) * (14.0 + 40.0 * a_rand.y) * arcEnv;
+    vec2 burstRing = vec2(cos(ang0), sin(ang0)) * (12.0 + 36.0 * a_rand.y) * arcEnv;
     vec2 rel = homePx - originPx;
-    float swirlAngle = styleSpin * rem * (0.95 + 0.75 * a_rand.y);
-    vec2 swirledHome = originPx + rot2(rel * (1.0 - rem * 0.92), swirlAngle);
-    vec2 curl = fastCurl(aspectUV * 1.15, u_seed) * scaleRef * 0.13 * arcEnv;
-    posPx = swirledHome + burstRing * (0.35 + 0.65 * rem) + curl;
+    float distRel = length(rel);
+    float swirlAngle = styleSpin * rem * (0.85 + 0.65 * a_rand.y);
+    vec2 swirledHome = originPx + rot2(rel * (1.0 - rem * 0.90), swirlAngle);
+
+    // Outer pixels blend smoothly from nearest panel edge inward to meet the radial click wavefront
+    float edgeW = smoothstep(scaleRef * 0.36, scaleRef * 0.85, distRel) * step(0.42, a_rand.x);
+    vec2 edgeAnchor = vec2(
+      a_uv.x < 0.5 ? u_rect.x : u_rect.x + u_rect.z,
+      a_uv.y < 0.5 ? u_rect.y : u_rect.y + u_rect.w
+    );
+    vec2 distToEdge = vec2(min(a_uv.x, 1.0 - a_uv.x), min(a_uv.y, 1.0 - a_uv.y));
+    if (distToEdge.x < distToEdge.y) {
+      edgeAnchor.y = homePx.y;
+    } else {
+      edgeAnchor.x = homePx.x;
+    }
+    vec2 borderCrystallize = mix(homePx, edgeAnchor, rem * 0.72);
+    vec2 curl = fastCurl(aspectUV * 1.15, u_seed) * scaleRef * 0.11 * arcEnv;
+    posPx = mix(swirledHome, borderCrystallize, edgeW * 0.62) + burstRing * (0.32 + 0.58 * rem) + curl;
   } else if (isConverge > 0.5) {
     // RETURN / TRASH / FLOW: Peel gracefully -> swirl along curved arc -> pinch cleanly into target center!
     vec2 targetPx = u_rect.xy + u_targetNorm * u_rect.zw;
@@ -1005,6 +1021,22 @@ function paintDomAccurateSnapshot(
     ctx.fillStyle = inset;
     drawRoundedRectPath(ctx, fs.x, fs.y, fs.w, fs.h, 7);
     ctx.fill();
+    if (fs.h > fs.w * 1.4) {
+      // Portrait vertical filmstrip: render stacked vertical thumbnail blocks
+      const pad = 4;
+      const tileW = Math.max(8, fs.w - pad * 2);
+      const tileH = Math.round(tileW * 1.4);
+      const count = Math.min(5, Math.max(1, Math.floor((fs.h - 20) / (tileH + 4))));
+      for (let i = 0; i < count; i++) {
+        const ty = fs.y + 18 + i * (tileH + 4);
+        if (ty + tileH > fs.y + fs.h - 2) break;
+        drawRoundedRectPath(ctx, fs.x + pad, ty, tileW, tileH, 4);
+        ctx.fillStyle = i === 0 ? accent : surfaceBase;
+        ctx.globalAlpha = i === 0 ? 0.55 : 0.72;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
   }
   if (measured?.hookCard) {
     const hc = measured.hookCard;
@@ -1296,11 +1328,11 @@ function applyRevealMask(
   const maxR = Math.hypot(Math.max(oxPx, rect.width - oxPx), Math.max(oyPx, rect.height - oyPx)) + 24;
   const raw = Math.min(1, (progress - 0.04) / 0.84);
   const ease = 1 - Math.pow(1 - raw, 2.2);
-  const outerR = ease * (maxR + 68);
-  const feather = Math.max(54, maxR * 0.18);
+  const outerR = ease * (maxR + 48);
+  const feather = Math.max(28, Math.min(64, maxR * 0.11));
   const innerR = Math.max(0, outerR - feather);
 
-  el.style.opacity = String(Math.min(1, (progress - 0.03) / 0.1));
+  el.style.opacity = String(Math.min(1, (progress - 0.02) / 0.08));
   if (innerR >= maxR) {
     el.style.maskImage = 'none';
     el.style.webkitMaskImage = 'none';

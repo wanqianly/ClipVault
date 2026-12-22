@@ -1,9 +1,9 @@
 export const CLIPVAULT_BUILD_META = {
-  version: '3.6.1',
-  gitUpdates: 17,
-  gitReleases: 16,
-  localIterations: 27,
-  updatedDate: '2026-12-21',
+  version: '3.6.2',
+  gitUpdates: 18,
+  gitReleases: 17,
+  localIterations: 28,
+  updatedDate: '2026-12-22',
 } as const;
 
 export function formatVersionIterationLabel(): string {

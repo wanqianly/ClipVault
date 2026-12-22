@@ -28,6 +28,7 @@ interface CinemaTimelineRulerProps {
   parsedChapters: ParsedChapterLite[];
   keyframes: KeyframeItem[];
   onSeekTo: (secs: number, autoPlay: boolean) => void;
+  compact?: boolean;
 }
 
 const TICK_COUNT = 92;
@@ -50,6 +51,7 @@ export const CinemaTimelineRuler = React.memo(function CinemaTimelineRuler({
   parsedChapters,
   keyframes,
   onSeekTo,
+  compact = false,
 }: CinemaTimelineRulerProps) {
   const trackRef = React.useRef<HTMLDivElement | null>(null);
   const trackRectRef = React.useRef<DOMRect | null>(null);
@@ -168,7 +170,9 @@ export const CinemaTimelineRuler = React.memo(function CinemaTimelineRuler({
     <div className="relative pt-1 pb-0.5 select-none">
       {hoverMarker && (
         <div
-          className="pointer-events-none absolute bottom-[52px] -translate-x-1/2 z-30 flex items-center gap-2 p-1.5 pr-2.5 rounded-[10px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-xl whitespace-nowrap max-w-[290px]"
+          className={`pointer-events-none absolute -translate-x-1/2 z-30 flex items-center gap-2 p-1.5 pr-2.5 rounded-[10px] border border-[var(--cv-border-strong)] bg-[var(--cv-surface-elevated)] shadow-xl whitespace-nowrap max-w-[290px] ${
+            compact ? 'bottom-[42px]' : 'bottom-[52px]'
+          }`}
           style={{ left: `${Math.max(16, Math.min(84, hoverMarker.pct))}%` }}
         >
           {hoverMarker.thumb && (
@@ -243,10 +247,12 @@ export const CinemaTimelineRuler = React.memo(function CinemaTimelineRuler({
                 background: `radial-gradient(84px 36px at ${progressPct}% 75%, color-mix(in oklab, var(--cv-ruler-red) 15%, transparent), transparent 72%), var(--cv-surface)`,
               }
         }
-        className="cv-chrome relative h-[44px] px-3 rounded-[13px] border border-[var(--cv-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_4px_14px_-10px_rgba(15,23,42,0.18)] flex items-end pb-[7px] cursor-pointer overflow-visible"
+        className={`cv-chrome relative flex items-end cursor-pointer overflow-visible border border-[var(--cv-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_4px_14px_-10px_rgba(15,23,42,0.18)] ${
+          compact ? 'h-[34px] px-2.5 rounded-[10px] pb-[5px]' : 'h-[44px] px-3 rounded-[13px] pb-[7px]'
+        }`}
       >
         {/* Pure GPU scale3d tick array (zero layout reflow on playback or hover!) */}
-        <div className="relative w-full h-[30px] flex items-end justify-between pointer-events-none">
+        <div className={`relative w-full flex items-end justify-between pointer-events-none ${compact ? 'h-[24px]' : 'h-[30px]'}`}>
           {Array.from({ length: TICK_COUNT }, (_, tIdx) => {
             const norm = tIdx / (TICK_COUNT - 1);
             const distActive = Math.abs(tIdx - activeIdx);
@@ -311,12 +317,14 @@ export const CinemaTimelineRuler = React.memo(function CinemaTimelineRuler({
               if (!isBasicFx) glow = '0 0 12px color-mix(in oklab, var(--cv-ruler-red) 62%, transparent)';
             }
 
-            const finalHeight = Math.min(31, heightPx + (distActive === 0 ? 0 : hoverLift));
+            const baseTickHeight = compact ? 24 : 30;
+            const scaleFactor = compact ? 0.8 : 1;
+            const finalHeight = Math.min(compact ? 24 : 31, (heightPx + (distActive === 0 ? 0 : hoverLift)) * scaleFactor);
             if (hoverDist < 1.2 && distActive > 1 && !isCoreChapter && !isWingChapter) {
               opacity = Math.min(0.9, opacity + 0.32);
             }
 
-            const sy = Math.max(0.22, finalHeight / 30);
+            const sy = Math.max(0.22, finalHeight / baseTickHeight);
             const sx = Math.max(0.5, widthPx / 2.5);
 
             return (
@@ -325,7 +333,7 @@ export const CinemaTimelineRuler = React.memo(function CinemaTimelineRuler({
                 className="rounded-full origin-bottom"
                 style={{
                   width: '2.5px',
-                  height: '30px',
+                  height: `${baseTickHeight}px`,
                   transform: `scale3d(${sx.toFixed(2)}, ${sy.toFixed(3)}, 1)`,
                   backgroundColor: bg,
                   opacity,

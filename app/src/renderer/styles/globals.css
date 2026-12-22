@@ -450,7 +450,12 @@ body,
 :root[data-fx="basic"] .cv-origin-reassemble,
 :root[data-fx="basic"] .cv-target-catch-trash,
 :root[data-fx="basic"] .cv-target-catch-emerald,
-:root[data-fx="basic"] .cv-target-catch-amber {
+:root[data-fx="basic"] .cv-target-catch-amber,
+:root[data-fx="basic"] .cv-unfold-top,
+:root[data-fx="basic"] .cv-unfold-left,
+:root[data-fx="basic"] .cv-unfold-right,
+:root[data-fx="basic"] .cv-unfold-block,
+:root[data-fx="basic"] .cv-unfold-tile {
   animation: none !important;
 }
 :root[data-fx="basic"] .cv-specular-card::before,
@@ -911,6 +916,88 @@ dialog.cv-native-dialog::backdrop {
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Solid Pixel-Crisp Modular Cascade & Border-Docking Compose Animations (GPU-only, zero ghost haze) */
+@keyframes cv-pixel-unfold-up {
+  from {
+    clip-path: inset(0 0 18% 0 round 14px);
+    transform: translate3d(0, 10px, 0) scale(0.986);
+    opacity: 0.86;
+  }
+  to {
+    clip-path: inset(0 0 0 0 round 14px);
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes cv-dock-top-in {
+  from {
+    transform: translate3d(0, -10px, 0);
+    opacity: 0.9;
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+    opacity: 1;
+  }
+}
+
+@keyframes cv-dock-left-in {
+  from {
+    clip-path: inset(0 8% 0 0 round 14px);
+    transform: translate3d(-14px, 0, 0) scale(0.988);
+    opacity: 0.88;
+  }
+  to {
+    clip-path: inset(0 0 0 0 round 14px);
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes cv-dock-right-in {
+  from {
+    clip-path: inset(0 0 0 8% round 14px);
+    transform: translate3d(14px, 0, 0) scale(0.988);
+    opacity: 0.88;
+  }
+  to {
+    clip-path: inset(0 0 0 0 round 14px);
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes cv-film-tile-pop {
+  from {
+    clip-path: inset(12% 0 0 0 round 9px);
+    transform: translate3d(0, 8px, 0) scale(0.96);
+    opacity: 0.82;
+  }
+  to {
+    clip-path: inset(0 0 0 0 round 9px);
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cv-unfold-top {
+    animation: cv-dock-top-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .cv-unfold-left {
+    animation: cv-dock-left-in 320ms cubic-bezier(0.22, 1, 0.36, 1) 24ms both;
+  }
+  .cv-unfold-right {
+    animation: cv-dock-right-in 340ms cubic-bezier(0.22, 1, 0.36, 1) 52ms both;
+  }
+  .cv-unfold-block {
+    animation: cv-pixel-unfold-up 320ms cubic-bezier(0.22, 1, 0.36, 1) calc(var(--cv-stagger, 0) * 32ms) both;
+  }
+  .cv-unfold-tile {
+    animation: cv-film-tile-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) calc(70ms + var(--cv-stagger, 0) * 20ms) both;
   }
 }
 

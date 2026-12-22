@@ -226,16 +226,16 @@ describe('v3.0 Compound Studio Strict Domain Isolation (DB Layer)', () => {
     assert.equal(updatedTask.status, 'done', 'saveVideoDeconstruct should mark matching compound_task done');
 
     const persona = store.saveCreatorPersona({
-      account_name: '顽乾AI实战',
+      account_name: '示例AI实战',
       niche: 'AI提效与自媒体复利',
       audience: '想用AI提效的创作者',
       tone: '直接锐利、大白话',
       signature_cta: '评论区扣「模板」直接发你',
     });
-    assert.equal(persona.account_name, '顽乾AI实战');
+    assert.equal(persona.account_name, '示例AI实战');
 
     const pack = buildRemixAssetPack(saved, persona, path.join(tmpDir, 'media'));
-    assert.ok(pack.markdown.includes('顽乾AI实战'));
+    assert.ok(pack.markdown.includes('示例AI实战'));
     assert.ok(pack.markdown.includes(dec.hook_line));
 
     // ASSERTION D: Catalog index separates Main Vault and Compound Studio cleanly

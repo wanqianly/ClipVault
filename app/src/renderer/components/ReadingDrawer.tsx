@@ -80,6 +80,7 @@ import type { CinemaParticleTrigger, ParticleRect, RawBgraBitmap } from './Cinem
 import {
   captureRectBitmap,
   computeAppleZoomDelta,
+  computeSolidExpandMotion,
   findMotionTarget,
   getLastPointerOrigin,
   isElementInViewport,
@@ -147,6 +148,45 @@ function findCachedLoadedImage(src: string): HTMLImageElement | null {
       return img;
     }
   }
+  return null;
+}
+
+const mediaAspectCache = new Map<string, { width: number; height: number }>();
+
+function getMediaAspectCacheKey(target: VideoItem): string {
+  return target.video_key || `id:${target.id}`;
+}
+
+function resolveInitialMediaAspect(target: VideoItem | null): { width: number; height: number } | null {
+  if (!target) return null;
+  const key = getMediaAspectCacheKey(target);
+  const cached = mediaAspectCache.get(key);
+  if (cached && cached.width > 0 && cached.height > 0) return cached;
+  if (typeof document === 'undefined') return null;
+
+  const cardImg = document.querySelector<HTMLImageElement>(`[data-video-card-id="${target.id}"] img`);
+  if (cardImg && cardImg.complete && cardImg.naturalWidth > 0 && cardImg.naturalHeight > 0) {
+    const detected = { width: cardImg.naturalWidth, height: cardImg.naturalHeight };
+    mediaAspectCache.set(key, detected);
+    return detected;
+  }
+
+  const coverSrc = target.cover_url ? safeMediaSrc(target.cover_url) : '';
+  const coverImg = coverSrc ? findCachedLoadedImage(coverSrc) : null;
+  if (coverImg && coverImg.naturalWidth > 0 && coverImg.naturalHeight > 0) {
+    const detected = { width: coverImg.naturalWidth, height: coverImg.naturalHeight };
+    mediaAspectCache.set(key, detected);
+    return detected;
+  }
+
+  const firstKfSrc = target.keyframes?.[0]?.src ? safeMediaSrc(target.keyframes[0].src) : '';
+  const kfImg = firstKfSrc ? findCachedLoadedImage(firstKfSrc) : null;
+  if (kfImg && kfImg.naturalWidth > 0 && kfImg.naturalHeight > 0) {
+    const detected = { width: kfImg.naturalWidth, height: kfImg.naturalHeight };
+    mediaAspectCache.set(key, detected);
+    return detected;
+  }
+
   return null;
 }
 
@@ -231,10 +271,11 @@ export function ReadingDrawer({
   const smoothPulseTimerRef = React.useRef<number | null>(null);
   const lastFrameScrollSkippedRef = React.useRef(false);
   const closeHandlerRef = React.useRef<() => void>(onClose);
-  const lastOpenMetaRef = React.useRef<{ rect: ParticleRect | null; accentHex: string; coverSrc: string }>({
+  const lastOpenMetaRef = React.useRef<{ rect: ParticleRect | null; accentHex: string; coverSrc: string; itemId: number | null }>({
     rect: null,
     accentHex: '#0071E3',
     coverSrc: '',
+    itemId: null,
   });
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
@@ -255,15 +296,26 @@ export function ReadingDrawer({
 
   // Structured Edit Mode + Precision Stacked Distill Mode + Confirmation Guards
   const portraitAdaptEnabled = usePortraitAdaptEnabled();
-  const [mediaAspect, setMediaAspect] = React.useState<{ width: number; height: number } | null>(null);
+  const [mediaAspect, setMediaAspect] = React.useState<{ width: number; height: number } | null>(() =>
+    resolveInitialMediaAspect(item)
+  );
   const [capturingFrame, setCapturingFrame] = React.useState(false);
   const [reextractingFrames, setReextractingFrames] = React.useState(false);
-  const isPortraitVideo = Boolean(mediaAspect && mediaAspect.height > mediaAspect.width * 1.15);
-  const handleMediaAspectDetected = React.useCallback((w: number, h: number) => {
-    if (w > 0 && h > 0) {
-      setMediaAspect((prev) => (prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }));
-    }
-  }, []);
+  const effectiveMediaAspect = mediaAspect ?? resolveInitialMediaAspect(item);
+  const isPortraitVideo = Boolean(
+    effectiveMediaAspect && effectiveMediaAspect.height > effectiveMediaAspect.width * 1.15
+  );
+  const handleMediaAspectDetected = React.useCallback(
+    (w: number, h: number) => {
+      if (w > 0 && h > 0) {
+        if (item) {
+          mediaAspectCache.set(getMediaAspectCacheKey(item), { width: w, height: h });
+        }
+        setMediaAspect((prev) => (prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+      }
+    },
+    [item]
+  );
 
   const [editMode, setEditMode] = React.useState(false);
   const [editSection, setEditSection] = React.useState<EditSectionId>('basic');
@@ -468,7 +520,7 @@ export function ReadingDrawer({
     setMediaDuration(0);
     setBufferedPct(0);
     setSlideIdx(0);
-    setMediaAspect(null);
+    setMediaAspect(resolveInitialMediaAspect(item));
     setCachingVideo(false);
     setHudBadge(null);
     lastSavedPlaybackAtRef.current = 0;
@@ -521,12 +573,20 @@ export function ReadingDrawer({
       return;
     }
     lastFrameScrollSkippedRef.current = true;
-    frameRefs.current[activeFrameIdx]?.scrollIntoView({
-      behavior: 'smooth',
-      block: 'nearest',
-      inline: 'center',
-    });
-  }, [activeFrameIdx, showSheetMode, isPlaying]);
+    frameRefs.current[activeFrameIdx]?.scrollIntoView(
+      portraitAdapted
+        ? {
+            behavior: 'smooth',
+            block: 'center',
+            inline: 'nearest',
+          }
+        : {
+            behavior: 'smooth',
+            block: 'nearest',
+            inline: 'center',
+          }
+    );
+  }, [activeFrameIdx, showSheetMode, isPlaying, portraitAdapted]);
 
   const flashHud = React.useCallback((label: string, durationMs = 700) => {
     setHudBadge(label);
@@ -1327,6 +1387,7 @@ export function ReadingDrawer({
         rect: rect || lastOpenMetaRef.current.rect,
         accentHex,
         coverSrc: activeCoverSrc,
+        itemId: item?.id ?? lastOpenMetaRef.current.itemId,
       };
     }
 
@@ -1376,6 +1437,9 @@ export function ReadingDrawer({
             layout: 'cinema',
           });
         } else {
+          const lastId = lastOpenMetaRef.current.itemId;
+          const targetKey = lastId !== null ? `video:${lastId}` : undefined;
+          const cardHit = targetKey ? findMotionTarget(targetKey) : null;
           const savedOrigin = peekMotionOrigin('drawer');
           onParticleTrigger({
             mode: 'return',
@@ -1383,9 +1447,19 @@ export function ReadingDrawer({
             radius: 20,
             accentHex: lastOpenMetaRef.current.accentHex,
             isDark,
-            target: savedOrigin ? { x: savedOrigin.x, y: savedOrigin.y } : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.85 },
+            target:
+              cardHit?.point ??
+              (savedOrigin ? { x: savedOrigin.x, y: savedOrigin.y } : { x: window.innerWidth * 0.5, y: window.innerHeight * 0.85 }),
+            targetEl: cardHit?.el,
+            targetKey,
             coverSrc: lastOpenMetaRef.current.coverSrc,
             layout: 'cinema',
+            onImpact: targetKey
+              ? () => {
+                  const live = cardHit?.el && cardHit.el.isConnected ? cardHit.el : findMotionTarget(targetKey)?.el;
+                  if (live && isElementInViewport(live)) pulseMotionElement(live, 'reassemble');
+                }
+              : undefined,
           });
         }
       }
@@ -1408,37 +1482,44 @@ export function ReadingDrawer({
       };
     }
     if (isParticleFx) {
-      if (drawerFx.particleStyle === 'classic') {
-        return {
-          hidden: { opacity: 1 },
-          visible: { opacity: 1, transition: { duration: 0.01 } },
-          exit: { opacity: 0, transition: { duration: 0.015 } },
-        };
-      }
       return {
-        hidden: { opacity: 1, scale: 0.945 },
+        hidden: { opacity: 1, scale: 1 },
         visible: {
           opacity: 1,
           scale: 1,
-          transition: { type: 'spring', stiffness: 360, damping: 26, mass: 0.78 },
+          transition: { duration: drawerFx.particleStyle === 'classic' ? 0.01 : 0.14 },
         },
         exit: { opacity: 0, transition: { duration: 0.015 } },
       };
     }
     if (drawerFx.smoothStyle === 'classic') {
       return {
-        hidden: { opacity: 0, scale: 0.965, y: 12 },
+        hidden: {
+          opacity: 0.88,
+          scale: 0.965,
+          y: 12,
+          clipPath: 'inset(4% 2% 6% 2% round 20px)',
+        },
         visible: {
           opacity: 1,
           scale: 1,
           y: 0,
-          transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+          clipPath: 'inset(0px 0px 0px 0px round 20px)',
+          transition: {
+            type: 'spring',
+            stiffness: 380,
+            damping: 32,
+            mass: 0.85,
+            clipPath: { duration: 0.3, ease: [0.22, 1, 0.36, 1] },
+            opacity: { duration: 0.14, ease: 'easeOut' },
+          },
         },
         exit: {
           opacity: 0,
           scale: 0.965,
           y: 10,
-          transition: { duration: 0.18, ease: 'easeOut' },
+          clipPath: 'inset(4% 2% 6% 2% round 20px)',
+          transition: { duration: 0.2, ease: 'easeOut' },
         },
       };
     }
@@ -1446,35 +1527,39 @@ export function ReadingDrawer({
       hidden: () => {
         const tKey = currentItemIdRef.current !== null ? `video:${currentItemIdRef.current}` : undefined;
         const { origin } = resolveLiveMotionOrigin(tKey, 'drawer');
-        const d = computeAppleZoomDelta(null, origin, 'drawer');
-        return { opacity: 0.14, x: d.dx, y: d.dy, scale: d.scale };
+        const m = computeSolidExpandMotion(null, origin, 'drawer');
+        void computeAppleZoomDelta;
+        return { opacity: m.opacityFrom, x: m.dx, y: m.dy, scale: m.scale, clipPath: m.clipFrom };
       },
       visible: {
         opacity: 1,
         x: 0,
         y: 0,
         scale: 1,
+        clipPath: 'inset(0px 0px 0px 0px round 20px)',
         transition: {
           type: 'spring',
-          stiffness: 330,
-          damping: 28,
-          mass: 0.82,
-          opacity: { duration: 0.14, ease: 'easeOut' },
+          stiffness: 390,
+          damping: 32,
+          mass: 0.86,
+          clipPath: { duration: 0.34, ease: [0.22, 1, 0.36, 1] },
+          opacity: { duration: 0.12, ease: 'easeOut' },
         },
       },
       exit: () => {
         const tKey = currentItemIdRef.current !== null ? `video:${currentItemIdRef.current}` : undefined;
         const { origin } = resolveLiveMotionOrigin(tKey, 'drawer');
-        const d = computeAppleZoomDelta(lastOpenMetaRef.current.rect, origin, 'drawer');
+        const m = computeSolidExpandMotion(lastOpenMetaRef.current.rect, origin, 'drawer');
         return {
-          opacity: 0,
-          x: d.dx,
-          y: d.dy,
-          scale: d.scale,
+          opacity: 0.04,
+          x: m.dx,
+          y: m.dy,
+          scale: m.scale,
+          clipPath: m.clipFrom,
           transition: {
             duration: 0.24,
             ease: [0.32, 0.72, 0, 1],
-            opacity: { duration: 0.2, ease: [0.4, 0, 1, 1] },
+            opacity: { duration: 0.22, ease: [0.55, 0, 1, 1] },
           },
         };
       },
@@ -1609,7 +1694,9 @@ export function ReadingDrawer({
                       distillMode
                         ? 'relative flex-1 lg:flex-none lg:w-[49%] bg-[var(--cv-inset)]/82'
                         : portraitAdapted
-                          ? 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(310px,380px)_minmax(0,1fr)]'
+                          ? !isNoteOrArticle && (keyframes.length > 0 || Boolean(sheetUrl) || Boolean(localVideoSrc))
+                            ? 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(440px,508px)_minmax(0,1fr)] xl:grid-cols-[minmax(468px,540px)_minmax(0,1fr)]'
+                            : 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(360px,430px)_minmax(0,1fr)]'
                           : 'flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1.46fr)_minmax(0,1fr)]'
                     )}
                   >

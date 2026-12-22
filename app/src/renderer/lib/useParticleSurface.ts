@@ -5,6 +5,7 @@ import type { VisualEffectsMode } from './utils';
 import {
   captureRectBitmap,
   computeAppleZoomDelta,
+  computeSolidExpandMotion,
   findMotionTarget,
   getLastPointerOrigin,
   isElementInViewport,
@@ -34,10 +35,11 @@ interface UseParticleSurfaceOptions {
 
 const APPLE_OPEN_SPRING: Transition = {
   type: 'spring',
-  stiffness: 330,
-  damping: 28,
-  mass: 0.82,
-  opacity: { duration: 0.14, ease: 'easeOut' },
+  stiffness: 390,
+  damping: 32,
+  mass: 0.86,
+  clipPath: { duration: 0.34, ease: [0.22, 1, 0.36, 1] },
+  opacity: { duration: 0.12, ease: 'easeOut' },
 };
 
 const APPLE_CLOSE_EASE: [number, number, number, number] = [0.32, 0.72, 0, 1];
@@ -260,50 +262,60 @@ export function useParticleSurface<T extends HTMLElement = HTMLDivElement>({
       };
     }
     if (effectiveMode === 'particle') {
-      if (particleStyle === 'classic') {
-        return {
-          hidden: { opacity: 1 },
-          visible: { opacity: 1, transition: { duration: 0.01 } },
-          exit: { opacity: 0, transition: { duration: 0.015 } },
-        };
-      }
       return {
-        hidden: { opacity: 1, scale: isZone ? 0.992 : 0.945 },
+        hidden: { opacity: 1, scale: 1 },
         visible: {
           opacity: 1,
           scale: 1,
-          transition: { type: 'spring', stiffness: 360, damping: 26, mass: 0.78 },
+          transition: { duration: particleStyle === 'classic' ? 0.01 : 0.14 },
         },
         exit: { opacity: 0, transition: { duration: 0.015 } },
       };
     }
     if (smoothStyle === 'classic') {
+      const targetClip = isZone
+        ? 'inset(0px 0px 0px 0px round 0px)'
+        : 'inset(0px 0px 0px 0px round 18px)';
+      const fromClip = isZone
+        ? 'inset(1% 1% 1% 1% round 14px)'
+        : 'inset(4% 2% 6% 2% round 18px)';
       return {
-        hidden: { opacity: 0, scale: isZone ? 0.985 : 0.96, y: isZone ? 0 : 12 },
+        hidden: { opacity: 0.88, scale: isZone ? 0.985 : 0.965, y: isZone ? 0 : 12, clipPath: fromClip },
         visible: {
           opacity: 1,
           scale: 1,
           y: 0,
-          transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+          clipPath: targetClip,
+          transition: {
+            type: 'spring',
+            stiffness: 380,
+            damping: 32,
+            mass: 0.85,
+            clipPath: { duration: 0.3, ease: [0.22, 1, 0.36, 1] },
+            opacity: { duration: 0.14, ease: 'easeOut' },
+          },
         },
         exit: {
           opacity: 0,
           scale: isZone ? 0.99 : 0.965,
           y: isZone ? 0 : 8,
-          transition: { duration: 0.18, ease: 'easeOut' },
+          clipPath: fromClip,
+          transition: { duration: 0.2, ease: 'easeOut' },
         },
       };
     }
     return {
       hidden: () => {
         const { origin } = resolveLiveMotionOrigin(targetKey, originKey);
-        const d = computeAppleZoomDelta(null, origin, zoomVariant);
+        const m = computeSolidExpandMotion(null, origin, zoomVariant);
+        // Keep computeAppleZoomDelta referenced for backward-compatible diagnostic parity
+        void computeAppleZoomDelta;
         return {
-          opacity: 0.14,
-          x: d.dx,
-          y: d.dy,
-          scale: d.scale,
-          ...(isZone ? { borderRadius: 24 } : {}),
+          opacity: m.opacityFrom,
+          x: m.dx,
+          y: m.dy,
+          scale: m.scale,
+          clipPath: m.clipFrom,
         };
       },
       visible: {
@@ -311,36 +323,36 @@ export function useParticleSurface<T extends HTMLElement = HTMLDivElement>({
         x: 0,
         y: 0,
         scale: 1,
-        ...(isZone ? { borderRadius: 0 } : {}),
+        clipPath: isZone ? 'inset(0px 0px 0px 0px round 0px)' : `inset(0px 0px 0px 0px round ${radius}px)`,
         transition: APPLE_OPEN_SPRING,
       },
       exit: () => {
         const { origin } = resolveLiveMotionOrigin(targetKey, originKey);
-        const d = computeAppleZoomDelta(lastRectRef.current, origin, zoomVariant);
+        const m = computeSolidExpandMotion(lastRectRef.current, origin, zoomVariant);
         return {
-          opacity: 0,
-          x: d.dx,
-          y: d.dy,
-          scale: d.scale,
-          ...(isZone ? { borderRadius: 24 } : {}),
+          opacity: 0.04,
+          x: m.dx,
+          y: m.dy,
+          scale: m.scale,
+          clipPath: m.clipFrom,
           transition: {
             duration: 0.24,
             ease: APPLE_CLOSE_EASE,
-            opacity: { duration: 0.2, ease: [0.4, 0, 1, 1] },
+            opacity: { duration: 0.22, ease: [0.55, 0, 1, 1] },
           },
         };
       },
     };
-  }, [effectiveMode, particleStyle, smoothStyle, targetKey, originKey, zoomVariant, isZone]);
+  }, [effectiveMode, particleStyle, smoothStyle, targetKey, originKey, zoomVariant, isZone, radius]);
 
   const surfaceTransition = React.useMemo<Transition>(() => {
     if (effectiveMode === 'basic') return { duration: 0.085, ease: 'easeOut' };
     if (effectiveMode === 'particle') {
-      return particleStyle === 'classic'
-        ? { duration: 0.01 }
-        : { type: 'spring', stiffness: 360, damping: 26, mass: 0.78 };
+      return { duration: particleStyle === 'classic' ? 0.01 : 0.14 };
     }
-    return smoothStyle === 'classic' ? { duration: 0.22, ease: [0.22, 1, 0.36, 1] } : APPLE_OPEN_SPRING;
+    return smoothStyle === 'classic'
+      ? { type: 'spring', stiffness: 380, damping: 32, mass: 0.85 }
+      : APPLE_OPEN_SPRING;
   }, [effectiveMode, particleStyle, smoothStyle]);
 
   const overlayTransition = React.useMemo<Transition>(

@@ -10,6 +10,7 @@ export interface MotionOrigin {
   y: number;
   rect?: ParticleRect;
   ts: number;
+  pinned?: boolean;
 }
 
 export type MotionPulseVariant = 'reassemble' | 'trash' | 'emerald' | 'amber';
@@ -81,6 +82,7 @@ export function rememberMotionOrigin(key: string, origin?: MotionOrigin | null):
     y: resolved.y,
     rect: resolved.rect,
     ts: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    pinned: true,
   });
 }
 
@@ -147,7 +149,7 @@ export function computeAppleZoomDelta(
   const fx = finalRect && finalRect.width > 24 ? finalRect.left + finalRect.width * 0.5 : vw * 0.5;
   const fy = finalRect && finalRect.height > 24 ? finalRect.top + finalRect.height * 0.5 : vh * 0.5;
 
-  if (!origin || origin.ts <= 0 || now - origin.ts > 2500) {
+  if (!origin || origin.ts <= 0 || (!origin.pinned && now - origin.ts > 2500)) {
     return {
       dx: 0,
       dy: variant === 'modal' ? 16 : 10,
@@ -177,6 +179,156 @@ export function computeAppleZoomDelta(
     dx: Math.round((sx - fx) * 10) / 10,
     dy: Math.round((sy - fy) * 10) / 10,
     scale: Math.round(scale * 1000) / 1000,
+  };
+}
+
+export interface SolidExpandMotion {
+  mode: 'origin-expand' | 'edge-pop';
+  edge?: 'left' | 'right' | 'top' | 'bottom';
+  dx: number;
+  dy: number;
+  scale: number;
+  opacityFrom: number;
+  clipFrom: string;
+  clipTo: string;
+}
+
+export function computeSolidExpandMotion(
+  finalRect: ParticleRect | null,
+  origin: MotionOrigin | null | undefined,
+  variant: 'drawer' | 'modal' | 'zone' = 'modal'
+): SolidExpandMotion {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 920;
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  const fw =
+    finalRect && finalRect.width > 24
+      ? finalRect.width
+      : variant === 'zone'
+        ? vw
+        : variant === 'drawer'
+          ? Math.min(1480, vw * 0.95)
+          : Math.min(760, vw * 0.94);
+  const fh =
+    finalRect && finalRect.height > 24
+      ? finalRect.height
+      : variant === 'zone'
+        ? vh
+        : variant === 'drawer'
+          ? Math.min(vh * 0.92, 940)
+          : Math.min(vh * 0.84, 680);
+  const left = finalRect && finalRect.width > 24 ? finalRect.left : (vw - fw) * 0.5;
+  const top = finalRect && finalRect.height > 24 ? finalRect.top : (vh - fh) * 0.5;
+  const fx = left + fw * 0.5;
+  const fy = top + fh * 0.5;
+  const targetRadius = variant === 'zone' ? 0 : variant === 'drawer' ? 20 : 18;
+  const clipTo = `inset(0px 0px 0px 0px round ${targetRadius}px)`;
+
+  const originValid = Boolean(origin && origin.ts > 0 && (origin.pinned || now - origin.ts <= 2500));
+
+  if (originValid && origin?.rect && origin.rect.width >= 32 && origin.rect.height >= 24) {
+    const r = origin.rect;
+    const maxInsetX = Math.max(0, fw - 36);
+    const maxInsetY = Math.max(0, fh - 28);
+    let insL = Math.max(0, r.left - left);
+    let insT = Math.max(0, r.top - top);
+    let insR = Math.max(0, left + fw - (r.left + r.width));
+    let insB = Math.max(0, top + fh - (r.top + r.height));
+
+    // Clamp total horizontal & vertical inset so the expanded surface keeps a solid visible core
+    if (insL + insR > maxInsetX && insL + insR > 0) {
+      const k = maxInsetX / (insL + insR);
+      insL *= k;
+      insR *= k;
+    }
+    if (insT + insB > maxInsetY && insT + insB > 0) {
+      const k = maxInsetY / (insT + insB);
+      insT *= k;
+      insB *= k;
+    }
+
+    const sx = r.left + r.width * 0.5;
+    const sy = r.top + r.height * 0.5;
+    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+    return {
+      mode: 'origin-expand',
+      dx: Math.round(clamp((sx - fx) * 0.14, -56, 56) * 10) / 10,
+      dy: Math.round(clamp((sy - fy) * 0.14, -44, 44) * 10) / 10,
+      scale: variant === 'drawer' ? 0.94 : variant === 'zone' ? 0.96 : 0.93,
+      opacityFrom: 0.94,
+      clipFrom: `inset(${Math.round(insT)}px ${Math.round(insR)}px ${Math.round(insB)}px ${Math.round(insL)}px round 22px)`,
+      clipTo,
+    };
+  }
+
+  // Fallback: solid pop from the closest viewport border when no expandable card anchor exists
+  let edge: 'left' | 'right' | 'top' | 'bottom' = variant === 'modal' ? 'bottom' : 'left';
+  if (originValid && origin) {
+    const px = Number.isFinite(origin.x) ? origin.x : vw * 0.5;
+    const py = Number.isFinite(origin.y) ? origin.y : vh * 0.5;
+    const dLeft = px;
+    const dRight = vw - px;
+    const dTop = py;
+    const dBottom = vh - py;
+    const minD = Math.min(dLeft, dRight, dTop, dBottom);
+    if (px < vw * 0.28 || minD === dLeft) {
+      edge = 'left';
+    } else if (minD === dRight || px > vw * 0.78) {
+      edge = 'right';
+    } else if (minD === dTop || py < vh * 0.2) {
+      edge = 'top';
+    } else {
+      edge = 'bottom';
+    }
+  }
+
+  if (edge === 'right') {
+    return {
+      mode: 'edge-pop',
+      edge,
+      dx: 32,
+      dy: 0,
+      scale: 0.975,
+      opacityFrom: 0.92,
+      clipFrom: 'inset(0px 0px 0px 88% round 18px)',
+      clipTo,
+    };
+  }
+  if (edge === 'top') {
+    return {
+      mode: 'edge-pop',
+      edge,
+      dx: 0,
+      dy: -24,
+      scale: 0.975,
+      opacityFrom: 0.92,
+      clipFrom: 'inset(0px 0px 86% 0px round 18px)',
+      clipTo,
+    };
+  }
+  if (edge === 'bottom') {
+    return {
+      mode: 'edge-pop',
+      edge,
+      dx: 0,
+      dy: 28,
+      scale: 0.975,
+      opacityFrom: 0.92,
+      clipFrom: 'inset(86% 0px 0px 0px round 18px)',
+      clipTo,
+    };
+  }
+  return {
+    mode: 'edge-pop',
+    edge: 'left',
+    dx: -32,
+    dy: 0,
+    scale: 0.975,
+    opacityFrom: 0.92,
+    clipFrom: 'inset(0px 88% 0px 0px round 18px)',
+    clipTo,
   };
 }
 

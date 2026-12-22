@@ -256,14 +256,15 @@ export function ReadingCompanionDeck({
       ) : (
         <>
           {/* Sticky Top Memory Hook + 4/5 Companion Tabs */}
-          <div className="p-4 pb-3 border-b border-[var(--cv-border)] space-y-3 shrink-0">
+          <div className={cn('p-4 pb-3 border-b border-[var(--cv-border)] space-y-3 shrink-0', !isBasicFx && !distillMode && 'cv-unfold-right')}>
             {item.tldr && (
               <div
                 data-snap="hook-card"
-                className="group/hook relative px-3.5 py-2.5 rounded-[11px] border border-[var(--cv-border)]"
+                className={cn('group/hook relative px-3.5 py-2.5 rounded-[11px] border border-[var(--cv-border)]', !isBasicFx && !distillMode && 'cv-unfold-block')}
                 style={{
                   backgroundColor: 'color-mix(in oklab, var(--pigment) 7%, var(--cv-inset))',
                   borderLeft: '3.5px solid var(--pigment)',
+                  ...(!isBasicFx && !distillMode ? ({ '--cv-stagger': 1 } as React.CSSProperties) : {}),
                 }}
               >
                 <div className="flex items-center justify-between gap-2 mb-0.5">

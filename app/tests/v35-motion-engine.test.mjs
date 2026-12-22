@@ -254,3 +254,41 @@ test('v3.5.0 unified right-rail studios, per-platform scope UI, and privacy clea
   assert.match(settingsSrc, /data-platform-scope=\{ad\.id\}/);
   assert.match(hubSrc, /data-platform-scope=\{ad\.id\}/);
 });
+
+test('v3.6.2 portrait studio layout, frame-0 aspect sync, header zero-overlap & solid expand motion invariants', () => {
+  const originSrc = read('lib/motionOrigin.ts');
+  const drawerSrc = read('components/ReadingDrawer.tsx');
+  const stageSrc = read('components/ReadingVideoStage.tsx');
+  const headerSrc = read('components/ReadingDrawerHeader.tsx');
+  const rulerSrc = read('components/CinemaTimelineRuler.tsx');
+  const css = read('styles/globals.css');
+
+  // Solid expand motion & pinned origin (no 2.5s return expiry)
+  assert.match(originSrc, /export function computeSolidExpandMotion/);
+  assert.match(originSrc, /pinned\?: boolean/);
+  assert.match(originSrc, /origin-expand/);
+  assert.match(originSrc, /edge-pop/);
+
+  // Frame-0 portrait detection cache & zero-flash sync + fallback close live target
+  assert.match(drawerSrc, /mediaAspectCache/);
+  assert.match(drawerSrc, /resolveInitialMediaAspect/);
+  assert.match(drawerSrc, /effectiveMediaAspect/);
+  assert.match(drawerSrc, /computeSolidExpandMotion/);
+
+  // Portrait studio with right vertical filmstrip & compact single-row controls
+  assert.match(stageSrc, /isPortraitStudio/);
+  assert.match(stageSrc, /data-portrait-filmstrip="true"/);
+  assert.match(stageSrc, /data-portrait-rate-cycle="true"/);
+  assert.match(rulerSrc, /compact\?: boolean/);
+
+  // Header zero-overlap responsive layout
+  assert.match(headerSrc, /data-header-creator-zone="true"/);
+  assert.match(headerSrc, /data-header-status-select="true"/);
+  assert.match(headerSrc, /data-header-actions="true"/);
+
+  // GPU pixel-crisp modular cascade disabled cleanly under basic FX tier
+  for (const cls of ['.cv-unfold-top', '.cv-unfold-left', '.cv-unfold-right', '.cv-unfold-block', '.cv-unfold-tile']) {
+    assert.ok(css.includes(cls), `Missing unfold CSS class ${cls}`);
+  }
+  assert.match(css, /:root\[data-fx="basic"\][\s\S]*\.cv-unfold-tile[\s\S]*animation:\s*none\s*!important/);
+});
