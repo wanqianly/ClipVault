@@ -67,17 +67,23 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
 
   const hydrateTemplate = (row) => {
     if (!row) return null;
+    const previewImages = safeJsonParse(row.preview_images_json, []);
     return {
       id: row.id,
       slug: row.slug,
       name: row.name,
+      asset_type: row.asset_type || 'video_template',
       source_plugin: row.source_plugin || 'manual',
       source_video_id: Number(row.source_video_id || 0),
       source_video_key: row.source_video_key || '',
       aspect_ratio: row.aspect_ratio || '9:16',
       duration_sec: Number(row.duration_sec || 0),
-      preview_image_path: row.preview_image_path || '',
+      preview_image_path: row.preview_image_path || (Array.isArray(previewImages) && previewImages[0]) || '',
+      preview_images: Array.isArray(previewImages) ? previewImages : [],
       manifest_path: row.manifest_path || '',
+      source_file_path: row.source_file_path || '',
+      pack_source: row.pack_source || 'local',
+      spec: safeJsonParse(row.spec_json, {}),
       slots: safeJsonParse(row.slots_json, []),
       tags: safeJsonParse(row.tags_json, []),
       notes: row.notes || '',
@@ -121,6 +127,9 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       author: row.author || '',
       platform: row.platform || '',
       audio_path: row.audio_path || '',
+      instrumental_path: row.instrumental_path || '',
+      vocals_path: row.vocals_path || '',
+      separation_model: row.separation_model || '',
       duration_sec: Number(row.duration_sec || 0),
       bpm: Number(row.bpm || 0),
       beat_confidence: Number(row.beat_confidence || 0),
@@ -141,16 +150,43 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       id: row.id,
       slug: row.slug,
       name: row.name,
+      project_kind: row.project_kind || 'video',
+      target_editor: row.target_editor || 'popost',
       project_dir: row.project_dir || '',
+      draft_path: row.draft_path || '',
       template_id: Number(row.template_id || 0),
       format_id: Number(row.format_id || 0),
       music_asset_id: Number(row.music_asset_id || 0),
+      idea_id: Number(row.idea_id || 0),
       source_video_ids: safeJsonParse(row.source_video_ids_json, []),
       source_note_ids: safeJsonParse(row.source_note_ids_json, []),
       status: row.status || 'draft',
       output_video_path: row.output_video_path || '',
+      contact_sheet_path: row.contact_sheet_path || '',
+      qa_report: safeJsonParse(row.qa_report_json, {}),
       revision: Number(row.revision || 1),
       notes: row.notes || '',
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  };
+
+  const hydrateIdea = (row) => {
+    if (!row) return null;
+    return {
+      id: row.id,
+      slug: row.slug,
+      title: row.title,
+      content: row.content || '',
+      kind: row.kind || 'idea',
+      status: row.status || 'inbox',
+      priority: row.priority || 'normal',
+      tags: safeJsonParse(row.tags_json, []),
+      linked_video_ids: safeJsonParse(row.linked_video_ids_json, []),
+      linked_note_ids: safeJsonParse(row.linked_note_ids_json, []),
+      linked_template_id: Number(row.linked_template_id || 0),
+      reference_urls: safeJsonParse(row.reference_urls_json, []),
+      pinned: Boolean(row.pinned),
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
@@ -161,18 +197,23 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     format: { table: 'clippro_formats', hydrate: hydrateFormat },
     music: { table: 'clippro_music_assets', hydrate: hydrateMusic },
     project: { table: 'clippro_projects', hydrate: hydrateProject },
+    idea: { table: 'clippro_ideas', hydrate: hydrateIdea },
   };
 
   // --- Templates ---
   function listClipProTemplates(filters = {}) {
     const rows = db.prepare('SELECT * FROM clippro_templates ORDER BY starred DESC, updated_at DESC, id DESC').all();
     const q = String(filters.q || '').trim().toLowerCase();
+    const assetType = String(filters.asset_type || '').trim().toLowerCase();
     return rows.map(hydrateTemplate).filter((item) => {
       if (filters.starred === '1' || filters.starred === true) {
         if (!item.starred) return false;
       }
+      if (assetType && assetType !== 'all' && item.asset_type !== assetType) {
+        return false;
+      }
       if (q) {
-        const hay = `${item.name} ${item.source_plugin} ${item.notes} ${item.tags.join(' ')}`.toLowerCase();
+        const hay = `${item.name} ${item.asset_type} ${item.source_plugin} ${item.notes} ${item.tags.join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -188,13 +229,18 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     const slug = String(input.slug || '').trim() || makeSlug('tpl', input.source_video_key || input.name || Date.now());
     const existing = db.prepare('SELECT * FROM clippro_templates WHERE slug = ?').get(slug);
     const name = String(input.name ?? existing?.name ?? '').trim().slice(0, 140) || '未命名模板';
+    const assetType = String(input.asset_type ?? existing?.asset_type ?? 'video_template').trim().slice(0, 32) || 'video_template';
     const sourcePlugin = String(input.source_plugin ?? existing?.source_plugin ?? 'manual').trim().slice(0, 48);
     const sourceVideoId = Number(input.source_video_id ?? existing?.source_video_id ?? 0) || 0;
     const sourceVideoKey = String(input.source_video_key ?? existing?.source_video_key ?? '').trim().slice(0, 180);
     const aspectRatio = String(input.aspect_ratio ?? existing?.aspect_ratio ?? '9:16').trim().slice(0, 16) || '9:16';
     const durationSec = Number(input.duration_sec ?? existing?.duration_sec ?? 0) || 0;
-    const previewImagePath = String(input.preview_image_path ?? existing?.preview_image_path ?? '').trim().slice(0, 500);
+    const previewImages = input.preview_images !== undefined ? normStrList(input.preview_images, 64) : safeJsonParse(existing?.preview_images_json, []);
+    const previewImagePath = String(input.preview_image_path ?? existing?.preview_image_path ?? previewImages[0] ?? '').trim().slice(0, 500);
     const manifestPath = String(input.manifest_path ?? existing?.manifest_path ?? '').trim().slice(0, 500);
+    const sourceFilePath = String(input.source_file_path ?? existing?.source_file_path ?? '').trim().slice(0, 500);
+    const packSource = String(input.pack_source ?? existing?.pack_source ?? 'local').trim().slice(0, 48) || 'local';
+    const spec = input.spec !== undefined ? normJsonObject(input.spec) : safeJsonParse(existing?.spec_json, {});
     const slots = input.slots !== undefined ? normJsonArray(input.slots, 64) : safeJsonParse(existing?.slots_json, []);
     const tags = input.tags !== undefined ? normStrList(input.tags, 20) : safeJsonParse(existing?.tags_json, []);
     const notes = String(input.notes ?? existing?.notes ?? '').trim().slice(0, 1000);
@@ -203,19 +249,25 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     if (existing) {
       db.prepare(`
         UPDATE clippro_templates
-        SET name = ?, source_plugin = ?, source_video_id = ?, source_video_key = ?, aspect_ratio = ?,
-            duration_sec = ?, preview_image_path = ?, manifest_path = ?, slots_json = ?, tags_json = ?,
+        SET name = ?, asset_type = ?, source_plugin = ?, source_video_id = ?, source_video_key = ?, aspect_ratio = ?,
+            duration_sec = ?, preview_image_path = ?, preview_images_json = ?, manifest_path = ?,
+            source_file_path = ?, pack_source = ?, spec_json = ?, slots_json = ?, tags_json = ?,
             notes = ?, starred = ?, updated_at = ?
         WHERE id = ?
       `).run(
         name,
+        assetType,
         sourcePlugin,
         sourceVideoId,
         sourceVideoKey,
         aspectRatio,
         durationSec,
         previewImagePath,
+        JSON.stringify(previewImages),
         manifestPath,
+        sourceFilePath,
+        packSource,
+        JSON.stringify(spec),
         JSON.stringify(slots),
         JSON.stringify(tags),
         notes,
@@ -227,19 +279,25 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     }
     const res = db.prepare(`
       INSERT INTO clippro_templates (
-        slug, name, source_plugin, source_video_id, source_video_key, aspect_ratio, duration_sec,
-        preview_image_path, manifest_path, slots_json, tags_json, notes, starred, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        slug, name, asset_type, source_plugin, source_video_id, source_video_key, aspect_ratio, duration_sec,
+        preview_image_path, preview_images_json, manifest_path, source_file_path, pack_source,
+        spec_json, slots_json, tags_json, notes, starred, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       slug,
       name,
+      assetType,
       sourcePlugin,
       sourceVideoId,
       sourceVideoKey,
       aspectRatio,
       durationSec,
       previewImagePath,
+      JSON.stringify(previewImages),
       manifestPath,
+      sourceFilePath,
+      packSource,
+      JSON.stringify(spec),
       JSON.stringify(slots),
       JSON.stringify(tags),
       notes,
@@ -390,6 +448,9 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     const author = String(input.author ?? existing?.author ?? '').trim().slice(0, 120);
     const platform = String(input.platform ?? existing?.platform ?? '').trim().slice(0, 32);
     const audioPath = String(input.audio_path ?? existing?.audio_path ?? '').trim().slice(0, 500);
+    const instrumentalPath = String(input.instrumental_path ?? existing?.instrumental_path ?? '').trim().slice(0, 500);
+    const vocalsPath = String(input.vocals_path ?? existing?.vocals_path ?? '').trim().slice(0, 500);
+    const separationModel = String(input.separation_model ?? existing?.separation_model ?? '').trim().slice(0, 120);
     const durationSec = Number(input.duration_sec ?? existing?.duration_sec ?? 0) || 0;
     const bpm = Number(input.bpm ?? existing?.bpm ?? 0) || 0;
     const beatConfidence = Number(input.beat_confidence ?? existing?.beat_confidence ?? 0) || 0;
@@ -404,6 +465,7 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       db.prepare(`
         UPDATE clippro_music_assets
         SET source_video_id = ?, source_video_key = ?, title = ?, author = ?, platform = ?, audio_path = ?,
+            instrumental_path = ?, vocals_path = ?, separation_model = ?,
             duration_sec = ?, bpm = ?, beat_confidence = ?, energy_profile_json = ?, beat_markers_json = ?,
             highlight_beats_json = ?, mood_tags_json = ?, compliance_note = ?, starred = ?, updated_at = ?
         WHERE id = ?
@@ -414,6 +476,9 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
         author,
         platform,
         audioPath,
+        instrumentalPath,
+        vocalsPath,
+        separationModel,
         durationSec,
         bpm,
         beatConfidence,
@@ -430,10 +495,11 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     }
     const res = db.prepare(`
       INSERT INTO clippro_music_assets (
-        slug, source_video_id, source_video_key, title, author, platform, audio_path, duration_sec,
+        slug, source_video_id, source_video_key, title, author, platform, audio_path,
+        instrumental_path, vocals_path, separation_model, duration_sec,
         bpm, beat_confidence, energy_profile_json, beat_markers_json, highlight_beats_json,
         mood_tags_json, compliance_note, starred, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       slug,
       sourceVideoId,
@@ -442,6 +508,9 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       author,
       platform,
       audioPath,
+      instrumentalPath,
+      vocalsPath,
+      separationModel,
       durationSec,
       bpm,
       beatConfidence,
@@ -490,35 +559,48 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     const slug = String(input.slug || '').trim() || makeSlug('prj', input.name || Date.now());
     const existing = db.prepare('SELECT * FROM clippro_projects WHERE slug = ?').get(slug);
     const name = String(input.name ?? existing?.name ?? '').trim().slice(0, 140) || '未命名剪辑工程';
+    const projectKind = String(input.project_kind ?? existing?.project_kind ?? 'video').trim().slice(0, 24) || 'video';
+    const targetEditor = String(input.target_editor ?? existing?.target_editor ?? 'popost').trim().slice(0, 32) || 'popost';
     const defaultDir = path.join(projectsDir, `${slug}.clippro`);
     const projectDir = String(input.project_dir ?? existing?.project_dir ?? defaultDir).trim().slice(0, 500);
+    const draftPath = String(input.draft_path ?? existing?.draft_path ?? '').trim().slice(0, 500);
     const templateId = Number(input.template_id ?? existing?.template_id ?? 0) || 0;
     const formatId = Number(input.format_id ?? existing?.format_id ?? 0) || 0;
     const musicAssetId = Number(input.music_asset_id ?? existing?.music_asset_id ?? 0) || 0;
+    const ideaId = Number(input.idea_id ?? existing?.idea_id ?? 0) || 0;
     const sourceVideoIds = input.source_video_ids !== undefined ? normIdList(input.source_video_ids) : safeJsonParse(existing?.source_video_ids_json, []);
     const sourceNoteIds = input.source_note_ids !== undefined ? normIdList(input.source_note_ids) : safeJsonParse(existing?.source_note_ids_json, []);
     const status = String(input.status ?? existing?.status ?? 'draft').trim().slice(0, 32) || 'draft';
     const outputVideoPath = String(input.output_video_path ?? existing?.output_video_path ?? '').trim().slice(0, 500);
+    const contactSheetPath = String(input.contact_sheet_path ?? existing?.contact_sheet_path ?? '').trim().slice(0, 500);
+    const qaReport = input.qa_report !== undefined ? normJsonObject(input.qa_report) : safeJsonParse(existing?.qa_report_json, {});
     const revision = Number(input.revision ?? (existing ? Number(existing.revision || 1) + 1 : 1)) || 1;
     const notes = String(input.notes ?? existing?.notes ?? '').trim().slice(0, 1000);
 
     if (existing) {
       db.prepare(`
         UPDATE clippro_projects
-        SET name = ?, project_dir = ?, template_id = ?, format_id = ?, music_asset_id = ?,
+        SET name = ?, project_kind = ?, target_editor = ?, project_dir = ?, draft_path = ?,
+            template_id = ?, format_id = ?, music_asset_id = ?, idea_id = ?,
             source_video_ids_json = ?, source_note_ids_json = ?, status = ?, output_video_path = ?,
-            revision = ?, notes = ?, updated_at = ?
+            contact_sheet_path = ?, qa_report_json = ?, revision = ?, notes = ?, updated_at = ?
         WHERE id = ?
       `).run(
         name,
+        projectKind,
+        targetEditor,
         projectDir,
+        draftPath,
         templateId,
         formatId,
         musicAssetId,
+        ideaId,
         JSON.stringify(sourceVideoIds),
         JSON.stringify(sourceNoteIds),
         status,
         outputVideoPath,
+        contactSheetPath,
+        JSON.stringify(qaReport),
         revision,
         notes,
         now,
@@ -528,20 +610,26 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     }
     const res = db.prepare(`
       INSERT INTO clippro_projects (
-        slug, name, project_dir, template_id, format_id, music_asset_id,
-        source_video_ids_json, source_note_ids_json, status, output_video_path, revision, notes, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        slug, name, project_kind, target_editor, project_dir, draft_path, template_id, format_id, music_asset_id, idea_id,
+        source_video_ids_json, source_note_ids_json, status, output_video_path, contact_sheet_path, qa_report_json, revision, notes, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       slug,
       name,
+      projectKind,
+      targetEditor,
       projectDir,
+      draftPath,
       templateId,
       formatId,
       musicAssetId,
+      ideaId,
       JSON.stringify(sourceVideoIds),
       JSON.stringify(sourceNoteIds),
       status,
       outputVideoPath,
+      contactSheetPath,
+      JSON.stringify(qaReport),
       revision,
       notes,
       now,
@@ -562,6 +650,106 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
 
   function deleteClipProProject(id) {
     return db.prepare('DELETE FROM clippro_projects WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  // --- Shared Work Ideas & Creativity Box ---
+  function listClipProIdeas(filters = {}) {
+    const rows = db.prepare('SELECT * FROM clippro_ideas ORDER BY pinned DESC, updated_at DESC, id DESC').all();
+    const q = String(filters.q || '').trim().toLowerCase();
+    const kind = String(filters.kind || '').trim().toLowerCase();
+    const status = String(filters.status || '').trim().toLowerCase();
+    return rows.map(hydrateIdea).filter((item) => {
+      if (kind && kind !== 'all' && item.kind !== kind) return false;
+      if (status && status !== 'all' && item.status !== status) return false;
+      if (q) {
+        const hay = `${item.title} ${item.content} ${item.kind} ${item.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function getClipProIdeaById(id) {
+    return hydrateIdea(db.prepare('SELECT * FROM clippro_ideas WHERE id = ?').get(Number(id)));
+  }
+
+  function upsertClipProIdea(input = {}) {
+    const now = new Date().toISOString();
+    const slug = String(input.slug || '').trim() || makeSlug('idea', input.title || Date.now());
+    const existing = db.prepare('SELECT * FROM clippro_ideas WHERE slug = ?').get(slug);
+    const title = String(input.title ?? existing?.title ?? '').trim().slice(0, 160) || '未命名创意';
+    const content = String(input.content ?? existing?.content ?? '').trim().slice(0, 8000);
+    const validKinds = ['idea', 'script', 'hook', 'ppt_outline', 'brief'];
+    const rawKind = String(input.kind ?? existing?.kind ?? 'idea').trim().toLowerCase();
+    const kind = validKinds.includes(rawKind) ? rawKind : 'idea';
+    const validStatuses = ['inbox', 'planned', 'in_progress', 'done'];
+    const rawStatus = String(input.status ?? existing?.status ?? 'inbox').trim().toLowerCase();
+    const status = validStatuses.includes(rawStatus) ? rawStatus : 'inbox';
+    const priority = String(input.priority ?? existing?.priority ?? 'normal').trim() === 'high' ? 'high' : 'normal';
+    const tags = input.tags !== undefined ? normStrList(input.tags, 16) : safeJsonParse(existing?.tags_json, []);
+    const linkedVideoIds = input.linked_video_ids !== undefined ? normIdList(input.linked_video_ids) : safeJsonParse(existing?.linked_video_ids_json, []);
+    const linkedNoteIds = input.linked_note_ids !== undefined ? normIdList(input.linked_note_ids) : safeJsonParse(existing?.linked_note_ids_json, []);
+    const linkedTemplateId = Number(input.linked_template_id ?? existing?.linked_template_id ?? 0) || 0;
+    const referenceUrls = input.reference_urls !== undefined ? normStrList(input.reference_urls, 16) : safeJsonParse(existing?.reference_urls_json, []);
+    const pinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : Number(existing?.pinned || 0);
+
+    if (existing) {
+      db.prepare(`
+        UPDATE clippro_ideas
+        SET title = ?, content = ?, kind = ?, status = ?, priority = ?, tags_json = ?,
+            linked_video_ids_json = ?, linked_note_ids_json = ?, linked_template_id = ?,
+            reference_urls_json = ?, pinned = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        title,
+        content,
+        kind,
+        status,
+        priority,
+        JSON.stringify(tags),
+        JSON.stringify(linkedVideoIds),
+        JSON.stringify(linkedNoteIds),
+        linkedTemplateId,
+        JSON.stringify(referenceUrls),
+        pinned,
+        now,
+        existing.id
+      );
+      return getClipProIdeaById(existing.id);
+    }
+    const res = db.prepare(`
+      INSERT INTO clippro_ideas (
+        slug, title, content, kind, status, priority, tags_json,
+        linked_video_ids_json, linked_note_ids_json, linked_template_id,
+        reference_urls_json, pinned, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      slug,
+      title,
+      content,
+      kind,
+      status,
+      priority,
+      JSON.stringify(tags),
+      JSON.stringify(linkedVideoIds),
+      JSON.stringify(linkedNoteIds),
+      linkedTemplateId,
+      JSON.stringify(referenceUrls),
+      pinned,
+      now,
+      now
+    );
+    return getClipProIdeaById(Number(res.lastInsertRowid));
+  }
+
+  function updateClipProIdea(id, patch = {}) {
+    const existing = db.prepare('SELECT * FROM clippro_ideas WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+    return upsertClipProIdea({ ...hydrateIdea(existing), ...patch, slug: existing.slug });
+  }
+
+  function deleteClipProIdea(id) {
+    return db.prepare('DELETE FROM clippro_ideas WHERE id = ?').run(Number(id)).changes > 0;
   }
 
   // --- Idempotent Zero-Copy Promotion from ClipVault Video -> ClipPro Shared Assets ---
@@ -670,11 +858,16 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
 
   function getClipProAssetsStats() {
     const countOf = (table) => Number(db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get()?.c || 0);
+    const pptTemplatesCount = Number(
+      db.prepare("SELECT COUNT(*) AS c FROM clippro_templates WHERE asset_type = 'ppt_template'").get()?.c || 0
+    );
     return {
       templates_count: countOf('clippro_templates'),
+      ppt_templates_count: pptTemplatesCount,
       formats_count: countOf('clippro_formats'),
       music_assets_count: countOf('clippro_music_assets'),
       projects_count: countOf('clippro_projects'),
+      ideas_count: countOf('clippro_ideas'),
     };
   }
 
@@ -682,6 +875,7 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     return {
       clippro_dir: clipproDir,
       stats: getClipProAssetsStats(),
+      ideas: listClipProIdeas(),
       templates: listClipProTemplates(),
       formats: listClipProFormats(),
       music_assets: listClipProMusicAssets(),
@@ -711,6 +905,11 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     upsertClipProProject,
     updateClipProProject,
     deleteClipProProject,
+    listClipProIdeas,
+    getClipProIdeaById,
+    upsertClipProIdea,
+    updateClipProIdea,
+    deleteClipProIdea,
     promoteVideoToClipProAssets,
     getClipProAssetsStats,
     getClipProAssetsOverview,

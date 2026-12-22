@@ -120,6 +120,7 @@ public static class DesktopBridgeScript
             detectEditors: () => invoke('clippro.detectEditors'),
             prepareHandoff: (videoId, editorId) => invoke('clippro.prepareHandoff', { videoId, editorId }),
             launchEditor: (editorId, workspaceDir) => invoke('clippro.launchEditor', { editorId, workspaceDir }),
+            openClipProDesktop: (tab) => invoke('clippro.openDesktop', { tab: tab || 'ideas' }),
           };
 
           // Sync native Win11 title bar dark/light mode with React UI data-theme attribute

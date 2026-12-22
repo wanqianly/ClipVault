@@ -115,10 +115,24 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
     const stats = store.getClipProAssetsStats();
     assert.deepEqual(stats, {
       templates_count: 1,
+      ppt_templates_count: 0,
       formats_count: 1,
       music_assets_count: 1,
       projects_count: 1,
+      ideas_count: 0,
     });
+
+    const idea = store.upsertClipProIdea({
+      title: '用 3 分钟拆解 AI 剪辑闭环',
+      content: '钩子：不再来回倒腾素材\n结构：收集 -> 拖拽模板 -> 剪映直出',
+      kind: 'script',
+      tags: ['AI剪辑', '爆款选题'],
+      linked_video_ids: [sampleVideoId],
+    });
+    assert.ok(idea.id > 0);
+    assert.equal(idea.kind, 'script');
+    assert.equal(store.getClipProAssetsStats().ideas_count, 1);
+    assert.equal(store.deleteClipProIdea(idea.id), true);
   });
 
   it('supports CRUD across all 4 shared tables and exposes clippro_assets_stats in getStats()', () => {

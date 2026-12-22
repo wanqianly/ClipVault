@@ -90,13 +90,34 @@ export function ReadingMusicPanel({
   const [draftTitle, setDraftTitle] = React.useState('');
   const [draftAuthor, setDraftAuthor] = React.useState('');
   const [savingMeta, setSavingMeta] = React.useState(false);
+  const [promotingClipPro, setPromotingClipPro] = React.useState(false);
+  const [promotedToClipPro, setPromotedToClipPro] = React.useState(false);
 
   React.useEffect(() => {
     setAudioPlaying(false);
     setAudioTime(0);
     setAudioDuration(0);
     setEditingMeta(false);
+    setPromotedToClipPro(false);
   }, [item.id, music?.local_audio_path]);
+
+  const handlePromoteMusicToClipPro = async () => {
+    setPromotingClipPro(true);
+    try {
+      await api.promoteVideoToClipPro(item.id, {
+        include_music: true,
+        include_format: true,
+        include_template: false,
+        create_project: false,
+      });
+      setPromotedToClipPro(true);
+      toast.success('已零拷贝同步至 ClipPro 共有音乐库与节奏规范');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '同步至 ClipPro 失败');
+    } finally {
+      setPromotingClipPro(false);
+    }
+  };
 
   const energy = React.useMemo(
     () => (Array.isArray(music?.energy_profile) ? music.energy_profile : []),
@@ -391,6 +412,20 @@ export function ReadingMusicPanel({
               <Download className="w-3.5 h-3.5" />
               <span>导出音轨 (.m4a)</span>
             </a>
+            <button
+              type="button"
+              disabled={promotingClipPro}
+              onClick={() => void handlePromoteMusicToClipPro()}
+              className={cn(
+                'inline-flex items-center gap-1 h-7.5 px-2.5 rounded-[8px] border text-[11.5px] font-semibold cursor-pointer transition-colors disabled:opacity-60',
+                promotedToClipPro
+                  ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'border-amber-500/35 bg-amber-500/12 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300'
+              )}
+            >
+              {promotingClipPro ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Music2 className="w-3.5 h-3.5" />}
+              <span>{promotedToClipPro ? '已存入 ClipPro 音乐库' : '存入 ClipPro 音乐库'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleCopyForClipPro()}

@@ -102,6 +102,9 @@ const DistilleryView = React.lazy(() =>
 const AiEditingHandoffModal = React.lazy(() =>
   import('./components/AduDirectorHandoffModal').then((m) => ({ default: m.AiEditingHandoffModal }))
 );
+const ClipProHubModal = React.lazy(() =>
+  import('./components/ClipProHubModal').then((m) => ({ default: m.ClipProHubModal }))
+);
 const StarFeedbackDialog = React.lazy(() =>
   import('./components/StarFeedbackDialog').then((m) => ({ default: m.StarFeedbackDialog }))
 );
@@ -211,6 +214,8 @@ export default function App() {
   const [recentDeletedIds, setRecentDeletedIds] = React.useState<number[]>([]);
   const bumpVaultRevision = React.useCallback(() => setVaultRevision((n) => n + 1), []);
   const [aiEditingOpen, setAiEditingOpen] = React.useState(false);
+  const [clipProHubOpen, setClipProHubOpen] = React.useState(false);
+  const clipProHubMounted = useStickyMounted(clipProHubOpen);
   const [distilledNotes, setDistilledNotes] = React.useState<DistilledNote[]>([]);
   const [drawerListOverride, setDrawerListOverride] = React.useState<VideoItem[] | null>(null);
   const [progress, setProgress] = React.useState<PenetrationProgress | null>(null);
@@ -1611,6 +1616,10 @@ export default function App() {
           onUpdateFilters={updateFilters}
           onOpenCreatorZone={handleOpenCreatorZone}
           onOpenCompoundStudio={handleOpenCompoundStudio}
+          onOpenClipProHub={() => {
+            rememberMotionOrigin('benchmark');
+            setClipProHubOpen(true);
+          }}
           onOpenDistillery={handleOpenDistillery}
           onOpenAiEditing={() => {
             rememberMotionOrigin('ai-editing');
@@ -2148,6 +2157,27 @@ export default function App() {
             context={{ kind: 'setup' }}
             onClose={() => setAiEditingOpen(false)}
             onOpenExternal={openExternalLink}
+          />
+        </React.Suspense>
+      )}
+
+      {/* Unified ClipPro Shared Hub (Ideas Box + Shared Assets + Compound Studio & AI Editing Bridges) */}
+      {clipProHubMounted && (
+        <React.Suspense fallback={null}>
+          <ClipProHubModal
+            open={clipProHubOpen}
+            stats={stats}
+            fxMode={fxMode}
+            onParticleTrigger={handleParticleTrigger}
+            onClose={() => setClipProHubOpen(false)}
+            onOpenCompoundStudio={handleOpenCompoundStudio}
+            onOpenAiEditing={() => {
+              rememberMotionOrigin('ai-editing');
+              setAiEditingOpen(true);
+            }}
+            onRefreshVault={async () => {
+              await fetchVaultMeta();
+            }}
           />
         </React.Suspense>
       )}

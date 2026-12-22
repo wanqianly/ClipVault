@@ -287,6 +287,24 @@ export function initDatabaseSchema(db) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS clippro_ideas (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT DEFAULT '',
+      kind TEXT DEFAULT 'idea',
+      status TEXT DEFAULT 'inbox',
+      priority TEXT DEFAULT 'normal',
+      tags_json TEXT DEFAULT '[]',
+      linked_video_ids_json TEXT DEFAULT '[]',
+      linked_note_ids_json TEXT DEFAULT '[]',
+      linked_template_id INTEGER DEFAULT 0,
+      reference_urls_json TEXT DEFAULT '[]',
+      pinned INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_videos_platform ON videos(platform);
     CREATE INDEX IF NOT EXISTS idx_videos_collected ON videos(collected_at DESC);
     CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category);
@@ -300,6 +318,7 @@ export function initDatabaseSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_clippro_formats_updated ON clippro_formats(starred DESC, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_clippro_music_updated ON clippro_music_assets(starred DESC, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_clippro_projects_updated ON clippro_projects(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_clippro_ideas_updated ON clippro_ideas(pinned DESC, updated_at DESC);
   `);
 
   // Safe migrations for existing ClipVault DBs
@@ -350,6 +369,34 @@ export function initDatabaseSchema(db) {
   if (!coldCols.has('user_deleted')) {
     db.exec('ALTER TABLE cold_archive ADD COLUMN user_deleted INTEGER DEFAULT 0;');
   }
+
+  // Safe migrations for ClipPro shared ecosystem tables (v4.0)
+  const ensureCols = (table, list) => {
+    const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+    for (const [col, def] of list) {
+      if (!existing.has(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
+    }
+  };
+  ensureCols('clippro_templates', [
+    ['asset_type', "TEXT DEFAULT 'video_template'"],
+    ['preview_images_json', "TEXT DEFAULT '[]'"],
+    ['spec_json', "TEXT DEFAULT '{}'"],
+    ['source_file_path', "TEXT DEFAULT ''"],
+    ['pack_source', "TEXT DEFAULT 'local'"],
+  ]);
+  ensureCols('clippro_music_assets', [
+    ['instrumental_path', "TEXT DEFAULT ''"],
+    ['vocals_path', "TEXT DEFAULT ''"],
+    ['separation_model', "TEXT DEFAULT ''"],
+  ]);
+  ensureCols('clippro_projects', [
+    ['project_kind', "TEXT DEFAULT 'video'"],
+    ['target_editor', "TEXT DEFAULT 'popost'"],
+    ['draft_path', "TEXT DEFAULT ''"],
+    ['qa_report_json', "TEXT DEFAULT '{}'"],
+    ['contact_sheet_path', "TEXT DEFAULT ''"],
+    ['idea_id', 'INTEGER DEFAULT 0'],
+  ]);
 
   const nowInit = new Date().toISOString();
   const seedPlat = db.prepare(`

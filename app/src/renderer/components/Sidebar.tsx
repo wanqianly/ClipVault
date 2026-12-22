@@ -5,13 +5,11 @@ import {
   Clock,
   Eye,
   EyeOff,
-  Flame,
   Gem,
   Inbox,
   Layers,
   Link2,
   Pin,
-  Scissors,
   Settings,
   Sparkles,
   Star,
@@ -34,6 +32,7 @@ interface SidebarProps {
   onUpdateFilters: (patch: Partial<FilterState>) => void;
   onOpenCreatorZone: (creatorId?: number | null) => void;
   onOpenCompoundStudio: () => void;
+  onOpenClipProHub?: () => void;
   onOpenDistillery: (noteId?: number | null) => void;
   onOpenAiEditing?: () => void;
   onFollowAuthor: (authorName: string, platform?: string) => void;
@@ -58,6 +57,7 @@ export const Sidebar = React.memo(function Sidebar({
   onUpdateFilters,
   onOpenCreatorZone,
   onOpenCompoundStudio,
+  onOpenClipProHub,
   onOpenDistillery,
   onOpenAiEditing,
   onFollowAuthor,
@@ -214,39 +214,6 @@ export const Sidebar = React.memo(function Sidebar({
           </div>
         </motion.button>
 
-        {/* v3.0 Compound Video Studio Entry (Strictly Isolated Benchmark & Deconstruct Domain) */}
-        <motion.button
-          type="button"
-          data-tour="compound-studio"
-          data-motion-target="benchmark"
-          whileHover={isBasicFx ? undefined : { y: -2, scale: 1.015 }}
-          whileTap={isBasicFx ? undefined : { scale: 0.96 }}
-          transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
-          onClick={onOpenCompoundStudio}
-          className="group w-full p-2.5 rounded-[12px] border border-amber-500/35 bg-gradient-to-br from-amber-500/12 via-fuchsia-500/8 to-[var(--cv-surface)] hover:border-amber-500 text-left transition-colors cursor-pointer shadow-xs"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--cv-ink)]">
-              <Flame className="w-3.5 h-3.5 text-amber-500" />
-              <span>复利视频工作站</span>
-            </span>
-            <span className="inline-flex items-center gap-1 font-mono-num text-[10.5px] px-1.5 py-0.5 rounded-full bg-amber-500 text-white font-semibold">
-              {(stats?.compound_stats?.queued_now_count ?? 0) > 0 && (
-                <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
-              )}
-              <span>{stats?.compound_stats?.videos_count ?? 0}</span>
-            </span>
-          </div>
-          <div className="mt-1 flex items-center justify-between gap-2">
-            <span className="text-[11px] text-[var(--cv-ink-2)] truncate">
-              {(stats?.compound_stats?.creators_count ?? 0) > 0 || (stats?.compound_stats?.videos_count ?? 0) > 0
-                ? `对标 ${stats?.compound_stats?.creators_count ?? 0} 位 · 已拆 ${stats?.compound_stats?.deconstructed_count ?? 0} 条`
-                : '对标博主 · 一键拆解复刻'}
-            </span>
-            <span className="text-[10px] font-medium text-amber-700 dark:text-amber-300 shrink-0">独立域</span>
-          </div>
-        </motion.button>
-
         {/* Personal Knowledge Distillery Entry (Permanent User-Owned Notes Pool — Survives Video Deletion!) */}
         <motion.button
           type="button"
@@ -277,32 +244,56 @@ export const Sidebar = React.memo(function Sidebar({
           </div>
         </motion.button>
 
-        {/* Open AI Editing Tools Hub Entry (Doubao/Codex, AduDirector, Remotion/FFmpeg, etc.) */}
-        {onOpenAiEditing && (
-          <motion.button
-            type="button"
-            data-tour="ai-editing-entry"
-            data-motion-target="ai-editing"
-            whileHover={isBasicFx ? undefined : { y: -1.5, scale: 1.01 }}
-            whileTap={isBasicFx ? undefined : { scale: 0.965 }}
-            transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
-            onClick={onOpenAiEditing}
-            className="group w-full px-2.5 py-2 rounded-[11px] border border-violet-500/35 bg-gradient-to-r from-violet-500/10 via-fuchsia-500/6 to-[var(--cv-surface)] hover:border-violet-500 text-left transition-colors cursor-pointer shadow-xs"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--cv-ink)]">
-                <Scissors className="w-3.5 h-3.5 text-violet-500" />
-                <span>接入 AI 剪辑工具</span>
+        {/* Unified ClipPro Shared Hub Entry (Merges Compound Studio + AI Editing + Shared Ideas/Assets) */}
+        <motion.button
+          type="button"
+          data-tour="compound-studio"
+          data-motion-target="benchmark"
+          whileHover={isBasicFx ? undefined : { y: -2, scale: 1.015 }}
+          whileTap={isBasicFx ? undefined : { scale: 0.96 }}
+          transition={isBasicFx ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 21 }}
+          onClick={() => (onOpenClipProHub ? onOpenClipProHub() : onOpenCompoundStudio())}
+          className="group w-full p-2.5 rounded-[12px] border border-amber-500/40 bg-gradient-to-br from-amber-500/14 via-orange-500/7 to-[var(--cv-surface)] hover:border-amber-500 text-left transition-colors cursor-pointer shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--cv-ink)]">
+              <img
+                src="./clippro-icon.png"
+                alt=""
+                className="w-4 h-4 rounded-[4px] shrink-0"
+              />
+              <span>ClipPro</span>
+            </span>
+            <span
+              data-tour="ai-editing-entry"
+              data-motion-target="ai-editing"
+              className="inline-flex items-center gap-1 font-mono-num text-[10.5px] px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 font-bold"
+            >
+              {(stats?.compound_stats?.queued_now_count ?? 0) > 0 && (
+                <span className="w-1.5 h-1.5 rounded-full bg-slate-950 animate-pulse" />
+              )}
+              <span>
+                {(stats?.clippro_assets_stats?.ideas_count ?? 0) +
+                  (stats?.clippro_assets_stats?.templates_count ?? 0) +
+                  (stats?.clippro_assets_stats?.music_assets_count ?? 0) +
+                  (stats?.compound_stats?.videos_count ?? 0)}
               </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 font-semibold shrink-0">
-                一键发 Agent
-              </span>
-            </div>
-            <div className="mt-0.5 text-[10.5px] text-[var(--cv-ink-muted)] truncate">
-              推荐豆包/Codex 剪辑 · 阿杜导演等
-            </div>
-          </motion.button>
-        )}
+            </span>
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--cv-ink-2)] truncate">
+              {(stats?.clippro_assets_stats?.ideas_count ?? 0) > 0 ||
+              (stats?.clippro_assets_stats?.templates_count ?? 0) > 0 ||
+              (stats?.clippro_assets_stats?.music_assets_count ?? 0) > 0 ||
+              (stats?.compound_stats?.videos_count ?? 0) > 0
+                ? `创意 ${stats?.clippro_assets_stats?.ideas_count ?? 0} · 资产 ${(stats?.clippro_assets_stats?.templates_count ?? 0) + (stats?.clippro_assets_stats?.music_assets_count ?? 0)} · 对标 ${stats?.compound_stats?.videos_count ?? 0}`
+                : '想法创意 · 模板音乐 · 剪辑直通'}
+            </span>
+            <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
+              {onOpenAiEditing ? '共有中枢' : 'ClipPro'}
+            </span>
+          </div>
+        </motion.button>
 
         {/* Same-Spot Density Toggle: 平常（精简聚焦） / 全部（完整展开） */}
         <div

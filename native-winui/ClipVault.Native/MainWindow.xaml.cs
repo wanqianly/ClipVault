@@ -378,6 +378,12 @@ public sealed partial class MainWindow : Window
                 return _editorBridge.LaunchEditor(ed, string.IsNullOrWhiteSpace(workspaceDir) ? null : workspaceDir);
             }
 
+            case "clippro.openDesktop":
+            {
+                var tab = GetString(args, "tab");
+                return await OpenOrFocusClipProDesktopAsync(string.IsNullOrWhiteSpace(tab) ? "ideas" : tab);
+            }
+
             default:
                 throw new NotSupportedException($"Unknown bridge method: {method}");
         }
@@ -536,6 +542,57 @@ public sealed partial class MainWindow : Window
         {
             var serverMjs = Path.Combine(dir.FullName, "app", "src", "server", "server.mjs");
             if (File.Exists(serverMjs)) return Path.Combine(dir.FullName, "app");
+            dir = dir.Parent;
+        }
+        return null;
+    }
+
+    private async Task<object> OpenOrFocusClipProDesktopAsync(string tab)
+    {
+        try
+        {
+            var focused = await ClipIpcBus.SendToPipeAsync(
+                "ClipPro.Desktop.Bus.v1",
+                new ClipIpcMessage { Type = "FocusClipPro", Payload = tab },
+                timeoutMs: 650);
+            if (focused) return new { ok = true, focused = true, launched = false };
+        }
+        catch { }
+
+        var exe = FindClipProDesktopExe();
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        {
+            return new { ok = false, error = "未找到 ClipPro.Desktop.exe，请先完成构建" };
+        }
+
+        try
+        {
+            var args = string.IsNullOrWhiteSpace(tab) ? string.Empty : $"--tab={tab}";
+            Process.Start(new ProcessStartInfo(exe, args)
+            {
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? string.Empty,
+                UseShellExecute = true,
+            });
+            return new { ok = true, focused = false, launched = true, exe };
+        }
+        catch (Exception ex)
+        {
+            return new { ok = false, error = ex.Message };
+        }
+    }
+
+    private static string? FindClipProDesktopExe()
+    {
+        var envExe = Environment.GetEnvironmentVariable("CLIPPRO_DESKTOP_EXE");
+        if (!string.IsNullOrWhiteSpace(envExe) && File.Exists(envExe)) return envExe;
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int i = 0; i < 10 && dir != null; i++)
+        {
+            var sibling = Path.Combine(dir.FullName, "ClipPro", "src", "ClipPro.Desktop", "bin", "Release", "net8.0-windows10.0.19041.0", "win-x64", "ClipPro.Desktop.exe");
+            if (File.Exists(sibling)) return sibling;
+            var siblingDbg = Path.Combine(dir.FullName, "ClipPro", "src", "ClipPro.Desktop", "bin", "Debug", "net8.0-windows10.0.19041.0", "win-x64", "ClipPro.Desktop.exe");
+            if (File.Exists(siblingDbg)) return siblingDbg;
             dir = dir.Parent;
         }
         return null;

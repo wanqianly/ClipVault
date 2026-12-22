@@ -651,7 +651,23 @@ const handleDistilleryRoutes = createDistilleryRoutes({
   isInsideDir,
 });
 
-const handleClipProAssetsRoutes = createClipProAssetsRoutes();
+const handleClipProAssetsRoutes = createClipProAssetsRoutes({
+  APP_ROOT,
+  MEDIA_DIR,
+  CLIPPRO_DIR,
+  CLIPPRO_PLUGINS_DIR: RUNTIME.clipproPluginsDir,
+  CLIPPRO_TEMPLATES_DIR: RUNTIME.clipproTemplatesDir,
+  CLIPPRO_PROJECTS_DIR: RUNTIME.clipproProjectsDir,
+});
+
+const CLIPPRO_STUDIO_DIST = (() => {
+  const candidates = [
+    process.env.CLIPPRO_STUDIO_DIST || '',
+    path.resolve(APP_ROOT, '..', '..', 'ClipPro', 'studio-ui', 'dist'),
+    path.resolve(APP_ROOT, '..', 'ClipPro', 'studio-ui', 'dist'),
+  ].filter(Boolean);
+  return candidates.find((d) => fs.existsSync(d)) || candidates[0] || '';
+})();
 
 const handleBackupRepairRoutes = createBackupRepairRoutes({
   APP_ROOT,
@@ -906,6 +922,41 @@ const server = http.createServer(async (req, res) => {
     // Serve local keyframe images & optional saved MP4 videos safely (with HTTP Range for instant seeking!)
     if (method === 'GET' && pathname.startsWith('/api/media/')) {
       return serveRangedMedia(MEDIA_DIR, pathname.slice('/api/media/'.length));
+    }
+
+    // Serve ClipPro generated previews (PPT slides, Contact Sheets, separated audio stems, Popost motion HTML) safely
+    if (method === 'GET' && pathname.startsWith('/clippro-files/')) {
+      return serveRangedMedia(CLIPPRO_DIR, pathname.slice('/clippro-files/'.length));
+    }
+
+    // Serve ClipPro standalone Studio Web UI (hosted by the same local engine for real-time SSE + zero-copy interop!)
+    if (method === 'GET' && (pathname === '/clippro-studio' || pathname.startsWith('/clippro-studio/'))) {
+      const studioDir = [
+        process.env.CLIPPRO_STUDIO_DIST || '',
+        CLIPPRO_STUDIO_DIST,
+        path.resolve(APP_ROOT, '..', '..', 'ClipPro', 'studio-ui', 'dist'),
+      ].find((d) => d && fs.existsSync(d));
+      if (studioDir) {
+        const subRaw = pathname === '/clippro-studio' ? '/' : pathname.slice('/clippro-studio'.length);
+        const decoded = subRaw === '/' ? 'index.html' : safeDecodeUri(subRaw);
+        if (decoded === null) return sendJson(res, 400, { error: 'Bad Request' });
+        const rel = decoded.replace(/^\/+/, '') || 'index.html';
+        const resolved = path.resolve(studioDir, rel);
+        const target = isInsideDir(resolved, studioDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
+          ? resolved
+          : path.join(studioDir, 'index.html');
+        if (fs.existsSync(target)) {
+          res.writeHead(200, {
+            'Content-Type': MIME[path.extname(target).toLowerCase()] || 'application/octet-stream',
+            'Cache-Control': rel.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+          });
+          const stream = fs.createReadStream(target);
+          res.on('close', () => stream.destroy());
+          stream.pipe(res);
+          return;
+        }
+      }
+      return sendJson(res, 503, { error: 'ClipPro Studio UI 尚未构建，请先构建 ClipPro/studio-ui' });
     }
 
     // Serve built-in showcase demo video & keyframes safely (with HTTP Range 206 streaming!)

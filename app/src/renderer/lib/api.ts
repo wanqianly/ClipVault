@@ -484,6 +484,14 @@ export interface VaultStats {
   creator_zone_count?: number;
   compound_stats?: CompoundStats;
   distillery_stats?: DistilleryStats;
+  clippro_assets_stats?: {
+    templates_count: number;
+    ppt_templates_count?: number;
+    formats_count: number;
+    music_assets_count: number;
+    projects_count: number;
+    ideas_count?: number;
+  };
   recent_logs: ImportLog[];
   recent_runs: PenetrationRun[];
 }
@@ -1320,4 +1328,119 @@ export const api = {
       body: JSON.stringify({ filename: opts.filename || '' }),
     });
   },
+  getClipProOverview: () =>
+    reqJson<{
+      ok: boolean;
+      clippro_dir: string;
+      stats: {
+        templates_count: number;
+        ppt_templates_count: number;
+        formats_count: number;
+        music_assets_count: number;
+        projects_count: number;
+        ideas_count: number;
+      };
+      ideas: ClipProIdea[];
+      templates: ClipProTemplate[];
+      formats: ClipProFormat[];
+      music_assets: ClipProMusicAsset[];
+      projects: ClipProProject[];
+    }>('/api/clippro/overview'),
+  createClipProIdea: (payload: Partial<ClipProIdea>) =>
+    reqJson<{ ok: boolean; idea: ClipProIdea }>('/api/clippro/ideas', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateClipProIdea: (id: number, patch: Partial<ClipProIdea>) =>
+    reqJson<{ ok: boolean; idea: ClipProIdea }>(`/api/clippro/ideas/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  deleteClipProIdea: (id: number) =>
+    reqJson<{ ok: boolean; deleted: boolean }>(`/api/clippro/ideas/${id}`, { method: 'DELETE' }),
+  promoteVideoToClipPro: (
+    videoId: number,
+    opts?: { include_music?: boolean; include_format?: boolean; include_template?: boolean; create_project?: boolean }
+  ) =>
+    reqJson<{ ok: boolean; promoted: Record<string, unknown> }>(`/api/clippro/promote-video/${videoId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts || {}),
+    }),
 };
+
+export interface ClipProIdea {
+  id: number;
+  slug: string;
+  title: string;
+  content: string;
+  kind: 'idea' | 'script' | 'hook' | 'ppt_outline' | 'brief';
+  status: 'inbox' | 'planned' | 'in_progress' | 'done';
+  priority: 'normal' | 'high';
+  tags: string[];
+  linked_video_ids: number[];
+  linked_note_ids: number[];
+  linked_template_id: number;
+  reference_urls: string[];
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ClipProTemplate {
+  id: number;
+  slug: string;
+  name: string;
+  asset_type: 'video_template' | 'ppt_template' | 'popost_template' | 'motion_template' | string;
+  source_plugin: string;
+  aspect_ratio: string;
+  duration_sec: number;
+  preview_image_path: string;
+  preview_images: string[];
+  tags: string[];
+  notes: string;
+  starred: boolean;
+  updated_at: string;
+}
+
+export interface ClipProFormat {
+  id: number;
+  name: string;
+  aspect_ratio: string;
+  fps: number;
+  resolution: string;
+  hook_type: string;
+  pacing_bpm: number;
+  notes: string;
+  updated_at: string;
+}
+
+export interface ClipProMusicAsset {
+  id: number;
+  title: string;
+  author: string;
+  platform: string;
+  audio_path: string;
+  instrumental_path?: string;
+  vocals_path?: string;
+  duration_sec: number;
+  bpm: number;
+  beat_confidence: number;
+  highlight_beats_sec: number[];
+  updated_at: string;
+}
+
+export interface ClipProProject {
+  id: number;
+  name: string;
+  project_kind?: string;
+  target_editor?: string;
+  project_dir: string;
+  draft_path?: string;
+  status: string;
+  revision: number;
+  notes: string;
+  updated_at: string;
+}
