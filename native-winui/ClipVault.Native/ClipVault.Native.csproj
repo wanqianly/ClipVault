@@ -23,7 +23,6 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250401001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.22621.3233" />
-    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.3.1" />
     <Manifest Include="$(ApplicationManifest)" />
   </ItemGroup>
 
@@ -34,7 +33,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\ClipPro\src\ClipEcosystem.Core\ClipEcosystem.Core.csproj" />
-    <ProjectReference Include="..\..\..\ClipPro\src\ClipEcosystem.UI\ClipEcosystem.UI.csproj" />
     <ProjectReference Include="..\..\..\ClipPro\src\ClipPro.Engine\ClipPro.Engine.csproj" />
   </ItemGroup>
 </Project>
