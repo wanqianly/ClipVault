@@ -6,6 +6,7 @@
     <RootNamespace>ClipVault.Native</RootNamespace>
     <AssemblyName>ClipVault.Native</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\app\build\icon.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
@@ -27,7 +28,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\..\app\build\icon.ico" Link="Assets\icon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\app\build\icon.png" Link="Assets\icon.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\..\ClipPro\src\ClipEcosystem.Core\ClipEcosystem.Core.csproj" />
     <ProjectReference Include="..\..\..\ClipPro\src\ClipEcosystem.UI\ClipEcosystem.UI.csproj" />
+    <ProjectReference Include="..\..\..\ClipPro\src\ClipPro.Engine\ClipPro.Engine.csproj" />
   </ItemGroup>
 </Project>

@@ -10,10 +10,11 @@
     </Grid.RowDefinitions>
 
     <!-- Custom Mica Title Bar -->
-    <Grid x:Name="TitleBarDragArea" Grid.Row="0" Padding="14,0,14,0">
+    <Grid x:Name="TitleBarDragArea" Grid.Row="0" Padding="12,0,14,0">
       <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <TextBlock Text="ClipVault" FontSize="12.5" FontWeight="SemiBold" Opacity="0.9" />
-        <TextBlock Text="纯原生 Win11 · 零倒腾互通版" FontSize="11.5" Opacity="0.55" />
+        <Image x:Name="TitleBarIcon" Width="18" Height="18" Stretch="Uniform" />
+        <TextBlock Text="ClipVault" FontSize="12.5" FontWeight="SemiBold" Opacity="0.92" />
+        <TextBlock Text="纯原生 Win11 · 阿杜 / Popost / 剪映直通版" FontSize="11.5" Opacity="0.58" />
       </StackPanel>
     </Grid>
 

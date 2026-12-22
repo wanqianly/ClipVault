@@ -30,6 +30,8 @@ internal sealed class ReadingStudioView : Grid, IDisposable
     private VideoRecord _video;
     private int _activeTab; // 0=重点, 1=深度, 2=热评, 3=逐字稿, 4=音乐节拍
     private bool _portraitFit;
+    private ColumnDefinition? _leftColDef;
+    private ColumnDefinition? _rightColDef;
     private MediaPlayer? _videoPlayer;
     private MediaPlayer? _audioPlayer;
     private DispatcherTimer? _posTimer;
@@ -155,6 +157,28 @@ internal sealed class ReadingStudioView : Grid, IDisposable
             ViewHelpers.CopyText(prompt);
             _onNotify("已复制核心思想到剪贴板，可直接发给 Agent");
         }, 11));
+        right.Children.Add(ViewHelpers.BuildPillButton("沉淀笔记", _palette, false, () =>
+        {
+            if (_readOnlySelfTest) return;
+            _store.UpsertDistilledNote(new DistilledNoteRecord
+            {
+                Title = _video.Title,
+                Summary = _video.Tldr,
+                Category = _video.EffectiveCategory,
+                ContentMd = $"# {_video.Title}\n\n> {_video.Tldr}\n\n## 核心重点\n{string.Join("\n", _video.KeyPoints.Select(k => $"- {k}"))}\n",
+            });
+            _onChanged();
+            _onNotify("已沉淀到个人沉淀池（删原视频不丢）");
+        }, 11));
+        right.Children.Add(ViewHelpers.BuildPillButton("回收", _palette, false, () =>
+        {
+            if (_readOnlySelfTest) return;
+            _store.DeleteVideoSoftOrHard(_video.Id, permanent: false);
+            _onChanged();
+            _onNotify("已移入回收站");
+            Dispose();
+            _onClose();
+        }, 11));
         right.Children.Add(ViewHelpers.BuildPillButton("纳入 ClipPro", _palette, false, () => _ = ShowPromoteDialogAsync(), 11));
         right.Children.Add(ViewHelpers.BuildPillButton("去剪辑 →", _palette, true, () =>
         {
@@ -172,8 +196,10 @@ internal sealed class ReadingStudioView : Grid, IDisposable
     private void BuildSplitBody()
     {
         var split = new Grid { ColumnSpacing = 14, Padding = new Thickness(16, 12, 16, 14) };
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        _leftColDef = new ColumnDefinition { Width = new GridLength(_portraitFit ? 0.62 : 1.05, GridUnitType.Star) };
+        _rightColDef = new ColumnDefinition { Width = new GridLength(_portraitFit ? 1.38 : 1.0, GridUnitType.Star) };
+        split.ColumnDefinitions.Add(_leftColDef);
+        split.ColumnDefinitions.Add(_rightColDef);
 
         // Left: Native Media Stage + Keyframe Filmstrip
         var leftCard = new Border
@@ -246,11 +272,19 @@ internal sealed class ReadingStudioView : Grid, IDisposable
                 if (_videoPlayer?.PlaybackSession != null) _videoPlayer.PlaybackSession.PlaybackRate = speed;
             }, 11));
         }
-        ctrlRow.Children.Add(ViewHelpers.BuildPillButton(_portraitFit ? "竖屏适配: 开" : "竖屏适配: 关", _palette, _portraitFit, () =>
+        Button? portraitBtn = null;
+        portraitBtn = ViewHelpers.BuildPillButton(_portraitFit ? "竖屏适配: 开" : "竖屏适配: 关", _palette, _portraitFit, () =>
         {
             _portraitFit = !_portraitFit;
-            _onNotify(_portraitFit ? "已切换竖屏适配" : "已恢复默认画幅");
-        }, 11));
+            if (_leftColDef != null && _rightColDef != null)
+            {
+                _leftColDef.Width = new GridLength(_portraitFit ? 0.62 : 1.05, GridUnitType.Star);
+                _rightColDef.Width = new GridLength(_portraitFit ? 1.38 : 1.0, GridUnitType.Star);
+            }
+            if (portraitBtn != null) portraitBtn.Content = _portraitFit ? "竖屏适配: 开" : "竖屏适配: 关";
+            _onNotify(_portraitFit ? "已切换竖屏双栏紧凑适配" : "已恢复默认画幅比例");
+        }, 11);
+        ctrlRow.Children.Add(portraitBtn);
         ctrlRow.Children.Add(ViewHelpers.BuildPillButton("编辑卡片", _palette, false, () => _ = ShowEditVideoDialogAsync(), 11));
         SetRow(ctrlRow, 1);
         leftStack.Children.Add(ctrlRow);

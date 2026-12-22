@@ -3,6 +3,8 @@ using ClipEcosystem.Core.Data;
 using ClipEcosystem.Core.Models;
 using ClipEcosystem.UI.Controls;
 using ClipEcosystem.UI.Theme;
+using ClipPro.Engine.Bridge;
+using ClipPro.Engine.Plugins;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,9 +17,10 @@ internal sealed class ClipProAssetsView : Grid
     private readonly ClipEcosystemStore _store;
     private readonly ClipThemePalette _palette;
     private readonly ClipFxMode _fxMode;
+    private readonly MatureEditorBridge _bridge;
+    private readonly PluginLockManager _pluginMgr = new();
     private readonly bool _readOnlySelfTest;
     private readonly Action _onChanged;
-    private readonly Action _onLaunchClipPro;
     private readonly Action<string> _onNotify;
 
     private int _activeTab; // 0=音乐, 1=模板, 2=格式, 3=工程
@@ -30,25 +33,62 @@ internal sealed class ClipProAssetsView : Grid
         ClipEcosystemStore store,
         ClipThemePalette palette,
         ClipFxMode fxMode,
+        MatureEditorBridge bridge,
         bool readOnlySelfTest,
         Action onChanged,
-        Action onLaunchClipPro,
         Action<string> onNotify)
     {
         _paths = paths;
         _store = store;
         _palette = palette;
         _fxMode = fxMode;
+        _bridge = bridge;
         _readOnlySelfTest = readOnlySelfTest;
         _onChanged = onChanged;
-        _onLaunchClipPro = onLaunchClipPro;
         _onNotify = onNotify;
 
         Padding = new Thickness(18, 14, 18, 18);
         RowSpacing = 12;
-        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Hero overview
+        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Hero overview + mature editors bar
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Tabs
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // List
+
+        var heroStack = new StackPanel { Spacing = 10 };
+        var heroGrid = new Grid { ColumnSpacing = 12 };
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var left = new StackPanel { Spacing = 4 };
+        left.Children.Add(new TextBlock { Text = "ClipPro 资产枢纽（零拷贝直连成熟剪辑器）", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = palette.InkBrush });
+        _summaryText.Foreground = palette.Ink2Brush;
+        left.Children.Add(_summaryText);
+        SetColumn(left, 0);
+        heroGrid.Children.Add(left);
+
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        right.Children.Add(ViewHelpers.BuildPillButton("🧩 插件版本锁", palette, false, () => _ = ShowPluginsDialogAsync()));
+        right.Children.Add(ViewHelpers.BuildPillButton("新建格式规范", palette, false, () => _ = ShowNewFormatDialogAsync()));
+        right.Children.Add(ViewHelpers.BuildPillButton("打开共享目录", palette, true, () => ViewHelpers.OpenInExplorer(_paths.ClipProDir)));
+        SetColumn(right, 1);
+        heroGrid.Children.Add(right);
+        heroStack.Children.Add(heroGrid);
+
+        // Mature editors status strip
+        var editors = _bridge.DetectInstalledEditors(_paths);
+        var editorStrip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var ed in editors)
+        {
+            var icon = ed.Id switch { "adudir" => "🎬", "popost" => "🎨", "jianying" => "✂", _ => "🧰" };
+            var stateText = ed.IsAvailable ? $"{icon} {ed.Name} · 已就绪" : $"{icon} {ed.Name} · 待同步";
+            var btn = ViewHelpers.BuildPillButton(stateText, palette, ed.IsAvailable && ed.Id is "adudir" or "jianying", () =>
+            {
+                if (!ed.IsAvailable) { _ = ShowPluginsDialogAsync(); return; }
+                _bridge.LaunchEditor(ed, ed.Category == "desktop_nle" ? null : ed.PathOrDir);
+                _onNotify($"已打开 {ed.Name}");
+            }, 11.5);
+            editorStrip.Children.Add(btn);
+        }
+        heroStack.Children.Add(new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, Content = editorStrip });
 
         var hero = new Border
         {
@@ -57,26 +97,8 @@ internal sealed class ClipProAssetsView : Grid
             Background = palette.SurfaceBrush,
             BorderBrush = palette.BorderBrush,
             BorderThickness = new Thickness(1),
+            Child = heroStack,
         };
-        var heroGrid = new Grid { ColumnSpacing = 12 };
-        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var left = new StackPanel { Spacing = 4 };
-        left.Children.Add(new TextBlock { Text = "ClipPro 共享资产枢纽（零导出 · 零复制直通）", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = palette.InkBrush });
-        _summaryText.Foreground = palette.Ink2Brush;
-        left.Children.Add(_summaryText);
-        SetColumn(left, 0);
-        heroGrid.Children.Add(left);
-
-        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        right.Children.Add(ViewHelpers.BuildPillButton("打开共享目录", palette, false, () => ViewHelpers.OpenInExplorer(_paths.ClipProDir)));
-        right.Children.Add(ViewHelpers.BuildPillButton("新建格式规范", palette, false, () => _ = ShowNewFormatDialogAsync()));
-        right.Children.Add(ViewHelpers.BuildPillButton("启动 ClipPro ↗", palette, true, _onLaunchClipPro));
-        SetColumn(right, 1);
-        heroGrid.Children.Add(right);
-
-        hero.Child = heroGrid;
         SetRow(hero, 0);
         Children.Add(hero);
 
@@ -93,7 +115,7 @@ internal sealed class ClipProAssetsView : Grid
     public void Refresh()
     {
         var stats = _store.GetAssetsStats();
-        _summaryText.Text = $"音乐节拍 {stats.MusicAssetsCount} · 模板 {stats.TemplatesCount} · 格式规范 {stats.FormatsCount} · 关联工程 {stats.ProjectsCount}  |  共享库：{_paths.DbPath}";
+        _summaryText.Text = $"音乐节拍 {stats.MusicAssetsCount} · 模板 {stats.TemplatesCount} · 格式规范 {stats.FormatsCount} · 剪辑工程 {stats.ProjectsCount}  |  零拷贝共享库";
 
         _tabBar.Children.Clear();
         var tabs = new[]
@@ -138,7 +160,7 @@ internal sealed class ClipProAssetsView : Grid
         var items = _store.ListMusicAssets();
         if (items.Count == 0)
         {
-            stack.Children.Add(BuildEmptyCard("尚未纳入音乐资产", "打开任意含真实音轨的视频 → 点击「纳入 ClipPro」或「收入 ClipPro 音乐池」，无需复制音频文件，双端立即可用。"));
+            stack.Children.Add(BuildEmptyCard("尚未纳入音乐资产", "打开任意含真实音轨的视频 → 点击「纳入 ClipPro」或「去剪辑 →」，零拷贝引用原 audio.m4a 与 BPM 节拍，阿杜导演 / 剪映 / Popost 立即可用。"));
             return;
         }
         foreach (var m in items)
@@ -147,13 +169,12 @@ internal sealed class ClipProAssetsView : Grid
             wave.ApplyTheme(_palette);
             wave.UpdateData(m.EnergyProfile, m.HighlightBeatsSec, m.DurationSec, 0);
 
-            var card = BuildAssetCard(
+            stack.Children.Add(BuildAssetCard(
                 $"♪ {m.Title}",
                 $"作者：{m.Author} · 平台：{ViewHelpers.PlatformLabel(m.Platform)} · BPM {(m.Bpm > 0 ? $"{m.Bpm:0.#}" : "—")} · 置信度 {(m.BeatConfidence * 100):0}%",
                 m.ComplianceNote,
                 wave,
-                () => { if (!_readOnlySelfTest) { _store.DeleteMusicAsset(m.Id); Refresh(); _onChanged(); _onNotify("已移除音乐资产（不删除原视频）"); } });
-            stack.Children.Add(card);
+                () => { if (!_readOnlySelfTest) { _store.DeleteMusicAsset(m.Id); Refresh(); _onChanged(); _onNotify("已移除音乐资产（不删除原视频）"); } }));
         }
     }
 
@@ -162,14 +183,14 @@ internal sealed class ClipProAssetsView : Grid
         var items = _store.ListTemplates();
         if (items.Count == 0)
         {
-            stack.Children.Add(BuildEmptyCard("暂无模板资产", "在 ClipPro 中用 Popost / 阿杜导演复刻出的模板会自动回显到这里；也可以在 ClipVault 放映室直接登记参考视频为待复刻模板。"));
+            stack.Children.Add(BuildEmptyCard("暂无模板资产", "已安装的 Popost 与阿杜导演 (.motion) 模板会在「插件版本锁」中按需同步，也可以在放映室将任意参考视频登记为待复刻模板。"));
             return;
         }
         foreach (var t in items)
         {
             stack.Children.Add(BuildAssetCard(
                 $"🧩 {t.Name}",
-                $"来源插件：{t.SourcePlugin} · 画幅：{t.AspectRatio} · 时长：{t.DurationSec:0.#}s · 变量槽：{t.Slots.Count}",
+                $"来源插件：{t.SourcePlugin} · 画幅：{t.AspectRatio} · 时长：{t.DurationSec:0.#}s",
                 t.Notes,
                 null,
                 () => { if (!_readOnlySelfTest) { _store.DeleteTemplate(t.Id); Refresh(); _onChanged(); } }));
@@ -200,19 +221,18 @@ internal sealed class ClipProAssetsView : Grid
         var items = _store.ListProjects();
         if (items.Count == 0)
         {
-            stack.Children.Add(BuildEmptyCard("暂无关联剪辑工程", "在放映室点击「去剪辑 →」或在沉淀池点击「送进 ClipPro 当脚本 →」，工程会自动出现在这里，成片路径也会实时回写。"));
+            stack.Children.Add(BuildEmptyCard("暂无剪辑直通工程", "在双栏放映室点击「去剪辑 →」选择阿杜导演 / Popost / 剪映专业版，会自动生成硬链接零拷贝素材包、SRT 字幕和节拍标记。"));
             return;
         }
         foreach (var p in items)
         {
-            var card = BuildAssetCard(
+            stack.Children.Add(BuildAssetCard(
                 $"🎬 {p.Name}",
                 $"状态：{p.Status} · 版本：rev {p.Revision} · 成片：{(string.IsNullOrWhiteSpace(p.OutputVideoPath) ? "待导出" : p.OutputVideoPath)}",
                 p.Notes,
                 null,
                 () => { if (!_readOnlySelfTest) { _store.DeleteProject(p.Id); Refresh(); _onChanged(); } },
-                () => ViewHelpers.OpenInExplorer(p.ProjectDir));
-            stack.Children.Add(card);
+                () => ViewHelpers.OpenInExplorer(p.ProjectDir)));
         }
     }
 
@@ -230,7 +250,7 @@ internal sealed class ClipProAssetsView : Grid
         head.Children.Add(info);
 
         var ops = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Top };
-        if (onOpenFolder != null) ops.Children.Add(ViewHelpers.BuildPillButton("目录", _palette, false, onOpenFolder, 11));
+        if (onOpenFolder != null) ops.Children.Add(ViewHelpers.BuildPillButton("打开目录", _palette, false, onOpenFolder, 11));
         ops.Children.Add(ViewHelpers.BuildPillButton("移除", _palette, false, onDelete, 11));
         SetColumn(ops, 1);
         head.Children.Add(ops);
@@ -251,25 +271,64 @@ internal sealed class ClipProAssetsView : Grid
         };
     }
 
-    private Border BuildEmptyCard(string title, string desc)
+    private Border BuildEmptyCard(string title, string desc) => new()
     {
-        return new Border
+        Padding = new Thickness(24),
+        CornerRadius = new CornerRadius(14),
+        Background = _palette.SurfaceBrush,
+        BorderBrush = _palette.BorderBrush,
+        BorderThickness = new Thickness(1),
+        Child = new StackPanel
         {
-            Padding = new Thickness(24),
-            CornerRadius = new CornerRadius(14),
-            Background = _palette.SurfaceBrush,
-            BorderBrush = _palette.BorderBrush,
-            BorderThickness = new Thickness(1),
-            Child = new StackPanel
+            Spacing = 6,
+            Children =
             {
-                Spacing = 6,
+                new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = _palette.InkBrush },
+                new TextBlock { Text = desc, FontSize = 12.5, Foreground = _palette.InkMutedBrush, TextWrapping = TextWrapping.Wrap },
+            },
+        },
+    };
+
+    private async Task ShowPluginsDialogAsync()
+    {
+        var lockPath = FindSiblingClipProFile("plugins-lock.json");
+        var lockFile = _pluginMgr.LoadLock(lockPath);
+        var stack = new StackPanel { Spacing = 10, Width = 500 };
+        stack.Children.Add(new TextBlock { Text = "零捆绑政策：第三方开源项目（阿杜导演 / MEP / Popost）均按已验证 Commit SHA 隔离安装在本地数据目录，绝不污染软件源码。", FontSize = 12, Foreground = _palette.InkMutedBrush, TextWrapping = TextWrapping.Wrap });
+        foreach (var entry in lockFile.Plugins)
+        {
+            var (installed, sha, localPath) = _pluginMgr.InspectLocalInstall(entry, _paths);
+            var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.Children.Add(new StackPanel
+            {
+                Spacing = 2,
                 Children =
                 {
-                    new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = _palette.InkBrush },
-                    new TextBlock { Text = desc, FontSize = 12.5, Foreground = _palette.InkMutedBrush, TextWrapping = TextWrapping.Wrap },
+                    new TextBlock { Text = $"{entry.Name} ({entry.Id})", FontWeight = FontWeights.SemiBold, Foreground = _palette.InkBrush, FontSize = 13 },
+                    new TextBlock { Text = $"{(installed ? "✅ 已装本机" : "○ 未安装")} · 锁定 {ShortSha(entry.VerifiedRef)} · 当前 {ShortSha(sha)}", FontSize = 11.5, Foreground = installed ? _palette.DoneBrush : _palette.InkMutedBrush },
                 },
-            },
-        };
+            });
+            var opBtn = ViewHelpers.BuildPillButton(installed ? "打开目录" : "一键拉取", _palette, !installed && !string.IsNullOrEmpty(entry.VerifiedRef), async () =>
+            {
+                if (installed) { ViewHelpers.OpenInExplorer(localPath); return; }
+                _onNotify($"正在拉取官方锁定版 {entry.Id}…");
+                var (_, msg, _) = await _pluginMgr.InstallOrSyncPluginAsync(entry, _paths);
+                _onNotify(msg);
+            }, 11);
+            SetColumn(opBtn, 1);
+            row.Children.Add(opBtn);
+            stack.Children.Add(new Border
+            {
+                Padding = new Thickness(12),
+                CornerRadius = new CornerRadius(10),
+                Background = _palette.InsetBrush,
+                Child = row,
+            });
+        }
+        var dlg = new ContentDialog { Title = "成熟开源插件生态（隔离目录）", Content = stack, CloseButtonText = "关闭", XamlRoot = XamlRoot };
+        await dlg.ShowAsync();
     }
 
     private async Task ShowNewFormatDialogAsync()
@@ -304,7 +363,23 @@ internal sealed class ClipProAssetsView : Grid
             _activeTab = 2;
             Refresh();
             _onChanged();
-            _onNotify("已新增格式规范，ClipPro 立即可选用");
+            _onNotify("已新增格式规范");
         }
+    }
+
+    private static string ShortSha(string sha) => string.IsNullOrWhiteSpace(sha) ? "待验证" : (sha.Length > 10 ? sha[..10] : sha);
+
+    private static string FindSiblingClipProFile(string fileName)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int i = 0; i < 10 && dir != null; i++)
+        {
+            var p1 = Path.Combine(dir.FullName, "ClipPro", fileName);
+            if (File.Exists(p1)) return p1;
+            var p2 = Path.Combine(dir.FullName, fileName);
+            if (File.Exists(p2)) return p2;
+            dir = dir.Parent;
+        }
+        return fileName;
     }
 }

@@ -5,12 +5,14 @@ using ClipEcosystem.Core.Ipc;
 using ClipEcosystem.Core.Models;
 using ClipEcosystem.Core.Services;
 using ClipEcosystem.UI.Theme;
+using ClipPro.Engine.Bridge;
 using ClipVault.Native.Views;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.System;
 
 namespace ClipVault.Native;
@@ -23,6 +25,7 @@ public sealed partial class MainWindow : Window
     private readonly ClipEcosystemStore _store;
     private readonly ClipVaultEngineClient _engine;
     private readonly ClipIpcBus _ipc;
+    private readonly MatureEditorBridge _editorBridge = new();
     private readonly bool _selfTest;
     private readonly string? _reportPath;
 
@@ -50,6 +53,12 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragArea);
         SystemBackdrop = new MicaBackdrop();
+
+        // Native window & taskbar icon + title bar emblem
+        var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico");
+        if (File.Exists(icoPath)) AppWindow.SetIcon(icoPath);
+        var pngPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.png");
+        if (File.Exists(pngPath)) TitleBarIcon.Source = new BitmapImage(new Uri(pngPath));
 
         _paths = WorkspaceLocator.Resolve();
         _paths.EnsureClipProDirectories();
@@ -103,9 +112,8 @@ public sealed partial class MainWindow : Window
         _engineHealthy = await _engine.IsHealthyAsync();
         if (!_engineHealthy && !_selfTest)
         {
-            // Try starting sibling backend engine silently if available.
-            var appRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "..", "app"));
-            if (Directory.Exists(appRoot))
+            var appRoot = FindClipVaultAppRoot();
+            if (!string.IsNullOrEmpty(appRoot))
                 _engineHealthy = await _engine.EnsureEngineRunningAsync(appRoot);
         }
         DispatcherQueue.TryEnqueue(() =>
@@ -145,14 +153,28 @@ public sealed partial class MainWindow : Window
         var brandRow = new Grid();
         brandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         brandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        brandRow.Children.Add(new StackPanel
+        var brandLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9, VerticalAlignment = VerticalAlignment.Center };
+        var pngPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.png");
+        if (File.Exists(pngPath))
         {
+            brandLeft.Children.Add(new Border
+            {
+                Width = 34,
+                Height = 34,
+                CornerRadius = new CornerRadius(9),
+                Child = new Image { Source = new BitmapImage(new Uri(pngPath)), Stretch = Stretch.UniformToFill },
+            });
+        }
+        brandLeft.Children.Add(new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
             Children =
             {
-                new TextBlock { Text = "ClipVault", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = p.InkBrush },
-                new TextBlock { Text = "短视频知识策展台", FontSize = 11, Foreground = p.InkMutedBrush },
+                new TextBlock { Text = "ClipVault", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = p.InkBrush },
+                new TextBlock { Text = "短视频知识策展台", FontSize = 10.5, Foreground = p.InkMutedBrush },
             },
         });
+        brandRow.Children.Add(brandLeft);
         var themeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         foreach (var (tid, dot) in new[] { (ClipThemeId.LiquidGlass, "玻"), (ClipThemeId.WarmPaper, "纸"), (ClipThemeId.StarryObsidian, "夜") })
         {
@@ -229,7 +251,7 @@ public sealed partial class MainWindow : Window
         });
         var bottomBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         bottomBtns.Children.Add(ViewHelpers.BuildPillButton("⚙ 设置", p, _pageMode == PageMode.Settings, () => Navigate(PageMode.Settings), 11.5));
-        bottomBtns.Children.Add(ViewHelpers.BuildPillButton("打开 ClipPro", p, true, LaunchClipPro, 11.5));
+        bottomBtns.Children.Add(ViewHelpers.BuildPillButton("成熟剪辑器", p, true, () => _ = ShowMatureEditorPickerAsync(null), 11.5));
         SidebarContent.Children.Add(bottomBtns);
     }
 
@@ -407,7 +429,7 @@ public sealed partial class MainWindow : Window
                 break;
 
             case PageMode.ClipProAssets:
-                PageHost.Children.Add(new ClipProAssetsView(_paths, _store, p, _fxMode, _selfTest, RefreshDataAndUi, LaunchClipPro, ShowToast));
+                PageHost.Children.Add(new ClipProAssetsView(_paths, _store, p, _fxMode, _editorBridge, _selfTest, RefreshDataAndUi, ShowToast));
                 break;
 
             case PageMode.Settings:
@@ -472,10 +494,7 @@ public sealed partial class MainWindow : Window
             RefreshDataAndUi,
             v =>
             {
-                var res = _store.PromoteVideoToClipPro(v.Id, includeMusic: true, includeFormat: true, includeTemplate: true, createProject: true);
-                _ = _ipc.SendAsync(new ClipIpcMessage { Type = "OpenProjectInClipPro", Kind = "project", Id = res.Project?.Id ?? 0, Payload = v.Title });
-                ShowToast("已零拷贝纳入 ClipPro 并通知剪辑工作台");
-                LaunchClipPro();
+                _ = ShowMatureEditorPickerAsync(v);
             },
             ShowToast);
         StudioOverlay.Children.Clear();
@@ -483,9 +502,84 @@ public sealed partial class MainWindow : Window
         StudioOverlay.Visibility = Visibility.Visible;
     }
 
-    private void LaunchClipPro()
+    private async Task ShowMatureEditorPickerAsync(VideoRecord? video)
     {
-        ShowToast("ClipPro 原生剪辑工作台将在 M2 阶段就绪（共享资产池已打通）");
+        if (_selfTest) return;
+        var editors = _editorBridge.DetectInstalledEditors(_paths);
+        var stack = new StackPanel { Spacing = 8, Width = 440 };
+        stack.Children.Add(new TextBlock
+        {
+            Text = video != null
+                ? $"为「{video.Title}」选择要直连的成熟剪辑器（零拷贝硬链接 + 自动生成 SRT 字幕与节拍标记）："
+                : "本机已探测到的成熟剪辑生态（零捆绑 · 直连开剪）：",
+            FontSize = 12,
+            Foreground = Palette.Ink2Brush,
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        ContentDialog? dlg = null;
+        foreach (var ed in editors)
+        {
+            var icon = ed.Id switch { "adudir" => "🎬", "popost" => "🎨", "jianying" => "✂", _ => "🧰" };
+            var btn = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(12, 9, 12, 9),
+                CornerRadius = new CornerRadius(10),
+                Background = Palette.InsetBrush,
+                BorderBrush = ed.IsAvailable ? Palette.AccentBrush : Palette.BorderBrush,
+                BorderThickness = new Thickness(1),
+                Content = new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new TextBlock { Text = $"{icon} {ed.Name} {(ed.IsAvailable ? "· 已就绪" : "· 未安装")}", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = Palette.InkBrush },
+                        new TextBlock { Text = ed.Description, FontSize = 11, Foreground = Palette.InkMutedBrush, TextWrapping = TextWrapping.Wrap },
+                    },
+                },
+            };
+            btn.Click += (_, _) =>
+            {
+                dlg?.Hide();
+                if (video != null)
+                {
+                    var res = _editorBridge.PrepareHandoffWorkspace(video, _paths, _store, ed.Id);
+                    ViewHelpers.CopyText(res.AgentPrompt);
+                    _editorBridge.LaunchEditor(ed, res.WorkspaceDir);
+                    RefreshDataAndUi();
+                    ShowToast($"{res.Summary}（接管指令已复制）");
+                }
+                else
+                {
+                    _editorBridge.LaunchEditor(ed, ed.Category == "desktop_nle" ? null : ed.PathOrDir);
+                    ShowToast($"已打开 {ed.Name}");
+                }
+            };
+            stack.Children.Add(btn);
+        }
+
+        dlg = new ContentDialog
+        {
+            Title = video != null ? "一键直连成熟剪辑器" : "成熟剪辑器直通车",
+            Content = stack,
+            CloseButtonText = "关闭",
+            XamlRoot = Content.XamlRoot,
+        };
+        await dlg.ShowAsync();
+    }
+
+    private static string? FindClipVaultAppRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int i = 0; i < 10 && dir != null; i++)
+        {
+            var serverMjs = Path.Combine(dir.FullName, "app", "src", "server", "server.mjs");
+            if (File.Exists(serverMjs)) return Path.Combine(dir.FullName, "app");
+            dir = dir.Parent;
+        }
+        return null;
     }
 
     private void ShowToast(string message)
@@ -509,6 +603,9 @@ public sealed partial class MainWindow : Window
             ["followed_creators"] = _stats.FollowedCreatorsCount,
             ["distillery_notes"] = _stats.DistilleryNotesCount,
             ["clippro_stats"] = _stats.ClipProStats,
+            ["editors_detected"] = _editorBridge.DetectInstalledEditors(_paths).Where(e => e.IsAvailable).Select(e => e.Id).ToList(),
+            ["icon_ico_exists"] = File.Exists(Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico")),
+            ["icon_png_exists"] = File.Exists(Path.Combine(AppContext.BaseDirectory, "Assets", "icon.png")),
             ["visited_pages"] = new List<string>(),
             ["studio_tabs_tested"] = new List<int>(),
             ["themes_tested"] = new List<string>(),
