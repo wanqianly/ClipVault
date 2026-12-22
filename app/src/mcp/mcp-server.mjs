@@ -352,8 +352,35 @@ const TOOLS = [
   },
   {
     name: 'clipvault_stats',
-    description: '查看本地 ClipVault 知识库总览、领域分布、L1-L4 穿透等级统计、重点关注博主状态、复利视频工作站隔离统计、个人知识沉淀池统计、6 大原生平台能力、本地存储占用、待提交批次数、最新批次战报与关键文件路径。',
+    description: '查看本地 ClipVault 知识库总览、领域分布、L1-L4 穿透等级统计、重点关注博主状态、复利视频工作站隔离统计、个人知识沉淀池统计、ClipPro 共享资产池统计、6 大原生平台能力、本地存储占用、待提交批次数、最新批次战报与关键文件路径。',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'clipvault_list_clippro_assets',
+    description: '查看 ClipVault 与 ClipPro 双端零倒腾共享资产池汇总与明细（templates 模板 / formats 格式规范 / music_assets 音乐卡点 / projects 关联剪辑工程）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['all', 'templates', 'formats', 'music', 'projects'], description: '资产类别（默认 all）' },
+        query: { type: 'string', description: '可选关键词过滤' },
+      },
+    },
+  },
+  {
+    name: 'clipvault_promote_to_clippro',
+    description: '将指定视频的真实音乐/节拍、格式规范、复刻模板占位或关联剪辑草稿零拷贝纳管进共享 ClipPro 资产池（幂等操作，不复制大文件）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: '视频条目 ID' },
+        include_music: { type: 'boolean', description: '是否纳管真实音乐与节拍（有音乐时默认 true）' },
+        include_format: { type: 'boolean', description: '是否提炼格式与节奏规范（默认 true）' },
+        include_template: { type: 'boolean', description: '是否登记待复刻模板（默认 false）' },
+        create_project: { type: 'boolean', description: '是否同时创建关联剪辑工程草稿（默认 false）' },
+        aspect_ratio: { type: 'string', description: '目标画幅，默认 9:16' },
+      },
+      required: ['id'],
+    },
   },
 ];
 
@@ -950,6 +977,39 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    if (name === 'clipvault_list_clippro_assets') {
+      const kind = String(args.kind || 'all');
+      const filters = args.query ? { q: String(args.query) } : {};
+      const stats = store.getClipProAssetsStats();
+      if (kind === 'templates') return { ok: true, stats, templates: store.listClipProTemplates(filters) };
+      if (kind === 'formats') return { ok: true, stats, formats: store.listClipProFormats(filters) };
+      if (kind === 'music') return { ok: true, stats, music_assets: store.listClipProMusicAssets(filters) };
+      if (kind === 'projects') return { ok: true, stats, projects: store.listClipProProjects(filters) };
+      return {
+        ok: true,
+        clippro_dir: RUNTIME.clipproDir,
+        stats,
+        templates: store.listClipProTemplates(filters),
+        formats: store.listClipProFormats(filters),
+        music_assets: store.listClipProMusicAssets(filters),
+        projects: store.listClipProProjects(filters),
+      };
+    }
+
+    if (name === 'clipvault_promote_to_clippro') {
+      const id = Number(args.id || 0);
+      if (!id) return { error: '请提供有效的视频条目 id' };
+      const promoted = store.promoteVideoToClipProAssets(id, {
+        include_music: args.include_music,
+        include_format: args.include_format,
+        include_template: args.include_template,
+        create_project: args.create_project,
+        aspect_ratio: args.aspect_ratio,
+      });
+      if (!promoted) return { error: `未找到 ID=${id} 的视频条目` };
+      return { ok: true, promoted, stats: store.getClipProAssetsStats() };
+    }
+
     if (name === 'clipvault_stats') {
       const stats = store.getStats();
       const storage = computeStorageStatus({ appRoot: APP_ROOT, dataDir: RUNTIME.dataDir, mediaDir: RUNTIME.mediaDir, store });
@@ -965,6 +1025,7 @@ async function handleToolCall(name, args = {}) {
         creator_zone_count: stats.creator_zone_count,
         compound_stats: stats.compound_stats,
         distillery_stats: stats.distillery_stats,
+        clippro_assets_stats: stats.clippro_assets_stats,
         pending_batches: batchInfo ? batchInfo.pending_count : 0,
         total_batches: batchInfo ? batchInfo.total_batches : 0,
         storage,

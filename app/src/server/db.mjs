@@ -7,6 +7,7 @@ import { initFtsEngine, scoreSearchMatch } from './fts-search.mjs';
 import { DEFAULT_CONFIG, initDatabaseSchema } from './db/schema.mjs';
 import { createCompoundRepo } from './db/compound-repo.mjs';
 import { createDistilleryRepo } from './db/distillery-repo.mjs';
+import { createClipProAssetsRepo } from './db/clippro-assets-repo.mjs';
 import { getPlatformEffectiveScopes } from './sync-policy.mjs';
 
 export { DEFAULT_CONFIG };
@@ -1820,6 +1821,38 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     getDistilleryStats,
   } = distilleryRepo;
 
+  const clipProAssetsRepo = createClipProAssetsRepo({
+    db,
+    dataDir,
+    safeJsonParse,
+    getItemById,
+  });
+  const {
+    listClipProTemplates,
+    getClipProTemplateById,
+    upsertClipProTemplate,
+    updateClipProTemplate,
+    deleteClipProTemplate,
+    listClipProFormats,
+    getClipProFormatById,
+    upsertClipProFormat,
+    updateClipProFormat,
+    deleteClipProFormat,
+    listClipProMusicAssets,
+    getClipProMusicAssetById,
+    upsertClipProMusicAsset,
+    updateClipProMusicAsset,
+    deleteClipProMusicAsset,
+    listClipProProjects,
+    getClipProProjectById,
+    upsertClipProProject,
+    updateClipProProject,
+    deleteClipProProject,
+    promoteVideoToClipProAssets,
+    getClipProAssetsStats,
+    getClipProAssetsOverview,
+  } = clipProAssetsRepo;
+
   const compoundRepo = createCompoundRepo({
     db,
     hydrateRow,
@@ -1967,6 +2000,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       creator_zone_count: creatorZoneCount,
       compound_stats: compoundStats,
       distillery_stats: getDistilleryStats(),
+      clippro_assets_stats: getClipProAssetsStats(),
       recent_logs: db.prepare('SELECT * FROM import_logs ORDER BY id DESC LIMIT 12').all(),
       recent_runs: listPenetrationRuns(10),
     };
@@ -2060,6 +2094,29 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     updateDistilledNote,
     deleteDistilledNote,
     getDistilleryStats,
+    listClipProTemplates,
+    getClipProTemplateById,
+    upsertClipProTemplate,
+    updateClipProTemplate,
+    deleteClipProTemplate,
+    listClipProFormats,
+    getClipProFormatById,
+    upsertClipProFormat,
+    updateClipProFormat,
+    deleteClipProFormat,
+    listClipProMusicAssets,
+    getClipProMusicAssetById,
+    upsertClipProMusicAsset,
+    updateClipProMusicAsset,
+    deleteClipProMusicAsset,
+    listClipProProjects,
+    getClipProProjectById,
+    upsertClipProProject,
+    updateClipProProject,
+    deleteClipProProject,
+    promoteVideoToClipProAssets,
+    getClipProAssetsStats,
+    getClipProAssetsOverview,
     getStats,
     loadDemoData,
     clearDemoData,

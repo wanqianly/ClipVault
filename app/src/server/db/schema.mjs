@@ -208,6 +208,85 @@ export function initDatabaseSchema(db) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS clippro_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      source_plugin TEXT DEFAULT 'manual',
+      source_video_id INTEGER DEFAULT 0,
+      source_video_key TEXT DEFAULT '',
+      aspect_ratio TEXT DEFAULT '9:16',
+      duration_sec REAL DEFAULT 0,
+      preview_image_path TEXT DEFAULT '',
+      manifest_path TEXT DEFAULT '',
+      slots_json TEXT DEFAULT '[]',
+      tags_json TEXT DEFAULT '[]',
+      notes TEXT DEFAULT '',
+      starred INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS clippro_formats (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      source_video_id INTEGER DEFAULT 0,
+      source_video_key TEXT DEFAULT '',
+      aspect_ratio TEXT DEFAULT '9:16',
+      fps INTEGER DEFAULT 30,
+      resolution TEXT DEFAULT '1080x1920',
+      hook_type TEXT DEFAULT '',
+      pacing_bpm REAL DEFAULT 0,
+      subtitle_style_json TEXT DEFAULT '{}',
+      structure_beats_json TEXT DEFAULT '[]',
+      color_palette_json TEXT DEFAULT '[]',
+      notes TEXT DEFAULT '',
+      starred INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS clippro_music_assets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      source_video_id INTEGER DEFAULT 0,
+      source_video_key TEXT DEFAULT '',
+      title TEXT NOT NULL,
+      author TEXT DEFAULT '',
+      platform TEXT DEFAULT '',
+      audio_path TEXT DEFAULT '',
+      duration_sec REAL DEFAULT 0,
+      bpm REAL DEFAULT 0,
+      beat_confidence REAL DEFAULT 0,
+      energy_profile_json TEXT DEFAULT '[]',
+      beat_markers_json TEXT DEFAULT '[]',
+      highlight_beats_json TEXT DEFAULT '[]',
+      mood_tags_json TEXT DEFAULT '[]',
+      compliance_note TEXT DEFAULT '',
+      starred INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS clippro_projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      project_dir TEXT DEFAULT '',
+      template_id INTEGER DEFAULT 0,
+      format_id INTEGER DEFAULT 0,
+      music_asset_id INTEGER DEFAULT 0,
+      source_video_ids_json TEXT DEFAULT '[]',
+      source_note_ids_json TEXT DEFAULT '[]',
+      status TEXT DEFAULT 'draft',
+      output_video_path TEXT DEFAULT '',
+      revision INTEGER DEFAULT 1,
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_videos_platform ON videos(platform);
     CREATE INDEX IF NOT EXISTS idx_videos_collected ON videos(collected_at DESC);
     CREATE INDEX IF NOT EXISTS idx_videos_category ON videos(category);
@@ -217,6 +296,10 @@ export function initDatabaseSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_compound_tasks_status ON compound_tasks(status, mode);
     CREATE INDEX IF NOT EXISTS idx_distilled_notes_updated ON distilled_notes(pinned DESC, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_distilled_notes_category ON distilled_notes(category);
+    CREATE INDEX IF NOT EXISTS idx_clippro_templates_updated ON clippro_templates(starred DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_clippro_formats_updated ON clippro_formats(starred DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_clippro_music_updated ON clippro_music_assets(starred DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_clippro_projects_updated ON clippro_projects(updated_at DESC);
   `);
 
   // Safe migrations for existing ClipVault DBs

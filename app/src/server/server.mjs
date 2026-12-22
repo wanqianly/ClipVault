@@ -35,6 +35,7 @@ import { ALLOWED_ENV_ACTIONS, cancelInstallJob, getInstallStatus, startInstallJo
 import { createAdaptersRoutes } from './routes/adapters-routes.mjs';
 import { createCompoundRoutes } from './routes/compound-routes.mjs';
 import { createDistilleryRoutes } from './routes/distillery-routes.mjs';
+import { createClipProAssetsRoutes } from './routes/clippro-assets-routes.mjs';
 import { createBackupRepairRoutes } from './routes/backup-repair-routes.mjs';
 import { probeAdapterUrl } from './adapter-probe.mjs';
 
@@ -49,8 +50,14 @@ const CONFIG_MIRROR_PATH = RUNTIME.configPath;
 const MEDIA_DIR = RUNTIME.mediaDir;
 const DISTILLERY_DIR = RUNTIME.distilleryDir;
 const DISTILLERY_ASSETS_DIR = RUNTIME.distilleryAssetsDir;
+const CLIPPRO_DIR = RUNTIME.clipproDir;
 const DEMO_ASSETS_DIR = resolveDemoAssetsDir(APP_ROOT);
 fs.mkdirSync(DISTILLERY_ASSETS_DIR, { recursive: true });
+fs.mkdirSync(RUNTIME.clipproTemplatesDir, { recursive: true });
+fs.mkdirSync(RUNTIME.clipproFormatsDir, { recursive: true });
+fs.mkdirSync(RUNTIME.clipproProjectsDir, { recursive: true });
+fs.mkdirSync(RUNTIME.clipproPluginsDir, { recursive: true });
+fs.mkdirSync(RUNTIME.clipproExportsDir, { recursive: true });
 const AUTH_DIR = RUNTIME.authDir;
 const WORK_DIR = RUNTIME.workDir;
 const INBOX_DIR = RUNTIME.inboxDir;
@@ -381,7 +388,7 @@ fs.mkdirSync(AUTH_DIR, { recursive: true });
 fs.mkdirSync(INBOX_DIR, { recursive: true });
 fs.mkdirSync(PROCESSED_DIR, { recursive: true });
 fs.mkdirSync(FAILED_DIR, { recursive: true });
-writeActiveRuntimePointer({ app_root: APP_ROOT, data_dir: DATA_DIR, db_path: DB_PATH, config_path: CONFIG_MIRROR_PATH, port: PORT });
+writeActiveRuntimePointer({ app_root: APP_ROOT, data_dir: DATA_DIR, db_path: DB_PATH, config_path: CONFIG_MIRROR_PATH, media_dir: MEDIA_DIR, distillery_dir: DISTILLERY_DIR, clippro_dir: CLIPPRO_DIR, port: PORT });
 
 let store = createDatabase(DB_PATH, CONFIG_MIRROR_PATH);
 const sseClients = new Set();
@@ -643,6 +650,8 @@ const handleDistilleryRoutes = createDistilleryRoutes({
   DEMO_ASSETS_DIR,
   isInsideDir,
 });
+
+const handleClipProAssetsRoutes = createClipProAssetsRoutes();
 
 const handleBackupRepairRoutes = createBackupRepairRoutes({
   APP_ROOT,
@@ -909,6 +918,11 @@ const server = http.createServer(async (req, res) => {
       return serveRangedMedia(DISTILLERY_ASSETS_DIR, pathname.slice('/api/distillery-assets/'.length));
     }
 
+    // Serve shared ClipPro ecosystem assets/exports safely (zero-copy, strict traversal check + HTTP 206 Range!)
+    if (method === 'GET' && pathname.startsWith('/api/clippro-files/')) {
+      return serveRangedMedia(CLIPPRO_DIR, pathname.slice('/api/clippro-files/'.length));
+    }
+
     // Master preferences config (read by UI & external Agents)
     if (method === 'GET' && pathname === '/api/config') {
       return sendJson(res, 200, store.getConfig());
@@ -1064,6 +1078,7 @@ const server = http.createServer(async (req, res) => {
 
     if (await handleCompoundRoutes(routeCtx)) return;
     if (await handleDistilleryRoutes(routeCtx)) return;
+    if (await handleClipProAssetsRoutes(routeCtx)) return;
 
     if (method === 'GET' && pathname === '/api/stats') {
       return sendJson(res, 200, store.getStats());
