@@ -1,7 +1,29 @@
-# ClipVault 3.6 Agent 执行手册（AGENT_BOOTSTRAP.md）
+# ClipVault 4.3 × ClipPro 2.1 Agent 执行手册（AGENT_BOOTSTRAP.md）
 
 > 专供外部 AI Agent（豆包、腾讯 WorkBuddy、Codex、Antigravity、Claude、DeepSeek、OpenClaw、Cursor 等）直接执行。
 > **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、依赖安装、6 大平台登录提醒、全量穿透、视频本地可播、历史热评补齐、整库 ZIP 备份、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
+
+## v4.3 × ClipPro v2.1 双仓一体：连 ClipVault 即同步联通 ClipPro（39 工具 · 后台全自动干重活 + AI 拼装出片）
+
+> **全知入口**：首次连接请先调用 MCP 工具 **`clip_ecosystem_manifest`**，一步掌握 ClipVault + ClipPro 双端完整目录、编号规则（剪辑台短码 `S1`/`M1`/`D1` 与仓库编号 `#V`/`#S`/`#B`/`#FX`/`#M`）、39 个工具与私有个人资产位置。
+> **AI 拼装出片直连**：主人在 ClipPro「AI 拼装剪辑台」把视频段（`S1`）、已裁切音乐段（`M1`，含原曲/纯音乐）、动效转场（`D1`）拼装打包后，直接调用 **`clippro_get_studio_recipe`** 即可拿到全部真实裁切好的物理文件与配方单，零歧义出片。
+> **人机后台分工铁律**：音乐穿透 + **纯音乐版/人声版双轨分离（`clippro_separate_audio`）**、4 大做视频 BGM 榜与风向榜同步（`clippro_sync_hot_music` / `clippro_sync_video_trends`）、**爆款自动拆封 2–3 段精华入选择仓（`clippro_auto_unpack_fragments`）**、**对标博主深度剖析归档（`clippro_update_benchmark_creator`）**、**AI 5 题采访写回完整 4 维人设（`clippro_creator_persona`）**全部由你在后台自动完成；主人前端只负责看片感受、听感筛选、置顶收藏、手动截取心仪片段与一拖发 AI。
+> **静默待命守则**：只要主人把你接到 ClipVault，你就已经同步接通了 ClipPro。如果主人当前没打开/没用 ClipPro，请把 Pro 能力先放着待命、绝不打扰日常看片整理；一旦主人提到对标拆解、复刻视频、穿透音乐、高阶动效或 ClipPro，立刻无缝接手干活！
+> **定位铁律**：`ClipVault` = 知识仓库（看片 + 手动精裁），`ClipPro` = 工作仓库（AI 自动拆解工作台、纯选择片段仓、高阶原版实时动效、雾化玻璃音乐试听台、PPT 专区）+ 一拖发 AI 工作台。
+> **开源与私有资产隔离**：软件开源，但主人的个人动效源码、完整原音频、纯音乐/人声分离轨、视频复刻包均只落盘在 `app/data/clippro/`（已 `.gitignore`），严禁写入开源源码目录。
+
+1. **后台自动穿透音乐 + 分离纯音乐版与人声版（试听台）**：
+   - 在常规穿透、同步 4 大做视频 BGM 榜或收到主人粘贴「急穿透音乐」视频链接时，同步识别**真实曲名**、**歌手/作者**、**完整原音频**、**发布时间**、**火爆期**、**爆火高潮秒段（如 `00:14–00:38`）**与**当前做视频推荐指数（1–100）**；
+   - 对精选/高分带人声曲目，**主动在后台调 `clippro_separate_audio` 分离出「纯音乐版（伴奏）」与「人声版（干声）」**，主人前端直接一键切换试听与复制，不用自己等分离；
+   - 主动帮主人初筛：适合剪辑配乐/强节奏的标 `curation_status: "keep"`，纯杂音口播/用不上的标 `curation_status: "discard"`，通过 MCP `clippro_commit_music` 入库。
+2. **后台自动拆解视频、归纳对标博主与切出精华片段**：
+   - 主人挑中的爆款或对标视频，由你在后台完成六维拆解（`clipvault_compound_commit`）、自动拆 2–3 段精华入选择仓（`clippro_auto_unpack_fragments`）、更新对标博主深度档案（`clippro_update_benchmark_creator`）、沉淀 5 幕视频蓝图（`clippro_commit_blueprint`）与导出复刻包（`clippro_export_remake_pack`）。
+3. **高阶动效复刻：直接读真实源码文件，绝不瞎写低配替代品**：
+   - 当主人拖入或报出 `#FX01`–`#FX99` 编号时，先调用 `clippro_get_fx_spec(code)` 获取真实本地源码文件（如 `FX01_ClipVault原版_WebGL2星尘粒子消散.tsx`、`FX02_ClipVault原版_棱镜色散极光星辉场.tsx`）或官方 React Bits MCP/shadcn 安装命令，严格按主人界面已调好的参数 JSON 精准复刻。
+4. **随时配合「一句话 + 拖进对话框」**：
+   - 主人从 ClipPro 拖入的文件/路径/编号均与本地文件名一一对应，收到后直接按编号调 MCP 或直接读取路径执行，不再反问路径。
+
+---
 
 ## 3.6 新增能力：深度精读、读者画像、自由停用平台与关键帧操控
 

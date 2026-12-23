@@ -1,5 +1,6 @@
 import * as React from 'react';
 import {
+  ArrowUpRight,
   Check,
   CheckCircle2,
   Clock,
@@ -45,6 +46,7 @@ interface VideoCardProps {
   onQuickStatus: (id: number, status: VideoItem['status']) => void;
   onFilterAuthor: (author: string) => void;
   onSnoozeVideo?: (item: VideoItem) => void;
+  onSendToPro?: (item: VideoItem) => void;
 }
 
 export const VideoCard = React.memo(function VideoCard({
@@ -62,6 +64,7 @@ export const VideoCard = React.memo(function VideoCard({
   onQuickStatus,
   onFilterAuthor,
   onSnoozeVideo,
+  onSendToPro,
 }: VideoCardProps) {
   const [copiedRes, setCopiedRes] = React.useState<string | null>(null);
   const [coverFailed, setCoverFailed] = React.useState(false);
@@ -266,6 +269,14 @@ export const VideoCard = React.memo(function VideoCard({
                 >
                   <Gem className="w-2.5 h-2.5" />
                   <span>已沉淀</span>
+                </span>
+              )}
+              {item.pro_linked && (
+                <span
+                  title="已同步进入 ClipPro 工作台（零拷贝直连创作）"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-500/92 border border-white/25 text-[10px] font-bold text-slate-950 shadow-xs"
+                >
+                  <span>Pro</span>
                 </span>
               )}
               {frameCount > 0 && (
@@ -493,6 +504,27 @@ export const VideoCard = React.memo(function VideoCard({
         </div>
 
         <div className="flex items-center gap-1 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">
+          {onSendToPro && !item.is_demo && (
+            <button
+              type="button"
+              data-card-send-to-pro="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSendToPro(item);
+              }}
+              title={item.pro_linked ? '已在 ClipPro 工作台（点击可一键直达 ClipPro）' : '一键送入 ClipPro（作为素材/对标零拷贝同步，保留知识库记录）'}
+              aria-label="入 Pro"
+              className={cn(
+                'h-6 px-1.5 rounded-[6px] border inline-flex items-center gap-0.5 text-[10.5px] font-semibold cursor-pointer transition-colors',
+                item.pro_linked
+                  ? 'border-amber-500/60 bg-amber-500/18 text-amber-700 dark:text-amber-300 hover:bg-amber-500/28'
+                  : 'border-amber-500/35 bg-amber-500/8 text-amber-700 dark:text-amber-300 hover:border-amber-500 hover:bg-amber-500/18'
+              )}
+            >
+              <span>{item.pro_linked ? 'Pro' : '入Pro'}</span>
+              <ArrowUpRight className="w-2.5 h-2.5" />
+            </button>
+          )}
           <button
             type="button"
             data-card-copy-core-idea="true"

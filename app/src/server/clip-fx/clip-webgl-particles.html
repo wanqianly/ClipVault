@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720" />
+  <title>Clip 招牌 · 星尘光场粒子消散 (WebGL2)</title>
+  <script type="application/json" id="popost-params">
+  {
+    "about": "源自 ClipVault CinemaParticleField 双通道零马赛克 WebGL2 粒子消散与凝聚特效，支持丝绒波前边缘发光与银河旋涡回流",
+    "class": "particles",
+    "seconds": 4.2,
+    "tags": ["clip-signature", "webgl2", "particles", "dissolve", "vortex"],
+    "params": ["title", "subtitle", "accent", "swirlDir"]
+  }
+  </script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 1280px; height: 720px; overflow: hidden; background: #070B16; font-family: "Segoe UI", "PingFang SC", system-ui, sans-serif; }
+    body.overlay-mode { background: transparent !important; }
+    canvas { position: absolute; inset: 0; width: 1280px; height: 720px; display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="gl" width="1280" height="720"></canvas>
+  <script>
+  (function () {
+    const qs = new URLSearchParams(location.search);
+    const isOverlay = qs.get('overlay') === '1';
+    if (isOverlay) document.body.classList.add('overlay-mode');
+
+    const titleText = qs.get('title') || 'CLIP ENGINE · 光学微粒场';
+    const subText = qs.get('subtitle') || 'ZERO-MOSAIC SILK WAVEFRONT · 60 FPS';
+    const canvas = document.getElementById('gl');
+
+    // Offscreen high-res card texture (source surface that dissolves into luminous micro-sand)
+    const texCanvas = document.createElement('canvas');
+    texCanvas.width = 760;
+    texCanvas.height = 420;
+    const tctx = texCanvas.getContext('2d');
+    function paintCardTexture() {
+      const w = texCanvas.width, h = texCanvas.height;
+      tctx.clearRect(0, 0, w, h);
+      const r = 34;
+      tctx.save();
+      tctx.beginPath();
+      tctx.roundRect(12, 12, w - 24, h - 24, r);
+      tctx.clip();
+
+      const grad = tctx.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0, '#0F1C3A');
+      grad.addColorStop(0.5, '#172554');
+      grad.addColorStop(1, '#1E1B4B');
+      tctx.fillStyle = grad;
+      tctx.fillRect(0, 0, w, h);
+
+      // Specular glass aura orbs inside card
+      const o1 = tctx.createRadialGradient(w * 0.24, h * 0.26, 10, w * 0.24, h * 0.26, 260);
+      o1.addColorStop(0, 'rgba(56, 189, 248, 0.52)');
+      o1.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      tctx.fillStyle = o1;
+      tctx.fillRect(0, 0, w, h);
+
+      const o2 = tctx.createRadialGradient(w * 0.78, h * 0.74, 10, w * 0.78, h * 0.74, 240);
+      o2.addColorStop(0, 'rgba(167, 139, 250, 0.45)');
+      o2.addColorStop(1, 'rgba(167, 139, 250, 0)');
+      tctx.fillStyle = o2;
+      tctx.fillRect(0, 0, w, h);
+
+      // Subtle architectural grid
+      tctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+      tctx.lineWidth = 1;
+      for (let x = 60; x < w; x += 64) {
+        tctx.beginPath(); tctx.moveTo(x, 0); tctx.lineTo(x, h); tctx.stroke();
+      }
+      for (let y = 60; y < h; y += 64) {
+        tctx.beginPath(); tctx.moveTo(0, y); tctx.lineTo(w, y); tctx.stroke();
+      }
+
+      // Eyebrow pill
+      tctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+      tctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
+      tctx.lineWidth = 1.5;
+      tctx.beginPath();
+      tctx.roundRect(56, 56, 198, 34, 17);
+      tctx.fill();
+      tctx.stroke();
+      tctx.fillStyle = '#BAE6FD';
+      tctx.font = '600 14px "Segoe UI", sans-serif';
+      tctx.fillText('CLIP SIGNATURE #FX01', 76, 78);
+
+      // Main typography
+      tctx.fillStyle = '#FFFFFF';
+      tctx.font = '700 44px "Segoe UI", "PingFang SC", sans-serif';
+      tctx.fillText(titleText.slice(0, 22), 56, 194);
+      tctx.fillStyle = 'rgba(203, 213, 225, 0.85)';
+      tctx.font = '500 19px "Segoe UI", sans-serif';
+      tctx.fillText(subText.slice(0, 48), 56, 240);
+
+      // Luminous accent spectrum bar
+      const bar = tctx.createLinearGradient(56, 0, 560, 0);
+      bar.addColorStop(0, '#38BDF8');
+      bar.addColorStop(0.5, '#818CF8');
+      bar.addColorStop(1, '#F472B6');
+      tctx.fillStyle = bar;
+      tctx.beginPath();
+      tctx.roundRect(56, 294, 340, 8, 4);
+      tctx.fill();
+
+      // Optical specular rim
+      tctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      tctx.lineWidth = 2;
+      tctx.beginPath();
+      tctx.roundRect(13, 13, w - 26, h - 26, r);
+      tctx.stroke();
+      tctx.restore();
+    }
+    paintCardTexture();
+
+    const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true });
+    if (!gl) {
+      // Fallback 2D renderer if WebGL2 unavailable
+      const ctx2 = canvas.getContext('2d');
+      window.__popostScene = {
+        render(sec) {
+          ctx2.clearRect(0, 0, 1280, 720);
+          ctx2.drawImage(texCanvas, 260, 150);
+        },
+      };
+      return;
+    }
+
+    const WAVE_GLSL = `
+      float waveWarp(vec2 p, float seed) {
+        float w1 = sin(p.x * 2.8 + p.y * 2.1 + seed * 1.9);
+        float w2 = cos(p.x * 5.2 - p.y * 4.0 - seed * 1.3) * 0.44;
+        float w3 = sin(p.x * 8.6 + p.y * 7.2 + seed * 2.6) * 0.19;
+        return (w1 + w2 + w3) * 0.11;
+      }
+      float computeLocalT(vec2 uv, float progress, float seed, float jitter) {
+        float waveCoord = clamp(((1.0 - uv.x) * 0.56 + uv.y * 0.44) + waveWarp(vec2(uv.x * 1.8, uv.y), seed) + (jitter - 0.5) * 0.08, 0.0, 1.0);
+        float span = 0.48;
+        float startAt = waveCoord * 0.46;
+        return clamp((progress - startAt) / span, 0.0, 1.0);
+      }
+    `;
+
+    const QUAD_VS = `#version 300 es
+      in vec2 a_uv;
+      uniform vec4 u_rect;
+      out vec2 v_uv;
+      void main() {
+        v_uv = a_uv;
+        vec2 px = u_rect.xy + a_uv * u_rect.zw;
+        vec2 ndc = (px / vec2(1280.0, 720.0)) * 2.0 - 1.0;
+        gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+      }
+    `;
+    const QUAD_FS = `#version 300 es
+      precision highp float;
+      in vec2 v_uv;
+      uniform sampler2D u_tex;
+      uniform float u_progress;
+      uniform float u_seed;
+      out vec4 outColor;
+      ${WAVE_GLSL}
+      void main() {
+        float lt = computeLocalT(v_uv, u_progress, u_seed, 0.5);
+        float mask = 1.0 - smoothstep(0.0, 0.14, lt);
+        if (mask < 0.01) discard;
+        vec4 c = texture(u_tex, v_uv);
+        float rimMask = smoothstep(0.0, 0.035, lt) * (1.0 - smoothstep(0.11, 0.16, lt)) * smoothstep(0.0, 0.04, u_progress);
+        float rim = exp(-pow((lt - 0.065) / 0.042, 2.0)) * rimMask;
+        vec3 rimCol = mix(vec3(0.22, 0.74, 0.98), vec3(0.75, 0.52, 0.99), v_uv.x);
+        vec3 rgb = mix(c.rgb, rimCol, rim * 0.85) + rimCol * rim * 0.35;
+        float a = c.a * mask;
+        outColor = vec4(rgb * a, a);
+      }
+    `;
+
+    const PT_VS = `#version 300 es
+      precision highp float;
+      in vec2 a_uv;
+      in vec4 a_rand;
+      uniform sampler2D u_tex;
+      uniform vec4 u_rect;
+      uniform float u_progress;
+      uniform float u_seed;
+      out vec4 v_col;
+      out float v_glow;
+      ${WAVE_GLSL}
+      void main() {
+        float lt = computeLocalT(a_uv, u_progress, u_seed, a_rand.x);
+        if (lt <= 0.005 || lt >= 0.995) {
+          gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+          gl_PointSize = 0.0;
+          v_col = vec4(0.0);
+          v_glow = 0.0;
+          return;
+        }
+        vec4 texel = texture(u_tex, a_uv);
+        if (texel.a < 0.08) {
+          gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+          gl_PointSize = 0.0;
+          v_col = vec4(0.0);
+          v_glow = 0.0;
+          return;
+        }
+        float ease = lt * lt * (3.0 - 2.0 * lt);
+        float swirl = ease * (2.6 + a_rand.y * 2.4);
+        vec2 originPx = u_rect.xy + a_uv * u_rect.zw;
+        vec2 drift = vec2(
+          (140.0 + a_rand.y * 220.0) * ease + cos(swirl + a_rand.w * 6.283) * 58.0 * sin(lt * 3.14159),
+          (-95.0 - a_rand.z * 140.0) * ease + sin(swirl + a_rand.w * 6.283) * 44.0 * sin(lt * 3.14159)
+        );
+        vec2 px = originPx + drift;
+        vec2 ndc = (px / vec2(1280.0, 720.0)) * 2.0 - 1.0;
+        gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+        float fade = smoothstep(0.0, 0.12, lt) * (1.0 - smoothstep(0.55, 0.98, lt));
+        gl_PointSize = (2.1 + a_rand.z * 3.2) * (0.65 + 0.55 * sin(lt * 3.14159));
+        vec3 spark = mix(vec3(0.32, 0.80, 1.0), vec3(0.84, 0.58, 1.0), a_rand.w);
+        vec3 col = mix(texel.rgb, spark, 0.35 + 0.55 * ease);
+        v_col = vec4(col, fade * texel.a);
+        v_glow = smoothstep(0.1, 0.6, lt);
+      }
+    `;
+    const PT_FS = `#version 300 es
+      precision highp float;
+      in vec4 v_col;
+      in float v_glow;
+      out vec4 outColor;
+      void main() {
+        vec2 d = gl_PointCoord - 0.5;
+        float r2 = dot(d, d);
+        if (r2 > 0.25) discard;
+        float core = exp(-r2 * 14.0);
+        float a = v_col.a * core;
+        vec3 rgb = v_col.rgb + vec3(0.28, 0.68, 1.0) * v_glow * core * 0.45;
+        outColor = vec4(rgb * a, a);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+    function link(vs, fs) {
+      const p = gl.createProgram();
+      gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+      gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(p);
+      return p;
+    }
+
+    const quadProg = link(QUAD_VS, QUAD_FS);
+    const ptProg = link(PT_VS, PT_FS);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
+
+    // Quad VAO
+    const qVao = gl.createVertexArray();
+    gl.bindVertexArray(qVao);
+    const qBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, qBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 0,1, 1,0, 1,1]), gl.STATIC_DRAW);
+    const qLoc = gl.getAttribLocation(quadProg, 'a_uv');
+    gl.enableVertexAttribArray(qLoc);
+    gl.vertexAttribPointer(qLoc, 2, gl.FLOAT, false, 0, 0);
+
+    // High-density micro-sand grid (130 x 72 = 9360 points)
+    const COLS = 130, ROWS = 72;
+    const count = COLS * ROWS;
+    const uvArr = new Float32Array(count * 2);
+    const rndArr = new Float32Array(count * 4);
+    let seed = 1337;
+    function rand() { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; }
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const i = r * COLS + c;
+        uvArr[i * 2] = (c + 0.5) / COLS;
+        uvArr[i * 2 + 1] = (r + 0.5) / ROWS;
+        rndArr[i * 4] = rand();
+        rndArr[i * 4 + 1] = rand();
+        rndArr[i * 4 + 2] = rand();
+        rndArr[i * 4 + 3] = rand();
+      }
+    }
+    const pVao = gl.createVertexArray();
+    gl.bindVertexArray(pVao);
+    const pUvBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pUvBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, uvArr, gl.STATIC_DRAW);
+    const pUvLoc = gl.getAttribLocation(ptProg, 'a_uv');
+    gl.enableVertexAttribArray(pUvLoc);
+    gl.vertexAttribPointer(pUvLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const pRndBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pRndBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, rndArr, gl.STATIC_DRAW);
+    const pRndLoc = gl.getAttribLocation(ptProg, 'a_rand');
+    gl.enableVertexAttribArray(pRndLoc);
+    gl.vertexAttribPointer(pRndLoc, 4, gl.FLOAT, false, 0, 0);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    function renderFrame(sec) {
+      const cycle = 4.2;
+      const t = ((Number(sec) || 0) % cycle) / cycle;
+      // Ping-pong: 0..0.18 hold solid, 0.18..0.62 dissolve into stardust, 0.62..1.0 reverse coalesce
+      let prog = 0;
+      if (t < 0.14) prog = 0;
+      else if (t < 0.58) prog = (t - 0.14) / 0.44;
+      else if (t < 0.68) prog = 1;
+      else prog = 1 - (t - 0.68) / 0.32;
+
+      gl.viewport(0, 0, 1280, 720);
+      if (isOverlay) gl.clearColor(0, 0, 0, 0);
+      else gl.clearColor(0.027, 0.043, 0.086, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+
+      // Pass 1: Smooth zero-mosaic solid surface
+      gl.useProgram(quadProg);
+      gl.bindVertexArray(qVao);
+      gl.uniform4f(gl.getUniformLocation(quadProg, 'u_rect'), 260, 150, 760, 420);
+      gl.uniform1f(gl.getUniformLocation(quadProg, 'u_progress'), prog);
+      gl.uniform1f(gl.getUniformLocation(quadProg, 'u_seed'), 2.3);
+      gl.uniform1i(gl.getUniformLocation(quadProg, 'u_tex'), 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      // Pass 2: Micro-sand stardust vortex
+      gl.useProgram(ptProg);
+      gl.bindVertexArray(pVao);
+      gl.uniform4f(gl.getUniformLocation(ptProg, 'u_rect'), 260, 150, 760, 420);
+      gl.uniform1f(gl.getUniformLocation(ptProg, 'u_progress'), prog);
+      gl.uniform1f(gl.getUniformLocation(ptProg, 'u_seed'), 2.3);
+      gl.uniform1i(gl.getUniformLocation(ptProg, 'u_tex'), 0);
+      gl.drawArrays(gl.POINTS, 0, count);
+    }
+
+    window.__popostScene = { render: renderFrame };
+    renderFrame(1.4);
+  })();
+  </script>
+</body>
+</html>

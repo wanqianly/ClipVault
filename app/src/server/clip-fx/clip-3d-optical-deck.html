@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720" />
+  <title>Clip 招牌 · 液态玻璃 3D 堆叠景深滑轨</title>
+  <script type="application/json" id="popost-params">
+  {
+    "about": "源自 ClipVault 重点博主专区 3D 景深堆叠卡组与 120Hz 光学刻度尺滑轨，适用于案例展示、爆款盘点与多图对比转场",
+    "class": "3d",
+    "seconds": 4.8,
+    "tags": ["clip-signature", "3d", "glass", "deck", "depth-of-field"],
+    "params": ["cards", "accent"]
+  }
+  </script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 1280px; height: 720px; overflow: hidden;
+      background: radial-gradient(circle at 22% 20%, #172554 0%, #090E1E 58%, #050814 100%);
+      font-family: "Segoe UI", "PingFang SC", system-ui, sans-serif;
+      color: #F8FAFC;
+    }
+    body.overlay-mode { background: transparent !important; }
+    .stage {
+      position: relative; width: 1280px; height: 720px;
+      perspective: 1400px; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 36px;
+    }
+    .deck { position: relative; width: 100%; height: 420px; transform-style: preserve-3d; }
+    .card {
+      position: absolute; left: 50%; top: 50%;
+      width: 390px; height: 390px; margin-left: -195px; margin-top: -195px;
+      border-radius: 28px;
+      background: linear-gradient(155deg, rgba(255,255,255,0.16), rgba(15,23,42,0.82));
+      border: 1px solid rgba(255,255,255,0.24);
+      box-shadow: 0 32px 72px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.34);
+      padding: 28px; display: flex; flex-direction: column; justify-content: space-between;
+      will-change: transform, opacity, filter;
+      backdrop-filter: blur(22px) saturate(160%);
+    }
+    .card-top { display: flex; justify-content: space-between; align-items: center; }
+    .chip {
+      padding: 5px 12px; border-radius: 999px; font-size: 13px; font-weight: 700;
+      letter-spacing: 0.06em; background: rgba(56,189,248,0.2); border: 1px solid rgba(125,211,252,0.45);
+      color: #BAE6FD;
+    }
+    .visual {
+      height: 170px; border-radius: 18px; position: relative; overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.14);
+    }
+    .title { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { font-size: 14px; color: rgba(203,213,225,0.8); margin-top: 6px; line-height: 1.5; }
+    .dial {
+      display: flex; align-items: flex-end; gap: 8px; height: 28px; padding: 6px 20px;
+      border-radius: 999px; background: rgba(15,23,42,0.68); border: 1px solid rgba(255,255,255,0.14);
+    }
+    .tick { width: 3px; border-radius: 99px; background: rgba(148,163,184,0.42); transition: none; }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="deck" id="deck"></div>
+    <div class="dial" id="dial"></div>
+  </div>
+  <script>
+  (function () {
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('overlay') === '1') document.body.classList.add('overlay-mode');
+    const CARDS = [
+      { tag: 'SHOT 01 · HOOK', title: '黄金 3 秒反差开场', sub: '高能首帧拉高完播率 · 自动锁定主体框', g: 'linear-gradient(135deg,#0EA5E9,#2563EB,#312E81)' },
+      { tag: 'SHOT 02 · PROOF', title: '硬核数据实证切镜', sub: '2.1s 均镜节奏 · 强拍卡点弹出指标卡片', g: 'linear-gradient(135deg,#7C3AED,#4F46E5,#0F172A)' },
+      { tag: 'SHOT 03 · CLIMAX', title: '沉浸式 3D 演示高潮', sub: '景深焦点无缝推进 · 棱镜色散光晕烘托', g: 'linear-gradient(135deg,#EC4899,#8B5CF6,#1E1B4B)' },
+      { tag: 'SHOT 04 · CTA', title: '高复利结尾转化钩子', sub: '评论区痛点触发 · 一键收藏沉淀知识库', g: 'linear-gradient(135deg,#10B981,#0284C7,#0F172A)' },
+    ];
+    const deck = document.getElementById('deck');
+    const dial = document.getElementById('dial');
+    const cardEls = CARDS.map((c, i) => {
+      const el = document.createElement('div');
+      el.className = 'card';
+      el.innerHTML = `
+        <div class="card-top"><span class="chip">${c.tag}</span><span style="font-family:monospace;color:#94A3B8;font-size:13px;">0${i + 1}/04</span></div>
+        <div class="visual" style="background:${c.g};">
+          <div style="position:absolute;inset:0;background:radial-gradient(circle at 28% 24%,rgba(255,255,255,0.34),transparent 55%);"></div>
+        </div>
+        <div><div class="title">${c.title}</div><div class="sub">${c.sub}</div></div>
+      `;
+      deck.appendChild(el);
+      return el;
+    });
+    const TICKS = 21;
+    const tickEls = [];
+    for (let i = 0; i < TICKS; i++) {
+      const t = document.createElement('div');
+      t.className = 'tick';
+      dial.appendChild(t);
+      tickEls.push(t);
+    }
+
+    function renderFrame(sec) {
+      const cycle = 4.8;
+      const u = ((Number(sec) || 0) % cycle) / cycle;
+      const pos = u * CARDS.length; // continuous floating index
+      cardEls.forEach((el, i) => {
+        let d = i - pos;
+        while (d > CARDS.length / 2) d -= CARDS.length;
+        while (d < -CARDS.length / 2) d += CARDS.length;
+        const abs = Math.abs(d);
+        const tx = d * 285;
+        const tz = -abs * 150;
+        const rotY = -d * 18;
+        const sc = Math.max(0.68, 1 - abs * 0.15);
+        const op = Math.max(0.18, 1 - abs * 0.36);
+        const blur = abs < 0.25 ? 0 : Math.min(4.5, (abs - 0.25) * 2.4);
+        el.style.transform = `translate3d(${tx}px, ${abs * 10}px, ${tz}px) rotateY(${rotY}deg) scale(${sc})`;
+        el.style.opacity = op.toFixed(3);
+        el.style.filter = blur > 0.1 ? `blur(${blur.toFixed(2)}px)` : 'none';
+        el.style.zIndex = String(Math.round(50 - abs * 10));
+      });
+
+      const activeTick = (u * (TICKS - 1));
+      tickEls.forEach((t, i) => {
+        const dist = Math.abs(i - activeTick);
+        const h = dist < 0.8 ? 18 : dist < 2.2 ? 12 : 7;
+        t.style.height = h + 'px';
+        t.style.background = dist < 0.8 ? '#38BDF8' : dist < 2.2 ? 'rgba(125,211,252,0.68)' : 'rgba(148,163,184,0.34)';
+      });
+    }
+
+    window.__popostScene = { render: renderFrame };
+    renderFrame(0.6);
+  })();
+  </script>
+</body>
+</html>

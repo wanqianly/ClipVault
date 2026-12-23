@@ -1044,6 +1044,8 @@ def analyze_audio_rhythm_np(wav_path: Path) -> dict:
         "beat_markers_sec": [],
         "highlight_beats_sec": [],
         "energy_profile": [],
+        "viral_start_sec": 0.0,
+        "viral_end_sec": 0.0,
     }
     try:
         with wave.open(str(wav_path), "rb") as wf:
@@ -1178,6 +1180,23 @@ def analyze_audio_rhythm_np(wav_path: Path) -> dict:
                     break
         hl_times.sort()
 
+        # 5. Detect golden climax / viral chorus window (highest sustained energy 12s..26s stretch)
+        viral_start_sec = 0.0
+        viral_end_sec = round(min(dur, 20.0), 1)
+        if dur >= 8.0 and len(energy_profile) >= 12:
+            sec_per_bin = dur / float(len(energy_profile))
+            target_win_sec = min(max(10.0, dur * 0.28), 24.0)
+            win_bins = max(3, min(len(energy_profile) - 1, int(round(target_win_sec / max(0.1, sec_per_bin)))))
+            best_sum = -1.0
+            best_s = 0
+            for s_i in range(0, len(energy_profile) - win_bins + 1):
+                w_sum = float(sum(energy_profile[s_i:s_i + win_bins]))
+                if w_sum > best_sum:
+                    best_sum = w_sum
+                    best_s = s_i
+            viral_start_sec = round(best_s * sec_per_bin, 1)
+            viral_end_sec = round(min(dur, (best_s + win_bins) * sec_per_bin), 1)
+
         return {
             "duration_sec": round(dur, 2),
             "bpm": bpm,
@@ -1185,6 +1204,8 @@ def analyze_audio_rhythm_np(wav_path: Path) -> dict:
             "beat_markers_sec": beat_markers_sec,
             "highlight_beats_sec": hl_times,
             "energy_profile": energy_profile,
+            "viral_start_sec": viral_start_sec,
+            "viral_end_sec": viral_end_sec,
         }
     except Exception:
         return empty
@@ -1261,10 +1282,90 @@ def extract_music_and_beats(ffmpeg_bin: str, ffprobe_bin: str, video_path: Path,
         "beat_markers_sec": rhythm.get("beat_markers_sec") or [],
         "highlight_beats_sec": rhythm.get("highlight_beats_sec") or [],
         "energy_profile": rhythm.get("energy_profile") or [],
+        "viral_start_sec": float(rhythm.get("viral_start_sec") or 0.0),
+        "viral_end_sec": float(rhythm.get("viral_end_sec") or 0.0),
         "detected_via": "ffmpeg_numpy_rhythm",
         "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     return {"ok": True, "music_meta": music_meta}
+
+
+def quick_penetrate_music_url(ffmpeg_bin: str, ffprobe_bin: str, url: str, out_dir: Path) -> dict:
+    """Fast audio-only music penetration from any video URL (real track name, artist, upload_date, full .m4a, BPM & climax seconds)."""
+    ytdlp_bin = find_binary("yt-dlp")
+    if not ytdlp_bin:
+        return {"ok": False, "error": "本机未检测到 yt-dlp，请先由 Agent 补齐环境或把链接发给 Agent 穿透"}
+    if not ffmpeg_bin:
+        return {"ok": False, "error": "ffmpeg 缺失，无法分析音轨与爆火高潮段"}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cv_qmusic_") as td:
+        td_path = Path(td)
+        cmd_meta = [ytdlp_bin, "--no-playlist", "--dump-single-json", "--no-warnings", url]
+        meta_res = subprocess.run(cmd_meta, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=45)
+        info = {}
+        if meta_res.returncode == 0 and meta_res.stdout.strip():
+            try:
+                info = json.loads(meta_res.stdout.strip().splitlines()[-1])
+            except Exception:
+                info = {}
+        raw_tpl = str(td_path / "src.%(ext)s")
+        cmd_dl = [
+            ytdlp_bin, "--no-playlist", "--no-warnings",
+            "-f", "bestaudio[ext=m4a]/bestaudio/best",
+            "-o", raw_tpl, url,
+        ]
+        dl_res = subprocess.run(cmd_dl, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
+        files = [p for p in td_path.iterdir() if p.is_file() and p.name.startswith("src.")]
+        if not files:
+            err_msg = (dl_res.stderr or meta_res.stderr or "链接音频拉取失败（可能需要平台登录态，建议一键发给 Agent 处理）").strip()[:260]
+            return {"ok": False, "error": err_msg}
+        src_file = files[0]
+        raw_title = str(info.get("track") or info.get("alt_title") or info.get("title") or "未命名热门曲目").strip()
+        raw_author = str(info.get("artist") or info.get("creator") or info.get("uploader") or info.get("channel") or "").strip()
+        up_date = str(info.get("upload_date") or "").strip()
+        pub_date = f"{up_date[:4]}-{up_date[4:6]}-{up_date[6:8]}" if len(up_date) == 8 and up_date.isdigit() else ""
+
+        def _safe_fn(s: str, limit: int = 36) -> str:
+            cleaned = "".join("_" if c in '\\/:*?"<>|\r\n\t' else c for c in s).strip(" ._-")
+            return (cleaned or "audio")[:limit]
+
+        nice_name = f"{_safe_fn(raw_title, 34)}_{_safe_fn(raw_author, 18)}" if raw_author else _safe_fn(raw_title, 44)
+        dest_m4a = out_dir / f"{nice_name}.m4a"
+        cmd_conv = [
+            ffmpeg_bin, "-y", "-i", str(src_file),
+            "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            str(dest_m4a),
+        ]
+        conv = subprocess.run(cmd_conv, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
+        if conv.returncode != 0 or not dest_m4a.exists() or dest_m4a.stat().st_size < 2048:
+            return {"ok": False, "error": (conv.stderr or "音频转码失败").strip()[:240]}
+
+        wav_tmp = td_path / "rhythm.wav"
+        rhythm = {"duration_sec": 0.0, "bpm": 0, "beat_confidence": 0.0, "beat_markers_sec": [], "highlight_beats_sec": [], "energy_profile": [], "viral_start_sec": 0.0, "viral_end_sec": 0.0}
+        cmd_wav = [ffmpeg_bin, "-y", "-i", str(dest_m4a), "-vn", "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", str(wav_tmp)]
+        wres = subprocess.run(cmd_wav, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=90)
+        if wres.returncode == 0 and wav_tmp.exists():
+            rhythm = analyze_audio_rhythm_np(wav_tmp)
+
+        return {
+            "ok": True,
+            "music": {
+                "title": raw_title[:140],
+                "author": raw_author[:100],
+                "published_at": pub_date,
+                "viral_period": f"{pub_date[:7]} 热门期" if pub_date else time.strftime("%Y-%m 热门期"),
+                "source_url": url,
+                "audio_abs_path": str(dest_m4a),
+                "duration_sec": float(rhythm.get("duration_sec") or info.get("duration") or 0.0),
+                "bpm": int(rhythm.get("bpm") or 0),
+                "beat_confidence": float(rhythm.get("beat_confidence") or 0.0),
+                "beat_markers_sec": rhythm.get("beat_markers_sec") or [],
+                "highlight_beats_sec": rhythm.get("highlight_beats_sec") or [],
+                "energy_profile": rhythm.get("energy_profile") or [],
+                "viral_start_sec": float(rhythm.get("viral_start_sec") or 0.0),
+                "viral_end_sec": float(rhythm.get("viral_end_sec") or 0.0),
+            },
+        }
 
 
 def determine_level(transcript: str, keyframes: list, is_talking_head: bool, media_kind: str = "video") -> tuple[str, str]:
@@ -1320,6 +1421,8 @@ def main():
     parser.add_argument("--jitter-sec", type=float, default=1.2, help="定点抽帧防糊帧微调窗口半径（秒，默认 1.2）")
     parser.add_argument("--extract-music", action="store_true", help="仅提取独立音轨 audio.m4a 与节拍/能量波形分析")
     parser.add_argument("--with-music", action="store_true", help="常规全量穿透时顺带提取独立音轨与节拍分析")
+    parser.add_argument("--quick-music-url", default="", help="急穿透音乐：从视频链接极速直提完整原音频、真实曲名、BPM 与爆火高潮秒段")
+    parser.add_argument("--music-out-dir", default="", help="急穿透音乐的输出目录")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -1341,6 +1444,14 @@ def main():
     ffprobe_bin = find_binary("ffprobe")
     probe = probe_video(ffprobe_bin, video_path) if has_video_file else {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "has_video": False}
     build_sheet = not args.no_contact_sheet
+
+    # Fast URL-only Music Penetration mode (for ClipPro Hot Music Listening Deck)
+    if args.quick_music_url:
+        m_out = Path(args.music_out_dir) if args.music_out_dir else (media_root / "_quick_music")
+        qres = quick_penetrate_music_url(ffmpeg_bin, ffprobe_bin, args.quick_music_url.strip(), m_out)
+        qres["elapsed_sec"] = round(time.time() - t0, 2)
+        print(json.dumps(qres, ensure_ascii=False))
+        sys.exit(0 if qres.get("ok") else 1)
 
     # Ultra-fast dedicated mode: extract independent audio.m4a + BPM/beat/energy profile
     if args.extract_music:

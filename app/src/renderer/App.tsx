@@ -1141,6 +1141,51 @@ export default function App() {
     [updateFilters]
   );
 
+  const handleQuickSendCardToPro = React.useCallback(
+    async (target: VideoItem) => {
+      if (target.pro_linked) {
+        const bridge = (window as unknown as {
+          clipproBridge?: { openClipProDesktop?: (tab?: string) => Promise<{ ok?: boolean }> };
+        }).clipproBridge;
+        const tab = target.pro_role === 'benchmark' ? 'benchmark' : 'studio';
+        if (bridge?.openClipProDesktop) {
+          await bridge.openClipProDesktop(tab);
+          toast.success('已切至 ClipPro 桌面工作台');
+        } else {
+          window.open(`/clippro-studio/#${tab}`, '_blank', 'noopener');
+        }
+        return;
+      }
+      try {
+        const res = await api.ingestVideoToPro({
+          video_id: target.id,
+          role: 'material',
+          hide_from_vault: false,
+        });
+        if (res.video) {
+          setItems((prev) => prev.map((it) => (it.id === res.video.id ? { ...it, ...res.video } : it)));
+        }
+        void fetchVaultMeta();
+        bumpVaultRevision();
+        toast.success(`已将《${target.title.slice(0, 18)}》送入 ClipPro（知识库照常保留）`, {
+          action: {
+            label: '打开 Pro',
+            onClick: () => {
+              const bridge = (window as unknown as {
+                clipproBridge?: { openClipProDesktop?: (tab?: string) => Promise<{ ok?: boolean }> };
+              }).clipproBridge;
+              if (bridge?.openClipProDesktop) void bridge.openClipProDesktop('benchmark');
+              else window.open('/clippro-studio/#benchmark', '_blank', 'noopener');
+            },
+          },
+        });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '送入 ClipPro 失败');
+      }
+    },
+    [fetchVaultMeta, bumpVaultRevision]
+  );
+
   const handleExportMd = React.useCallback(async () => {
     const qs = buildQuery(filtersRef.current);
     try {
@@ -1555,6 +1600,7 @@ export default function App() {
         onQuickStatus={handleQuickStatusCard}
         onFilterAuthor={handleFilterAuthorCard}
         onSnoozeVideo={handleToggleSnoozeVideoItem}
+        onSendToPro={handleQuickSendCardToPro}
       />
     ),
     [
@@ -1571,6 +1617,7 @@ export default function App() {
       handleQuickStatusCard,
       handleFilterAuthorCard,
       handleToggleSnoozeVideoItem,
+      handleQuickSendCardToPro,
     ]
   );
 
@@ -1957,6 +2004,16 @@ export default function App() {
             onToggleSnoozeVideo={handleToggleSnoozeVideoItem}
             onMoveToBenchmark={handleMoveVideoToBenchmark}
             onMoveToVault={handleMoveVideoToVault}
+            onVideoIngestedToPro={(updated, hideFromVault) => {
+              setDrawerFallbackItem(updated);
+              if (hideFromVault) {
+                setItems((prev) => prev.filter((x) => x.id !== updated.id));
+              } else {
+                setItems((prev) => prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)));
+              }
+              void fetchAll();
+              bumpVaultRevision();
+            }}
             onDeconstructUpdated={handleDeconstructUpdated}
             readerProfile={readerProfile}
             onOpenPersonalization={() => {

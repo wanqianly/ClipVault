@@ -33,6 +33,7 @@ import {
   Play,
   RotateCcw,
   Save,
+  Scissors,
   Search,
   ShieldCheck,
   SkipBack,
@@ -90,7 +91,6 @@ import {
   resolveLiveMotionOrigin,
 } from '@/lib/motionOrigin';
 import { resolveSceneFx, useFxPreferencesValue } from '@/lib/fxPreferences';
-import { setPortraitAdaptEnabled, usePortraitAdaptEnabled } from '@/lib/readingPrefs';
 import { ConfirmDialog } from './ConfirmDialog';
 import {
   buildInitialEditForm,
@@ -106,6 +106,7 @@ import { ReadingDrawerHeader } from './ReadingDrawerHeader';
 import { ReadingKeyframeLightbox } from './ReadingKeyframeLightbox';
 import { ReadingVideoStage } from './ReadingVideoStage';
 import { ReadingCompanionDeck } from './ReadingCompanionDeck';
+import { FragmentClipModal } from './FragmentClipModal';
 import {
   PLAYBACK_RATES as RATES,
   formatClock,
@@ -204,6 +205,7 @@ interface ReadingDrawerProps {
   onToggleSnoozeVideo?: (item: VideoItem) => void;
   onMoveToBenchmark?: (item: VideoItem) => Promise<void>;
   onMoveToVault?: (item: VideoItem) => Promise<void>;
+  onVideoIngestedToPro?: (updated: VideoItem, hideFromVault: boolean) => void;
   onDeconstructUpdated?: (updated: VideoItem) => void;
   readerProfile?: ReaderProfile | null;
   onOpenPersonalization?: () => void;
@@ -233,6 +235,7 @@ export function ReadingDrawer({
   onToggleSnoozeVideo,
   onMoveToBenchmark,
   onMoveToVault,
+  onVideoIngestedToPro,
   onDeconstructUpdated,
   readerProfile = null,
   onOpenPersonalization,
@@ -297,7 +300,6 @@ export function ReadingDrawer({
   const tabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Structured Edit Mode + Precision Stacked Distill Mode + Confirmation Guards
-  const portraitAdaptEnabled = usePortraitAdaptEnabled();
   const [mediaAspect, setMediaAspect] = React.useState<{ width: number; height: number } | null>(() =>
     resolveInitialMediaAspect(item)
   );
@@ -364,7 +366,38 @@ export function ReadingDrawer({
     transcript: '',
   }));
   const [distillMode, setDistillMode] = React.useState(false);
-  const portraitAdapted = Boolean(!distillMode && portraitAdaptEnabled && isPortraitVideo);
+  const [sendToProOpen, setSendToProOpen] = React.useState(false);
+  const [proRole, setProRole] = React.useState<'material' | 'benchmark' | 'inspiration'>('material');
+  const [proNote, setProNote] = React.useState('');
+  const [proHideFromVault, setProHideFromVault] = React.useState(false);
+  const [proIncludeMusic, setProIncludeMusic] = React.useState(true);
+  const [proSubmitting, setProSubmitting] = React.useState(false);
+  const [proPrefsLoaded, setProPrefsLoaded] = React.useState(false);
+  const [clipStudioOpen, setClipStudioOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    setSendToProOpen(false);
+    setProNote('');
+    setClipStudioOpen(false);
+  }, [item?.id]);
+
+  React.useEffect(() => {
+    if (!sendToProOpen || proPrefsLoaded) return;
+    api.getClipProPrefs()
+      .then((res) => {
+        setProPrefsLoaded(true);
+        if (res?.prefs) {
+          setProIncludeMusic(res.prefs.auto_promote_music !== false);
+          if (proRole === 'benchmark') {
+            setProHideFromVault(Boolean(res.prefs.hide_from_vault_on_benchmark));
+          }
+        }
+      })
+      .catch(() => {});
+  }, [sendToProOpen, proPrefsLoaded, proRole]);
+
+  // Portrait adaptation intentionally disabled for rock-solid uniform cinema framing
+  const portraitAdapted = false;
   const [stackFront, setStackFront] = React.useState<'video' | 'companion'>('video');
   const [distillDirty, setDistillDirty] = React.useState(false);
   const [copiedCoreIdea, setCopiedCoreIdea] = React.useState(false);
@@ -464,6 +497,16 @@ export function ReadingDrawer({
     if (keyframes[slideIdx]?.timestamp) return parseTimecodeToSeconds(keyframes[slideIdx].timestamp);
     return currentTime;
   }, [localVideoSrc, currentTime, keyframes, slideIdx]);
+
+  const handleOpenFocusClipStudio = React.useCallback(() => {
+    if (videoRef.current && !videoRef.current.paused) {
+      try {
+        videoRef.current.pause();
+      } catch {}
+    }
+    setSendToProOpen(false);
+    setClipStudioOpen(true);
+  }, []);
 
   const activeChapterIdx = React.useMemo(() => {
     const timed = parsedChapters.filter((c) => c.timeSec !== null);
@@ -1299,9 +1342,17 @@ export function ReadingDrawer({
     const shell = dialogShellRef.current;
     const rect = measureFinalLayoutRect(shell) || lastOpenMetaRef.current.rect;
     const liveFrame = captureLiveVideoFrame();
-    const fallbackCover =
-      safeMediaSrc(item.cover_url) ||
-      (item.keyframes?.length ? safeMediaSrc(item.keyframes[0]?.src) : '');
+    const localKfUrl = (item.keyframes || []).map((k) => safeMediaSrc(k.src)).find((s) => isSameOriginMediaSrc(s)) || '';
+    const sameOriginCover = isSameOriginMediaSrc(safeMediaSrc(item.cover_url)) ? safeMediaSrc(item.cover_url) : '';
+    const fallbackCover = localKfUrl || sameOriginCover || safeMediaSrc(item.cover_url) || '';
+    const syncFallbackImg = !liveFrame
+      ? (findCachedLoadedImage(localKfUrl || sameOriginCover) ||
+        Array.from(shell?.querySelectorAll('img') || []).find(
+          (im) => im.complete && im.naturalWidth > 48 && isSameOriginMediaSrc(im.currentSrc || im.src)
+        ) ||
+        null)
+      : null;
+    const syncMedia = liveFrame || syncFallbackImg;
     const targetKey = `video:${item.id}`;
     const cardTarget = findMotionTarget(targetKey);
     const savedOrigin = peekMotionOrigin('drawer');
@@ -1310,6 +1361,14 @@ export function ReadingDrawer({
     const fireReturn = (rawBitmap: RawBgraBitmap | null, token: number) => {
       if (token !== closeTokenRef.current) return;
       closeAlreadyFiredRef.current = true;
+      if (videoRef.current) {
+        videoRef.current.style.visibility = 'hidden';
+        videoRef.current.style.opacity = '0';
+      }
+      if (shell) {
+        shell.style.visibility = 'hidden';
+        shell.style.opacity = '0';
+      }
       if (drawerFx.particleStyle === 'classic') {
         onParticleTrigger({
           mode: 'close',
@@ -1319,8 +1378,8 @@ export function ReadingDrawer({
           isDark,
           rawBitmap: rawBitmap || undefined,
           domShell: rawBitmap ? undefined : shell,
-          mediaSource: rawBitmap ? undefined : liveFrame,
-          coverSrc: rawBitmap || liveFrame ? undefined : fallbackCover,
+          mediaSource: rawBitmap ? undefined : syncMedia,
+          coverSrc: rawBitmap || syncMedia ? undefined : fallbackCover,
           layout: 'cinema',
         });
       } else {
@@ -1335,8 +1394,8 @@ export function ReadingDrawer({
           targetKey,
           rawBitmap: rawBitmap || undefined,
           domShell: rawBitmap ? undefined : shell,
-          mediaSource: rawBitmap ? undefined : liveFrame,
-          coverSrc: rawBitmap || liveFrame ? undefined : fallbackCover,
+          mediaSource: rawBitmap ? undefined : syncMedia,
+          coverSrc: rawBitmap || syncMedia ? undefined : fallbackCover,
           layout: 'cinema',
           onImpact: () => {
             const live = cardTarget?.el && cardTarget.el.isConnected ? cardTarget.el : findMotionTarget(targetKey)?.el;
@@ -1396,6 +1455,48 @@ export function ReadingDrawer({
     [actionFx.mode, actionFx.particleStyle, onParticleTrigger, item]
   );
 
+  const handleSubmitSendToPro = React.useCallback(
+    async (launchAfter = false) => {
+      if (!item || proSubmitting) return;
+      setProSubmitting(true);
+      try {
+        const res = await api.ingestVideoToPro({
+          video_id: item.id,
+          role: proRole,
+          hide_from_vault: proRole === 'benchmark' ? proHideFromVault : false,
+          note: proNote.trim() || undefined,
+          timestamp_sec: effectiveTimeSec > 0 ? Math.floor(effectiveTimeSec) : undefined,
+          include_music: proIncludeMusic,
+          deconstruct_mode: proRole === 'benchmark' ? 'now' : 'none',
+        });
+        void handleFlowAction('benchmark', '#F59E0B', 'amber');
+        onVideoIngestedToPro?.(res.video, res.hide_from_vault);
+        setSendToProOpen(false);
+        setProNote('');
+        toast.success(
+          res.hide_from_vault
+            ? '已送入 ClipPro 对标域并从知识库隐身（可在设置切换双端共存）'
+            : res.idea
+              ? '已送入 ClipPro 并记录带时间码的灵感（知识库照常保留）'
+              : '已送入 ClipPro 工作台（零拷贝直连，知识库照常保留）'
+        );
+        if (launchAfter) {
+          const bridge = (window as unknown as {
+            clipproBridge?: { openClipProDesktop?: (tab?: string) => Promise<{ ok?: boolean }> };
+          }).clipproBridge;
+          const targetTab = proRole === 'benchmark' ? 'benchmark' : 'studio';
+          if (bridge?.openClipProDesktop) await bridge.openClipProDesktop(targetTab);
+          else window.open(`/clippro-studio/#${targetTab}`, '_blank', 'noopener');
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '送入 ClipPro 失败');
+      } finally {
+        setProSubmitting(false);
+      }
+    },
+    [item, proSubmitting, proRole, proHideFromVault, proNote, effectiveTimeSec, proIncludeMusic, handleFlowAction, onVideoIngestedToPro]
+  );
+
   // Capture cinema shell geometry + cover/frame so v3.5 Dual-Pass Fluid Micro-Sand Particle FX
   // triggers seamlessly whether opened/closed via click, Esc, overlay, or programmatic close.
   React.useLayoutEffect(() => {
@@ -1412,6 +1513,15 @@ export function ReadingDrawer({
         closeTokenRef.current += 1;
         closeAlreadyFiredRef.current = false;
         closingInFlightRef.current = false;
+      }
+      // Guarantee fresh visibility if a previous particle exit hid inline styles mid-transition
+      if (shell) {
+        shell.style.visibility = '';
+        shell.style.opacity = '';
+      }
+      if (videoRef.current) {
+        videoRef.current.style.visibility = '';
+        videoRef.current.style.opacity = '';
       }
       const rect = readRect();
       lastOpenMetaRef.current = {
@@ -1621,12 +1731,35 @@ export function ReadingDrawer({
               asChild
               aria-describedby={undefined}
               onCloseAutoFocus={(e) => e.preventDefault()}
-              onPointerDownOutside={preventOnboardingDismiss}
-              onInteractOutside={preventOnboardingDismiss}
-              onFocusOutside={preventOnboardingDismiss}
+              onPointerDownOutside={(e) => {
+                if (clipStudioOpen) {
+                  e.preventDefault();
+                  return;
+                }
+                preventOnboardingDismiss(e);
+              }}
+              onInteractOutside={(e) => {
+                if (clipStudioOpen) {
+                  e.preventDefault();
+                  return;
+                }
+                preventOnboardingDismiss(e);
+              }}
+              onFocusOutside={(e) => {
+                if (clipStudioOpen) {
+                  e.preventDefault();
+                  return;
+                }
+                preventOnboardingDismiss(e);
+              }}
               onEscapeKeyDown={(e) => {
                 if (tourActive || confirmDeleteOpen || confirmSaveEditOpen || pendingDiscardAction) {
                   e.preventDefault();
+                  return;
+                }
+                if (clipStudioOpen) {
+                  e.preventDefault();
+                  setClipStudioOpen(false);
                   return;
                 }
                 if (lightboxFrame) {
@@ -1706,6 +1839,8 @@ export function ReadingDrawer({
                         }
                       : undefined
                   }
+                  onOpenSendToPro={!item.is_demo ? () => setSendToProOpen((v) => !v) : undefined}
+                  sendToProOpen={sendToProOpen}
                   onTrashWithMotion={(target) => {
                     void handleFlowAction('trash', '#F43F5E', 'trash', () => {
                       void onPatch(target.id, { status: 'trash' });
@@ -1714,6 +1849,123 @@ export function ReadingDrawer({
                   }}
                   onToggleSnoozeVideo={onToggleSnoozeVideo}
                 />
+
+                {/* Inline Contextual "Send to Pro" Strip — stays unobtrusive while video keeps playing */}
+                {sendToProOpen && !item.is_demo && (
+                  <div
+                    data-send-to-pro-panel="true"
+                    className="px-4 py-2.5 border-b border-amber-500/35 bg-gradient-to-r from-amber-500/10 via-[var(--cv-inset)] to-[var(--cv-inset)] flex flex-wrap items-center gap-2.5 shrink-0"
+                  >
+                    <div className="inline-flex items-center p-0.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] shrink-0">
+                      {[
+                        { id: 'material' as const, label: '剪辑素材（双端共存）' },
+                        { id: 'benchmark' as const, label: '对标爆款（拆解剖析）' },
+                        { id: 'inspiration' as const, label: '创意灵感' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setProRole(opt.id);
+                            if (opt.id !== 'benchmark') setProHideFromVault(false);
+                          }}
+                          className={cn(
+                            'h-7 px-2.5 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-colors',
+                            proRole === opt.id
+                              ? 'bg-amber-500 text-slate-950 font-semibold'
+                              : 'text-[var(--cv-ink-2)] hover:text-[var(--cv-ink)]'
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+                      <span className="font-mono-num text-[11px] px-1.5 py-0.5 rounded bg-[var(--cv-surface)] border border-[var(--cv-border)] text-amber-600 dark:text-amber-300 shrink-0">
+                        {formatClock(effectiveTimeSec)}
+                      </span>
+                      <input
+                        type="text"
+                        value={proNote}
+                        onChange={(e) => setProNote(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleSubmitSendToPro(false);
+                          }
+                        }}
+                        placeholder="顺手记一句想法/复刻点（可选，自动带上当前时间码同步至 ClipPro）…"
+                        className="flex-1 h-8 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] outline-none focus:border-amber-500"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-3 text-[11.5px] text-[var(--cv-ink-2)] shrink-0">
+                      {Boolean(item.music_meta?.local_audio_path || item.music_meta?.title) && (
+                        <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={proIncludeMusic}
+                            onChange={(e) => setProIncludeMusic(e.target.checked)}
+                            className="accent-amber-500 cursor-pointer"
+                          />
+                          <span>同步音乐</span>
+                        </label>
+                      )}
+                      {proRole === 'benchmark' && (
+                        <label className="inline-flex items-center gap-1 cursor-pointer select-none" title="勾选后从普通知识库隐身，仅在 ClipPro 对标域展示">
+                          <input
+                            type="checkbox"
+                            checked={proHideFromVault}
+                            onChange={(e) => setProHideFromVault(e.target.checked)}
+                            className="accent-amber-500 cursor-pointer"
+                          />
+                          <span>从知识库隐身</span>
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={proSubmitting}
+                        onClick={() => void handleSubmitSendToPro(false)}
+                        className="h-8 px-3 text-[12px] bg-amber-500 hover:bg-amber-400 text-slate-950 border-0 font-semibold"
+                      >
+                        {proSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <span>送入 Pro</span>}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        disabled={proSubmitting}
+                        onClick={() => void handleSubmitSendToPro(true)}
+                        className="h-8 px-2.5 text-[11.5px]"
+                      >
+                        <span>送入并去 Pro ↗</span>
+                      </Button>
+                      {Boolean(localVideoSrc) && (
+                        <Button
+                          size="sm"
+                          variant="subtle"
+                          onClick={handleOpenFocusClipStudio}
+                          className="h-8 px-2.5 text-[11.5px] border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                        >
+                          <Scissors className="w-3.5 h-3.5" />
+                          <span>进入截取模式</span>
+                        </Button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSendToProOpen(false)}
+                        aria-label="收起入 Pro 条"
+                        className="w-7 h-7 rounded-[7px] hover:bg-[var(--cv-hover)] flex items-center justify-center text-[var(--cv-ink-muted)] cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Dual-Pane Cinema Study Body OR Precision 2-Card Stacked Distill Mode (keeps <video> mounted at all times!) */}
                 <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
@@ -1785,14 +2037,9 @@ export function ReadingDrawer({
                       onSetLightboxFrame={setLightboxFrame}
                       onSetCoverFrame={(kf) => void handleSetCoverFrame(kf)}
                       onPatch={onPatch}
-                      isPortraitVideo={isPortraitVideo}
-                      portraitAdaptEnabled={portraitAdaptEnabled}
-                      portraitAdapted={portraitAdapted}
-                      onTogglePortraitAdapt={() => {
-                        const next = !portraitAdaptEnabled;
-                        setPortraitAdaptEnabled(next);
-                        toast.success(next ? '已开启双栏竖屏视频自适应布局' : '已关闭竖屏适配，恢复默认比例');
-                      }}
+                      isPortraitVideo={false}
+                      portraitAdaptEnabled={false}
+                      portraitAdapted={false}
                       onMediaAspectDetected={handleMediaAspectDetected}
                       capturingFrame={capturingFrame}
                       reextractingFrames={reextractingFrames}
@@ -1800,6 +2047,8 @@ export function ReadingDrawer({
                       onReextractKeyframes={() => void handleReextractKeyframesHere()}
                       onRemoveKeyframe={(kf) => void handleRemoveKeyframeHere(kf)}
                       onOpenMusicTab={() => setActiveTab('music')}
+                      sliceOpen={clipStudioOpen}
+                      onToggleSliceOpen={handleOpenFocusClipStudio}
                     />
 
                     <ReadingCompanionDeck
@@ -1990,6 +2239,18 @@ export function ReadingDrawer({
                   onClose={() => setLightboxFrame(null)}
                   onSetCover={(fr) => void handleSetCoverFrame(fr)}
                 />
+
+                {Boolean(localVideoSrc) && !item.is_demo && (
+                  <FragmentClipModal
+                    open={clipStudioOpen}
+                    item={item}
+                    videoSrc={localVideoSrc}
+                    initialTimeSec={effectiveTimeSec}
+                    durationSec={totalDurationSec}
+                    keyframes={keyframes}
+                    onClose={() => setClipStudioOpen(false)}
+                  />
+                )}
               </MotionDialogShell>
             </Dialog.Content>
           </Dialog.Portal>

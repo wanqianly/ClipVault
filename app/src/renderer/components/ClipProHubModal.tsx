@@ -4,9 +4,7 @@ import { AnimatePresence } from 'motion/react';
 import {
   ArrowUpRight,
   CheckCircle2,
-  ExternalLink,
   Film,
-  Flame,
   FolderOpen,
   Layers,
   Lightbulb,
@@ -15,7 +13,6 @@ import {
   Pin,
   Plus,
   Presentation,
-  Scissors,
   Sparkles,
   Trash2,
   X,
@@ -69,11 +66,10 @@ export function ClipProHubModal({
   fxMode = 'smooth',
   onParticleTrigger,
   onClose,
-  onOpenCompoundStudio,
-  onOpenAiEditing,
   onRefreshVault,
 }: ClipProHubModalProps) {
-  const [tab, setTab] = React.useState<'ideas' | 'assets' | 'bridges'>('ideas');
+  const [tab, setTab] = React.useState<'ideas' | 'assets'>('ideas');
+  const [showIdeaComposer, setShowIdeaComposer] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const [ideas, setIdeas] = React.useState<ClipProIdea[]>([]);
   const [templates, setTemplates] = React.useState<ClipProTemplate[]>([]);
@@ -214,7 +210,6 @@ export function ClipProHubModal({
   };
 
   const compoundVideosCount = stats?.compound_stats?.videos_count ?? 0;
-  const compoundDeconstructed = stats?.compound_stats?.deconstructed_count ?? 0;
 
   return (
     <Dialog.Root
@@ -260,7 +255,7 @@ export function ClipProHubModal({
                         </span>
                       </Dialog.Title>
                       <Dialog.Description className="m-0 mt-0.5 text-[12px] text-[var(--cv-ink-muted)] truncate">
-                        想法创意、模板音乐与对标拆解在这里统一沉淀；剪辑生产、PPT 拖拽复刻与调试交付交给 ClipPro 桌面端
+                        轻量灵感与共有资产中枢；对标拆解、高阶动效、视频蓝图与一拖发 AI 工作台都在 ClipPro 完成
                       </Dialog.Description>
                     </div>
                   </div>
@@ -269,11 +264,11 @@ export function ClipProHubModal({
                       type="button"
                       size="sm"
                       variant="primary"
-                      onClick={() => void handleLaunchClipProDesktop(tab === 'assets' ? 'templates' : 'ideas')}
+                      onClick={() => void handleLaunchClipProDesktop(tab === 'assets' ? 'ppt' : 'benchmark')}
                       className="h-8.5 px-3.5 text-[12px] font-semibold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 border-0 shadow-sm"
                     >
                       <Sparkles className="w-3.5 h-3.5" />
-                      <span>启动 ClipPro 桌面端</span>
+                      <span>进入 ClipPro 工作模式</span>
                       <ArrowUpRight className="w-3.5 h-3.5" />
                     </Button>
                     <button
@@ -298,7 +293,6 @@ export function ClipProHubModal({
                         count: templates.length + musicAssets.length + projects.length,
                         icon: <Layers className="w-3.5 h-3.5" />,
                       },
-                      { id: 'bridges' as const, label: '对标复利 & AI 剪辑接入', count: compoundVideosCount, icon: <Flame className="w-3.5 h-3.5" /> },
                     ].map((t) => {
                       const active = tab === t.id;
                       return (
@@ -330,61 +324,106 @@ export function ClipProHubModal({
                   )}
                 </div>
 
+                {/* Direct Zone Launch Strip */}
+                <div className="px-5 py-2.5 border-b border-[var(--cv-border)] bg-[var(--cv-surface)] flex items-center justify-between gap-2 flex-wrap shrink-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold text-[var(--cv-ink-muted)] mr-1">直达 ClipPro：</span>
+                    {[
+                      { tab: 'benchmark', label: `对标博主剖析 (${compoundVideosCount})` },
+                      { tab: 'motion', label: '实时高阶动效' },
+                      { tab: 'templates', label: '视频模板蓝图' },
+                      { tab: 'music', label: '热门音乐' },
+                      { tab: 'ppt', label: 'PPT 专区' },
+                    ].map((z) => (
+                      <button
+                        key={z.tab}
+                        type="button"
+                        onClick={() => void handleLaunchClipProDesktop(z.tab)}
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[11.5px] font-medium border border-[var(--cv-border)] bg-[var(--cv-inset)] hover:border-amber-500/60 hover:text-[var(--cv-ink)] text-[var(--cv-ink-2)] transition-colors cursor-pointer"
+                      >
+                        <span>{z.label}</span>
+                        <ArrowUpRight className="w-3 h-3 opacity-60" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Body */}
                 <div className="cv-scroller flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
                   {tab === 'ideas' && (
                     <>
-                      {/* Quick Idea Composer */}
-                      <form
-                        onSubmit={handleCreateIdea}
-                        className="p-4 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/60 space-y-2.5"
-                      >
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <input
-                            type="text"
-                            value={ideaTitle}
-                            onChange={(e) => setIdeaTitle(e.target.value)}
-                            placeholder="随手记一条工作灵感 / 选题标题 / PPT 构思（自动同步到 ClipPro）…"
-                            className="flex-1 min-w-[220px] h-9 px-3 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[13px] text-[var(--cv-ink)] outline-none focus:border-amber-500"
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="m-0 text-[12px] text-[var(--cv-ink-muted)]">
+                          推荐在看视频时直接点「入 Pro」顺手记带时间码的灵感；也可点右侧随手补记一条。
+                        </p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={showIdeaComposer ? 'subtle' : 'primary'}
+                          onClick={() => setShowIdeaComposer((v) => !v)}
+                          className="h-8 px-3 text-[12px] shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{showIdeaComposer ? '收起输入框' : '随手记一条'}</span>
+                        </Button>
+                      </div>
+
+                      {/* Collapsible Quick Idea Composer */}
+                      {showIdeaComposer && (
+                        <form
+                          onSubmit={async (e) => {
+                            await handleCreateIdea(e);
+                            setShowIdeaComposer(false);
+                          }}
+                          className="p-3.5 rounded-[14px] border border-[var(--cv-border)] bg-[var(--cv-inset)]/60 space-y-2.5"
+                        >
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <input
+                              type="text"
+                              value={ideaTitle}
+                              onChange={(e) => setIdeaTitle(e.target.value)}
+                              placeholder="写一句工作灵感 / 选题标题 / PPT 构思…"
+                              className="flex-1 min-w-[220px] h-9 px-3 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[13px] text-[var(--cv-ink)] outline-none focus:border-amber-500"
+                            />
+                            <select
+                              value={ideaKind}
+                              onChange={(e) => setIdeaKind(e.target.value as ClipProIdea['kind'])}
+                              className="h-9 px-2.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] outline-none"
+                            >
+                              <option value="idea">灵感选题</option>
+                              <option value="script">口播脚本</option>
+                              <option value="hook">开场钩子</option>
+                              <option value="ppt_outline">PPT 大纲</option>
+                              <option value="brief">工作 Brief</option>
+                            </select>
+                            <Button type="submit" size="sm" variant="primary" disabled={savingIdea} className="h-9 px-3.5 text-[12px]">
+                              {savingIdea ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                              <span>保存</span>
+                            </Button>
+                          </div>
+                          <textarea
+                            value={ideaContent}
+                            onChange={(e) => setIdeaContent(e.target.value)}
+                            rows={2}
+                            placeholder="补充要点（每行 1 条，拖拽模板或发给 AI 剪辑时自动带入）…"
+                            className="w-full px-3 py-2 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-amber-500 resize-y"
                           />
-                          <select
-                            value={ideaKind}
-                            onChange={(e) => setIdeaKind(e.target.value as ClipProIdea['kind'])}
-                            className="h-9 px-2.5 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12px] text-[var(--cv-ink)] outline-none"
-                          >
-                            <option value="idea">灵感选题</option>
-                            <option value="script">口播脚本</option>
-                            <option value="hook">开场钩子</option>
-                            <option value="ppt_outline">PPT 大纲</option>
-                            <option value="brief">工作 Brief</option>
-                          </select>
-                          <Button type="submit" size="sm" variant="primary" disabled={savingIdea} className="h-9 px-3.5 text-[12px]">
-                            {savingIdea ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                            <span>记入创意箱</span>
-                          </Button>
-                        </div>
-                        <textarea
-                          value={ideaContent}
-                          onChange={(e) => setIdeaContent(e.target.value)}
-                          rows={2}
-                          placeholder="补充要点（每行 1 条，拖拽 PPT 模板复刻或发给 AI 剪辑时会自动带入每页/分镜）…"
-                          className="w-full px-3 py-2 rounded-[9px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[12.5px] text-[var(--cv-ink)] outline-none focus:border-amber-500 resize-y"
-                        />
-                        <div className="flex items-center justify-between gap-2">
-                          <input
-                            type="text"
-                            value={ideaTags}
-                            onChange={(e) => setIdeaTags(e.target.value)}
-                            placeholder="标签（空格或逗号分隔，如：AI工具 商业变现 PPT复刻）"
-                            className="flex-1 h-7.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[11.5px] text-[var(--cv-ink-2)] outline-none"
-                          />
-                        </div>
-                      </form>
+                          <div className="flex items-center justify-between gap-2">
+                            <input
+                              type="text"
+                              value={ideaTags}
+                              onChange={(e) => setIdeaTags(e.target.value)}
+                              placeholder="标签（空格或逗号分隔，可选）"
+                              className="flex-1 h-7.5 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[11.5px] text-[var(--cv-ink-2)] outline-none"
+                            />
+                          </div>
+                        </form>
+                      )}
 
                       {/* Idea List */}
                       {ideas.length === 0 ? (
-                        <div className="py-10 text-center rounded-[14px] border border-dashed border-[var(--cv-border)] text-[12.5px] text-[var(--cv-ink-muted)]">
-                          创意箱还是空的——在上面记下第一条选题、脚本或 PPT 构思，打开 ClipPro 桌面端就能直接拖拽模板开工。
+                        <div className="py-8 text-center rounded-[14px] border border-dashed border-[var(--cv-border)] text-[12.5px] text-[var(--cv-ink-muted)]">
+                          暂无随手记录——在任意视频卡片或放映室点「入 Pro」，即可带着画面与时间码一键同步到这里与 ClipPro。
                         </div>
                       ) : (
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -578,89 +617,6 @@ export function ClipProHubModal({
                     </div>
                   )}
 
-                  {tab === 'bridges' && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                      {/* Compound Studio Isolated Domain */}
-                      <div className="p-4 rounded-[14px] border border-amber-500/35 bg-gradient-to-br from-amber-500/10 via-transparent to-[var(--cv-surface)] space-y-3 flex flex-col justify-between">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5 text-[14px] font-bold text-[var(--cv-ink)]">
-                              <Flame className="w-4 h-4 text-amber-500" />
-                              <span>复利视频工作站（对标拆解独立域）</span>
-                            </span>
-                            <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
-                              {compoundVideosCount} 条对标
-                            </span>
-                          </div>
-                          <p className="m-0 text-[12px] text-[var(--cv-ink-2)] leading-relaxed">
-                            管理对标博主与爆款视频（严格与普通收藏库隔离），一键拆解钩子、节奏分镜与评论话题，拆完直接推给 ClipPro 复刻生产。
-                          </p>
-                          <div className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                            已拆解 {compoundDeconstructed} 条 · 对标博主 {stats?.compound_stats?.creators_count ?? 0} 位
-                          </div>
-                        </div>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="primary"
-                          onClick={() => {
-                            onClose();
-                            window.setTimeout(() => onOpenCompoundStudio(), 80);
-                          }}
-                          className="w-full h-9 text-[12.5px]"
-                        >
-                          <Flame className="w-3.5 h-3.5" />
-                          <span>进入复利视频工作站</span>
-                        </Button>
-                      </div>
-
-                      {/* AI Editing Agent Handoff */}
-                      <div className="p-4 rounded-[14px] border border-violet-500/35 bg-gradient-to-br from-violet-500/10 via-transparent to-[var(--cv-surface)] space-y-3 flex flex-col justify-between">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5 text-[14px] font-bold text-[var(--cv-ink)]">
-                              <Scissors className="w-4 h-4 text-violet-500" />
-                              <span>AI 剪辑工具一键发 Agent 接入</span>
-                            </span>
-                            <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 font-semibold">
-                              零捆绑生态
-                            </span>
-                          </div>
-                          <p className="m-0 text-[12px] text-[var(--cv-ink-2)] leading-relaxed">
-                            一键生成给豆包 / Codex / WorkBuddy / 阿杜导演（MEP 1.0）/ Remotion 的标准接入指令，零复制直接读你的本地素材、字幕与节拍。
-                          </p>
-                          <div className="text-[11.5px] text-[var(--cv-ink-muted)]">
-                            所有重型剪辑、Popost 可视化编辑与剪映多轨草稿直出都在 ClipPro 桌面端完成
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="subtle"
-                            onClick={() => {
-                              onClose();
-                              window.setTimeout(() => onOpenAiEditing(), 80);
-                            }}
-                            className="flex-1 h-9 text-[12px]"
-                          >
-                            <Scissors className="w-3.5 h-3.5" />
-                            <span>复制 Agent 接入指令</span>
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="primary"
-                            onClick={() => void handleLaunchClipProDesktop('studio')}
-                            className="h-9 px-3 text-[12px]"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                            <span>进 ClipPro</span>
-                          </Button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
                 </div>
 
                 {/* Footer */}
@@ -669,7 +625,7 @@ export function ClipProHubModal({
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
                     <span>ClipVault（看/收/想/存）与 ClipPro（做/剪/调/交付）共享同一本机 SQLite WAL 数据库</span>
                   </span>
-                  <span className="font-mono-num">v4.0 Dual Ecosystem</span>
+                  <span className="font-mono-num">ClipVault v4.3 × ClipPro v2.1</span>
                 </footer>
               </MotionDialogShell>
             </Dialog.Content>

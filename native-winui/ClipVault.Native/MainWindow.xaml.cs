@@ -392,33 +392,30 @@ public sealed partial class MainWindow : Window
     private async Task<object?> CaptureRectAsync(JsonElement args)
     {
         if (AppWebView.CoreWebView2 == null) return null;
-        var x = Math.Max(0, GetDouble(args, "left"));
-        var y = Math.Max(0, GetDouble(args, "top"));
         var width = GetDouble(args, "width");
         var height = GetDouble(args, "height");
         if (width < 24 || height < 24) return null;
 
-        var scale = Math.Min(1.0, 768.0 / Math.Max(1.0, width));
-        var cdpParams = JsonSerializer.Serialize(new
-        {
-            format = "jpeg",
-            quality = 92,
-            fromSurface = true,
-            clip = new { x, y, width, height, scale },
-        });
-
-        var rawJson = await AppWebView.CoreWebView2.CallDevToolsProtocolMethodAsync("Page.captureScreenshot", cdpParams);
-        using var doc = JsonDocument.Parse(rawJson);
-        if (!doc.RootElement.TryGetProperty("data", out var dataEl)) return null;
-        var b64 = dataEl.GetString();
-        if (string.IsNullOrEmpty(b64)) return null;
+        // CRITICAL: Never use CDP Page.captureScreenshot with clip.scale < 1 on WebView2!
+        // Chromium's CDP clip-scale mutates Blink's pageScaleFactor and can leave the entire
+        // WebView2 stuck shrunk at ~52% in the top-left corner.
+        // CoreWebView2.CapturePreviewAsync reads the compositor surface passively with ZERO
+        // viewport/scale side effects; DesktopBridgeScript crops & downscales the exact rect in JS.
+        using var mem = new InMemoryRandomAccessStream();
+        await AppWebView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Jpeg, mem);
+        mem.Seek(0);
+        var size = (uint)mem.Size;
+        if (size == 0) return null;
+        using var reader = new DataReader(mem);
+        await reader.LoadAsync(size);
+        var bytes = new byte[size];
+        reader.ReadBytes(bytes);
 
         return new
         {
-            width = Math.Max(1, (int)Math.Round(width * scale)),
-            height = Math.Max(1, (int)Math.Round(height * scale)),
+            fullFrame = true,
             mime = "image/jpeg",
-            dataBase64 = b64,
+            dataBase64 = Convert.ToBase64String(bytes),
         };
     }
 

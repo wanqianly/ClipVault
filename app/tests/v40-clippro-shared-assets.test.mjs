@@ -10,7 +10,7 @@ import { createDatabase } from '../src/server/db.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.resolve(__dirname, '..');
-const PORT = 4729;
+const PORT = 4739;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 async function waitForHealth(url, timeoutMs = 10000) {
@@ -116,6 +116,7 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
     assert.deepEqual(stats, {
       templates_count: 1,
       ppt_templates_count: 0,
+      fragments_count: 0,
       formats_count: 1,
       music_assets_count: 1,
       projects_count: 1,
@@ -163,6 +164,50 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
 
     const overall = store.getStats();
     assert.equal(overall.clippro_assets_stats.music_assets_count, 1);
+
+    // Stage 1: ClipPro prefs + ingestVideoToPro (knowledge/work mode) + benchmark creator deep-dive
+    const prefs0 = store.getClipProPrefs();
+    assert.equal(prefs0.hide_from_vault_on_benchmark, true);
+    const prefs1 = store.saveClipProPrefs({
+      pinned_nav_ids: ['ppt', 'motion'],
+      hide_from_vault_on_benchmark: false,
+      default_pro_tab: 'motion',
+    });
+    assert.deepEqual(prefs1.pinned_nav_ids, ['ppt', 'motion']);
+    assert.equal(prefs1.hide_from_vault_on_benchmark, false);
+    assert.equal(prefs1.default_pro_tab, 'motion');
+
+    const ingested = store.ingestVideoToPro(sampleVideoId, {
+      role: 'material',
+      hide_from_vault: false,
+      note: '前3秒反常识切镜很丝滑',
+      timestamp_sec: 12,
+      include_music: true,
+    });
+    assert.equal(ingested.video.pro_linked, true);
+    assert.equal(ingested.video.workspace_scope, 'vault');
+    assert.ok(ingested.idea && ingested.idea.title.includes('[00:12]'));
+    store.deleteClipProIdea(ingested.idea.id);
+
+    const benchCreator = store.upsertFollowedCreator({
+      platform: 'douyin',
+      nickname: '示例剪辑师',
+      role: 'benchmark',
+      niche: '剪辑教学',
+      migrate_existing_videos: false,
+    });
+    const updatedBench = store.updateFollowedCreator(benchCreator.id, {
+      pinned: true,
+      persona_summary: '实操派极客剪辑师',
+      hook_formula: '痛点反问 + 3秒直接出成片对比',
+      pacing_profile: '均镜 2.4s，强卡鼓点',
+    });
+    assert.equal(updatedBench.pinned, true);
+    assert.equal(updatedBench.hook_formula, '痛点反问 + 3秒直接出成片对比');
+    const deepDive = store.getBenchmarkCreatorsDeepDive();
+    assert.equal(deepDive.creators.length, 1);
+    assert.equal(deepDive.creators[0].metrics.video_count, 1);
+    store.removeFollowedCreator(benchCreator.id, { restoreVideosToVault: true });
   });
 
   it('serves HTTP API routes and blocks /api/clippro-files path traversal', async () => {

@@ -14,6 +14,7 @@ import {
   Maximize2,
   Pause,
   Play,
+  Scissors,
   SkipBack,
   SkipForward,
   Smartphone,
@@ -118,6 +119,8 @@ interface ReadingVideoStageProps {
   onReextractKeyframes?: () => void;
   onRemoveKeyframe?: (frame: KeyframeItem) => void;
   onOpenMusicTab?: () => void;
+  sliceOpen?: boolean;
+  onToggleSliceOpen?: () => void;
 }
 
 export function ReadingVideoStage({
@@ -185,6 +188,8 @@ export function ReadingVideoStage({
   onReextractKeyframes,
   onRemoveKeyframe,
   onOpenMusicTab,
+  sliceOpen = false,
+  onToggleSliceOpen,
 }: ReadingVideoStageProps) {
   const isPortraitStudio = portraitAdapted && !distillMode && !isImageNoteItem(item);
   const hasFilmstripPanel = keyframes.length > 0 || Boolean(sheetUrl) || Boolean(localVideoSrc);
@@ -420,41 +425,11 @@ export function ReadingVideoStage({
                 onClick={onTogglePlay}
                 className="relative z-10 w-full h-full object-contain cursor-pointer drop-shadow-[0_14px_34px_rgba(0,0,0,0.6)]"
               />
-              <div className="absolute top-3 inset-x-3 z-30 flex items-center justify-between gap-2 pointer-events-none">
-                <div className="flex items-center gap-1.5 pointer-events-auto">
-                  {!isPortraitStudio && (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md whitespace-nowrap shrink-0">
-                      <Film className="w-3 h-3 text-emerald-300" />
-                      <span>本地视觉无损缓存 · 秒播秒跳</span>
-                    </span>
-                  )}
-                  {isPortraitVideo && !distillMode && onTogglePortraitAdapt && (
-                    <button
-                      type="button"
-                      data-portrait-adapt-toggle="true"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onTogglePortraitAdapt();
-                      }}
-                      title="切换双栏竖屏视频自适应宽度（默认关闭，状态持久记忆）"
-                      className={cn(
-                        'inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-semibold border backdrop-blur-md cursor-pointer transition-colors whitespace-nowrap shrink-0',
-                        portraitAdaptEnabled
-                          ? 'bg-[var(--cv-accent)] text-[var(--cv-accent-ink)] border-white/30'
-                          : 'bg-black/58 text-white/88 border-white/20 hover:bg-black/78'
-                      )}
-                    >
-                      <Smartphone className="w-3 h-3 shrink-0" />
-                      <span>{portraitAdaptEnabled ? '竖屏适配：开' : '竖屏适配：关'}</span>
-                    </button>
-                  )}
-                </div>
-                {!isPortraitStudio && currentChapter && (
-                  <span className="max-w-[46%] truncate px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[var(--cv-accent)]/90 text-white shadow-sm backdrop-blur-md">
-                    {currentChapter.tc ? `${currentChapter.tc} · ` : ''}
-                    {currentChapter.text}
-                  </span>
-                )}
+              <div className="absolute top-3 left-3 z-30 flex items-center gap-1.5 pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-black/58 text-white/90 border border-white/15 backdrop-blur-md whitespace-nowrap shrink-0">
+                  <Film className="w-3 h-3 text-emerald-300" />
+                  <span>本地视觉无损缓存 · 秒播秒跳</span>
+                </span>
               </div>
               {!isPlaying && (
                 <button
@@ -633,6 +608,22 @@ export function ReadingVideoStage({
                 <span className="font-mono-num">{keyframes.length}</span>
               </div>
               <div className="grid grid-cols-2 gap-1">
+                {localVideoSrc && onToggleSliceOpen && !item.is_demo && (
+                  <button
+                    type="button"
+                    onClick={onToggleSliceOpen}
+                    title="边看视频边打点拆封高能片段，或让 AI 自动拆精华直入 ClipPro 片段仓"
+                    className={cn(
+                      'inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] border text-[10.5px] font-semibold cursor-pointer transition-colors',
+                      sliceOpen
+                        ? 'border-violet-500 bg-violet-600 text-white'
+                        : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:border-violet-500'
+                    )}
+                  >
+                    <Scissors className="w-3 h-3" />
+                    <span>截取模式</span>
+                  </button>
+                )}
                 {localVideoSrc && onCaptureKeyframe && (
                   <button
                     type="button"
@@ -1086,6 +1077,22 @@ export function ReadingVideoStage({
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--cv-ink-muted)]">
               <span className="font-semibold">关键帧同步胶片带（点击秒跳画面）</span>
               <div className="flex flex-wrap items-center gap-1.5">
+                {localVideoSrc && onToggleSliceOpen && !item.is_demo && (
+                  <button
+                    type="button"
+                    onClick={onToggleSliceOpen}
+                    title="边看视频边打点拆封高能片段，或让 AI 自动拆精华直入 ClipPro 片段仓"
+                    className={cn(
+                      'inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] border text-[10.5px] font-semibold cursor-pointer transition-colors',
+                      sliceOpen
+                        ? 'border-violet-500 bg-violet-600 text-white'
+                        : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:border-violet-500'
+                    )}
+                  >
+                    <Scissors className="w-3 h-3" />
+                    <span>截取模式</span>
+                  </button>
+                )}
                 {localVideoSrc && onCaptureKeyframe && (
                   <button
                     type="button"
@@ -1279,22 +1286,6 @@ export function ReadingVideoStage({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
-            <select
-              aria-label="切换阅览状态"
-              value={item.status}
-              onChange={(e) => {
-                const nextSt = e.target.value as VideoItem['status'];
-                onPatch(item.id, { status: nextSt });
-                toast.success(`已切换为「${STATUS_LABELS[nextSt]}」`);
-              }}
-              className="xl:hidden h-6 px-1.5 rounded-[6px] border border-[var(--cv-border)] bg-[var(--cv-surface)] text-[11px] text-[var(--cv-ink)] cursor-pointer"
-            >
-              {(['inbox', 'todo', 'done', 'trash'] as const).map((st) => (
-                <option key={st} value={st}>
-                  {STATUS_LABELS[st]}
-                </option>
-              ))}
-            </select>
             {item.digg_count > 0 && (
               <span className="inline-flex items-center gap-0.5">
                 <Heart className="w-3 h-3" />

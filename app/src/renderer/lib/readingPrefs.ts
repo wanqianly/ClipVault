@@ -2,41 +2,21 @@ import * as React from 'react';
 
 export const PORTRAIT_ADAPT_STORAGE_KEY = 'clipvault-portrait-cinema-adapt';
 
-let cachedPortraitAdapt: boolean | null = null;
-const listeners = new Set<() => void>();
-
-function readStoredValue(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem(PORTRAIT_ADAPT_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
+// Portrait adaptation is intentionally disabled to guarantee stable zero-jitter cinema framing.
 export function getPortraitAdaptEnabled(): boolean {
-  if (cachedPortraitAdapt === null) {
-    cachedPortraitAdapt = readStoredValue();
-  }
-  return cachedPortraitAdapt;
+  return false;
 }
 
-export function setPortraitAdaptEnabled(next: boolean): void {
-  const val = Boolean(next);
-  cachedPortraitAdapt = val;
+export function setPortraitAdaptEnabled(_next: boolean): void {
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(PORTRAIT_ADAPT_STORAGE_KEY, val ? '1' : '0');
+      window.localStorage.setItem(PORTRAIT_ADAPT_STORAGE_KEY, '0');
     } catch {}
   }
-  for (const fn of listeners) fn();
 }
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+function subscribe(_listener: () => void) {
+  return () => {};
 }
 
 export function usePortraitAdaptEnabled(): boolean {

@@ -311,6 +311,8 @@ export interface VideoItem {
   comments?: CommentItem[];
   creator_zone?: boolean;
   workspace_scope?: 'vault' | 'benchmark';
+  pro_linked?: boolean;
+  pro_role?: '' | 'benchmark' | 'material' | 'inspiration' | string;
   deconstruct_status?: 'none' | 'queued_next' | 'queued_now' | 'running' | 'done';
   deconstruct?: DeconstructData | null;
   benchmark_note?: string;
@@ -1345,7 +1347,57 @@ export const api = {
       formats: ClipProFormat[];
       music_assets: ClipProMusicAsset[];
       projects: ClipProProject[];
+      prefs?: ClipProPrefs;
     }>('/api/clippro/overview'),
+  getClipProPrefs: () => reqJson<{ ok: boolean; prefs: ClipProPrefs }>('/api/clippro/prefs'),
+  unpackClipProFragment: (payload: {
+    video_id: number;
+    start_sec: number;
+    end_sec: number;
+    title?: string;
+    role_tag?: string;
+  }) =>
+    reqJson<{ ok: boolean; fragment?: { id: number; code: string; duration_sec: number; title: string; clip_mp4_path: string; pack_md_path: string } }>('/api/clippro/fragments/unpack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  autoUnpackClipProFragments: (payload: { video_id: number; max_fragments?: number }) =>
+    reqJson<{ ok: boolean; count: number; elapsed_sec?: number; fragments?: Array<{ id: number; code: string; title: string }> }>('/api/clippro/fragments/auto-unpack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  saveClipProPrefs: (patch: Partial<ClipProPrefs>) =>
+    reqJson<{ ok: boolean; prefs: ClipProPrefs }>('/api/clippro/prefs', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  ingestVideoToPro: (payload: {
+    video_id: number;
+    role?: 'benchmark' | 'material' | 'inspiration';
+    hide_from_vault?: boolean;
+    restore_to_vault?: boolean;
+    note?: string;
+    idea_title?: string;
+    timestamp_sec?: number;
+    include_music?: boolean;
+    deconstruct_mode?: 'now' | 'next' | 'none';
+  }) =>
+    reqJson<{
+      ok: boolean;
+      video: VideoItem;
+      role: string;
+      hide_from_vault: boolean;
+      music_asset: ClipProMusicAsset | null;
+      idea: ClipProIdea | null;
+      task: CompoundTask | null;
+    }>('/api/clippro/ingest-video', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   createClipProIdea: (payload: Partial<ClipProIdea>) =>
     reqJson<{ ok: boolean; idea: ClipProIdea }>('/api/clippro/ideas', {
       method: 'POST',
@@ -1443,4 +1495,19 @@ export interface ClipProProject {
   revision: number;
   notes: string;
   updated_at: string;
+}
+
+export interface ClipProPrefs {
+  workspace_mode: 'knowledge' | 'work';
+  hide_from_vault_on_benchmark: boolean;
+  auto_promote_music: boolean;
+  default_pro_tab: 'benchmark' | 'ppt' | 'motion' | 'music' | 'templates' | 'studio';
+  left_sidebar_collapsed: boolean;
+  right_drawer_open: boolean;
+  effect_autoplay_mode: 'hover' | 'click' | 'always';
+  compact_card_density: 'comfortable' | 'compact';
+  preferred_agent: 'codex' | 'doubao' | 'workbuddy' | 'claude' | 'custom';
+  pinned_nav_ids: string[];
+  pinned_motion_ids: string[];
+  pinned_popost_ids: string[];
 }

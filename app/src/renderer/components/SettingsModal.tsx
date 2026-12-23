@@ -42,6 +42,7 @@ import {
   api,
   type AdapterInfo,
   type AppConfig,
+  type ClipProPrefs,
   type FeedbackStatus,
   type IntegrationInfo,
   type ReaderProfile,
@@ -77,7 +78,6 @@ import {
   type SceneFxChoice,
   type SceneFxKey,
 } from '@/lib/fxPreferences';
-import { setPortraitAdaptEnabled, usePortraitAdaptEnabled } from '@/lib/readingPrefs';
 import { CLIPVAULT_BUILD_META, formatVersionIterationLabel } from '@/lib/buildMeta';
 
 interface DesktopBridge {
@@ -265,7 +265,6 @@ export function SettingsModal({
   onOpenAiEditing,
   onReaderProfileSaved,
 }: SettingsModalProps) {
-  const portraitAdaptEnabled = usePortraitAdaptEnabled();
   const [tab, setTab] = React.useState<SettingsTabId>(defaultTab);
   const [styleMem, setStyleMem] = React.useState<StyleMemory>({ rules: [], examples: [] });
   const [profileDraft, setProfileDraft] = React.useState<ReaderProfile>({
@@ -293,6 +292,26 @@ export function SettingsModal({
   const [busyAdapter, setBusyAdapter] = React.useState<string | null>(null);
   const [platformDraft, setPlatformDraft] = React.useState<AppConfig | null>(config);
   const [savingPlatforms, setSavingPlatforms] = React.useState(false);
+  const [clipproPrefs, setClipproPrefs] = React.useState<ClipProPrefs | null>(null);
+  const [savingClipProPrefs, setSavingClipProPrefs] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!open) return;
+    api.getClipProPrefs().then((r) => setClipproPrefs(r.prefs)).catch(() => {});
+  }, [open]);
+
+  const handlePatchClipProPrefs = React.useCallback(async (patch: Partial<ClipProPrefs>, msg: string) => {
+    setSavingClipProPrefs(true);
+    try {
+      const res = await api.saveClipProPrefs(patch);
+      setClipproPrefs(res.prefs);
+      toast.success(msg);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存偏好失败');
+    } finally {
+      setSavingClipProPrefs(false);
+    }
+  }, []);
   const {
     shellRef: modalShellRef,
     requestCloseWithParticles,
@@ -1033,30 +1052,96 @@ export function SettingsModal({
                       </div>
                     </section>
 
-                    <section
-                      data-portrait-adapt-setting="true"
-                      className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-4"
-                    >
-                      <div>
-                        <div className="font-semibold text-[13.5px] text-[var(--cv-ink)]">
-                          双栏竖屏视频自适应布局
+                    <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-[13.5px] text-[var(--cv-ink)]">
+                            知识模式与 ClipPro 工作模式联动偏好
+                          </div>
+                          <p className="text-[12px] text-[var(--cv-ink-muted)] m-0 mt-0.5">
+                            ClipVault 默认专注于「知识模式」（纯净收集与沉淀）；以下开关决定视频「入 Pro / 设为对标」时如何与 ClipPro 联动。
+                          </p>
                         </div>
-                        <p className="text-[12px] text-[var(--cv-ink-muted)] m-0 mt-0.5">
-                          默认关闭。开启后在双栏放映室打开 9:16 竖屏视频时，自动收窄左侧视频栏并加宽右侧精读区，消除大面积黑边；放映室左上角也可随时切换。
-                        </p>
+                        {savingClipProPrefs && <Loader2 className="w-4 h-4 animate-spin text-[var(--cv-ink-muted)] shrink-0" />}
                       </div>
-                      <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={portraitAdaptEnabled}
-                          onChange={(e) => {
-                            setPortraitAdaptEnabled(e.target.checked);
-                            toast.success(e.target.checked ? '已开启双栏竖屏视频自适应布局' : '已关闭竖屏适配，保持默认比例');
-                          }}
-                          className="w-4 h-4 cursor-pointer accent-[var(--cv-accent)]"
-                        />
-                        <span className="text-[12.5px] font-medium">{portraitAdaptEnabled ? '已开启' : '已关闭'}</span>
-                      </label>
+
+                      {clipproPrefs && (
+                        <div className="space-y-2.5 pt-1">
+                          <div className="flex items-center justify-between gap-3 p-2.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">设为「对标视频」时从知识库隐身</div>
+                              <div className="text-[11px] text-[var(--cv-ink-muted)]">
+                                开启：对标视频只在 ClipPro 显示，不污染日常知识阅读；关闭：双端共存并打上 Pro 徽章。
+                              </div>
+                            </div>
+                            <label className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={clipproPrefs.hide_from_vault_on_benchmark}
+                                onChange={(e) =>
+                                  void handlePatchClipProPrefs(
+                                    { hide_from_vault_on_benchmark: e.target.checked },
+                                    e.target.checked ? '已设为：对标视频严格隔离（从知识库隐身）' : '已设为：知识库与 ClipPro 双端共存'
+                                  )
+                                }
+                                className="w-4 h-4 accent-amber-500 cursor-pointer"
+                              />
+                              <span className="text-[11.5px] font-medium">
+                                {clipproPrefs.hide_from_vault_on_benchmark ? '严格隔离' : '双端共存'}
+                              </span>
+                            </label>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3 p-2.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)]">
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">视频「入 Pro」时自动同步穿透音乐与强拍</div>
+                              <div className="text-[11px] text-[var(--cv-ink-muted)]">
+                                自动把原视频的真实本地音频、BPM 与强拍卡点推入 ClipPro 热门音乐专区。
+                              </div>
+                            </div>
+                            <label className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={clipproPrefs.auto_promote_music}
+                                onChange={(e) =>
+                                  void handlePatchClipProPrefs(
+                                    { auto_promote_music: e.target.checked },
+                                    e.target.checked ? '已开启入 Pro 自动同步音乐' : '已关闭自动同步音乐'
+                                  )
+                                }
+                                className="w-4 h-4 accent-amber-500 cursor-pointer"
+                              />
+                              <span className="text-[11.5px] font-medium">
+                                {clipproPrefs.auto_promote_music ? '已开启' : '已关闭'}
+                              </span>
+                            </label>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3 p-2.5 rounded-[10px] border border-[var(--cv-border)] bg-[var(--cv-surface)] flex-wrap">
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-semibold text-[var(--cv-ink)]">打开 ClipPro 时默认进入的专区</div>
+                              <div className="text-[11px] text-[var(--cv-ink-muted)]">按你的创作习惯选择开机第一屏</div>
+                            </div>
+                            <select
+                              value={clipproPrefs.default_pro_tab}
+                              onChange={(e) =>
+                                void handlePatchClipProPrefs(
+                                  { default_pro_tab: e.target.value as ClipProPrefs['default_pro_tab'] },
+                                  '已保存 ClipPro 默认首屏专区'
+                                )
+                              }
+                              className="h-8 px-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-inset)] text-[12px] text-[var(--cv-ink)] outline-none cursor-pointer"
+                            >
+                              <option value="benchmark">对标博主剖析</option>
+                              <option value="ppt">PPT 专区</option>
+                              <option value="motion">实时动效</option>
+                              <option value="music">热门音乐</option>
+                              <option value="templates">视频模板</option>
+                              <option value="studio">可视化剪辑室</option>
+                            </select>
+                          </div>
+                        </div>
+                      )}
                     </section>
 
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] flex items-center justify-between gap-4">
@@ -2014,10 +2099,10 @@ export function SettingsModal({
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
                             <h3 className="text-[12.5px] font-bold text-[var(--cv-ink)] m-0">
-                              一键教会你的 Agent 干活（发给豆包 / 腾讯 WorkBuddy / Codex / Claude / DeepSeek / Antigravity 等）
+                              一键连接你的 Agent（连 ClipVault 即一并联通 ClipPro · 没用 Pro 先静默待命）
                             </h3>
                             <p className="text-[11.5px] text-[var(--cv-ink-2)] m-0 mt-0.5">
-                              已内置 3.2 全能力：6 大原生平台 + FTS5 时间码跳播与批量瘦身 + 整库 ZIP 备份与静默补评 + 独立「复利视频工作站」+ 永久「个人沉淀池」只读保护 + AI 剪辑生态 + 19 工具 MCP。
+                              发给豆包 / 腾讯 WorkBuddy / Codex / Claude / Antigravity 一次即全知：6 大平台日常穿透 + 音乐与爆火高潮提取 + 个人沉淀池只读保护 + ClipPro 对标拆解/原子视频片段拆封（#S）/视频蓝图/多平台热歌雷达/私有动效源码/复刻包导出全部 32 个 MCP 工具。没开 ClipPro 时 Pro 能力自动静默放着不打扰。
                             </p>
                           </div>
                           <Button
@@ -2026,11 +2111,11 @@ export function SettingsModal({
                             className="shrink-0"
                             onClick={async () => {
                               await copyToClipboard(integration.agent_prompt);
-                              toast.success('已复制 ClipVault 3.2 完整 Agent 调度指令，直接粘贴发给你的 Agent 即可');
+                              toast.success('已复制 ClipVault + ClipPro 全生态一体指令，直接贴给豆包或你的 Agent 即可');
                             }}
                           >
                             <Copy className="w-3.5 h-3.5" />
-                            <span>一键复制 3.2 指令</span>
+                            <span>一键复制全生态指令</span>
                           </Button>
                         </div>
                         <pre className="m-0 p-2.5 max-h-[112px] overflow-y-auto cv-scroller rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] whitespace-pre-wrap leading-relaxed text-[var(--cv-ink-2)]">
@@ -2063,14 +2148,14 @@ export function SettingsModal({
                     <section className="p-4 rounded-[12px] border border-[var(--cv-border)] bg-[var(--cv-inset)] space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-[12px] font-bold tracking-wider uppercase text-[var(--cv-ink-muted)] m-0">
-                          接入支持 MCP 的 Agent（19 个全权运维工具）
+                          接入支持 MCP 的 Agent（32 个全生态工具 · ClipVault + ClipPro 一并联通）
                         </h3>
                         <Button
                           size="sm"
                           variant="subtle"
                           onClick={async () => {
                             await copyToClipboard(mcpSnippet);
-                            toast.success('已复制 ClipVault 3.2 MCP 配置 JSON');
+                            toast.success('已复制 ClipVault + ClipPro 统一 MCP 配置 JSON');
                           }}
                         >
                           <Copy className="w-3 h-3" />
@@ -2078,10 +2163,10 @@ export function SettingsModal({
                         </Button>
                       </div>
                       <p className="text-[12px] text-[var(--cv-ink-2)] m-0 leading-relaxed">
-                        • <strong>任意 Agent 通用（如豆包 / 腾讯 WorkBuddy）</strong>：直接让它读本地目录索引{' '}
+                        • <strong>任意 Agent 通用（如豆包 / 腾讯 WorkBuddy）</strong>：复制上方全生态指令一次即可；日常可直读索引{' '}
                         <code className="font-mono text-[11px]">{integration?.catalog_index_path || 'data/catalog_index.md'}</code>{' '}
                         或运行 <code className="font-mono text-[11px]">node search-cli.mjs search "关键词"</code>。<br />
-                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Codex / 腾讯 WorkBuddy / Cursor / OpenClaw）</strong>：贴入下方配置即可获得 19 个工具（含个人沉淀池只读检索 <code className="font-mono text-[11px]">clipvault_distillery_search</code>、复利工作站 <code className="font-mono text-[11px]">clipvault_compound_list / manage / commit</code>、分批领活 <code className="font-mono text-[11px]">clipvault_next_batch</code>、定点抽帧 <code className="font-mono text-[11px]">clipvault_extract_frames</code>、失败自动补录 <code className="font-mono text-[11px]">clipvault_repair_queue</code>、重点博主与存储守护）。
+                        • <strong>支持 MCP 的 Agent（Antigravity / Claude / Codex / 腾讯 WorkBuddy / Cursor / OpenClaw）</strong>：贴入下方唯一配置即一次拥有 39 个全生态工具——首调 <code className="font-mono text-[11px]">clip_ecosystem_manifest</code> 即可知晓 ClipVault 与 ClipPro 的一切并自动在后台干重活（含 AI 拼装剪辑台配方读取 <code className="font-mono text-[11px]">clippro_get_studio_recipe</code>、音乐纯音乐/人声双轨分离 <code className="font-mono text-[11px]">clippro_separate_audio</code>、AI 自动拆精华片段 <code className="font-mono text-[11px]">clippro_auto_unpack_fragments</code>、对标博主归纳 <code className="font-mono text-[11px]">clippro_update_benchmark_creator</code>、4 维人设读写 <code className="font-mono text-[11px]">clippro_creator_persona</code>、多平台做视频 BGM/风向榜雷达与私有动效源码）。未用 ClipPro 时 Pro 工具自动静默待命。
                       </p>
                       <pre className="m-0 p-2.5 rounded-[8px] border border-[var(--cv-border)] bg-[var(--cv-surface)] font-mono text-[11px] overflow-x-auto">
                         {mcpSnippet}

@@ -1,9 +1,17 @@
-# ClipVault 3.6 · 智能并发测速更新 · 深度精读与画像 · 竖屏适配与白屏防护
+# ClipVault 4.3 × ClipPro 2.1 · 原生 WinUI 3 双仓生态 · 39 工具全知 MCP · 手动切片与音乐穿透
 
-> **让刷到一半的收藏不再吃灰，让自己的精华笔记永不丢失，让对标爆款一键对接 AI 剪辑成片——原生专精 6 大短视频平台，搭配「深度精读与个性化读者画像」「智能并发测速自动选路更新」「个人知识沉淀池」「独立复利工作站」「按平台自由关闭/开启抓取范围」，让任意 AI Agent 全权替你整理、拆解并出片。**
+> **让刷到一半的收藏不再吃灰，让自己的精华笔记永不丢失，让爆款拆解、音乐穿透与 AI 拼装剪辑台无缝打通——原生专精 6 大短视频平台，搭配「原生 Windows 11 WinUI 3 双端一体」「手动片段截取室」「6 平台音乐穿透与双轨分离」「39 工具全知 MCP」以及配套开源工作台 [`ClipPro`](https://github.com/wanqianly/ClipPro)，让任意 AI Agent 全权替你整理、拆解并出片。**
 
-ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视频知识策展、个人沉淀与爆款复利工作台。  
-👉 **[阅读完整《ClipVault 3.2 更新与上手教程》（老版 2.x/3.1 无损升级 + SmartScreen 引导 + 新手 3 分钟跑通）](docs/UPDATE_TUTORIAL_V3.1.md)**
+ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视频知识策展与个人知识沉淀工作台；与同生态开源创作工作台 **[ClipPro v2.1](https://github.com/wanqianly/ClipPro)** 共享同一份本地 SQLite WAL 数据库与 `http://127.0.0.1:4688` 本地引擎，零倒腾、零重复存储。  
+👉 **[阅读完整《ClipVault 更新与上手教程》（无损升级 + SmartScreen 引导 + 新手 3 分钟跑通）](docs/UPDATE_TUTORIAL_V3.1.md)**
+
+在 **v4.3.0（GitHub 第 19 次更新 · 本机第 35 次迭代 · 原生 WinUI 3 双仓一体 & 放映室稳态封顶）** 中，我们在 v3.6.2 之上完成了跨代架构与体验升级：
+
+- **原生 Windows 11 WinUI 3 桌面壳（`ClipVault.Native`）**：保留原汁原味的液态玻璃 / 暖白纸感 / 黑色星空前端界面，底层升级为纯原生 WinUI 3 + WebView2 桌面宿主持有双端命名管道 IPC 与系统标题栏，启动与内存占用大幅优化，并与姊妹应用 **[ClipPro v2.1](https://github.com/wanqianly/ClipPro)** 实时互通。
+- **彻底根治 WebView2 截屏缩屏 52% 与关闭残影**：移除会污染 Blink `pageScaleFactor` 的 CDP `Page.captureScreenshot(clip.scale)`，改用无副作用的原生合成器 `CoreWebView2.CapturePreviewAsync` + 前端 DPI 精确裁切；停用易抖动的竖屏特殊变体，回归统一稳固的双栏影院画幅，并修复快速开关放映室偶发不可见的竞态。
+- **双栏放映室顶栏极简重构 & 手动片段截取室**：顶栏从 18 个拥挤按钮收敛为 5 个高频主操作 + 毛玻璃 `···` 扩展菜单，主标题可视宽度增加 ~280px；视频舞台内置「✂️ 手动截取模式」（支持鼠标拖把与 `C` 键三步定头/续播/定尾），手切精华片段直接飞入 ClipPro 选择仓。
+- **6 平台音乐穿透 + 纯音乐/人声双轨分离 + 爆款风向雷达**：穿透视频同步提取真实曲名、歌手、完整原音频、BPM、强拍与爆火高潮秒段；后台支持 UVR5 分离纯音乐版与人声版；内置爆款风向雷达（抖音热榜 + B 站 5 大飙升榜 + GitHub 飙升中文解读与 7 天定时自动刷新）。
+- **39 工具全知 MCP（连 ClipVault 即同步联通 ClipPro）**：新增 `clip_ecosystem_manifest` 全知入口与 20 个 ClipPro 创作/音乐/片段/蓝图/风向榜/拼装配方工具，外部 Agent（豆包 / WorkBuddy / Codex / Claude / OpenClaw）连入一次即可全自动托管重活；同时严格隔离开源代码与个人私有资产（`app/data/clippro/` 永久 `.gitignore`）。
 
 在 **v3.6.2（竖屏放映室重构 · 顶栏零重叠 · 实体级物理扩展与粒子精修）** 中，我们在 v3.6.1 之上深度打磨双栏放映室与动效质感：
 
@@ -105,21 +113,21 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 - **重点关注博主专区（2.0）**：iOS 多任务堆叠动效（连续物理弹簧惯性）+ 原创 MIT 棱镜氛围光场 + 徕卡灵感光学时间刻盘 + 近 1 年 15 精品与 48h 新作智能策展。
 - **极简聚焦侧栏 & 智能相关性搜索（2.0）**：左侧同位一键切换 `平常`（零干扰精简视图）/ `全部`（完整展开）；搜索按「标题 > 工具 > 博主 > 钩子 > 正文/逐字稿」加权排序，命中正文自动展示高亮摘录，筛选收窄时一键切换全库结果。
 - **三套阅读优先精装主题**：苹果液态玻璃（Liquid Glass）/ 高级暖白纸感（Warm Paper）/ 黑色星空（Starry Obsidian），左下角一键切换。
-- **零负担教 AI 全面接管（分批硬质检 CLI + 19 工具 MCP 3.1）**：自动维护 `data/catalog_index.md`（分区分栏主库与复利工作站）、`search-cli.mjs`、`pipeline.mjs`（含 `plan / prepare --batch-size 3 / next-batch / commit --batch / compound-list / compound-commit / extract-frames / repair / cache-video / storage / creators / follow / unfollow / config`），并内置零依赖标准 **MCP 3.1 Server**（19 个工具，含只读的个人沉淀池检索 `clipvault_distillery_search` + 每次返回自动附带 `_agent_reminder` 待办提醒）。
+- **零负担教 AI 全面接管（分批硬质检 CLI + 39 工具全知 MCP 4.3）**：自动维护 `data/catalog_index.md`（分区分栏主库与复利工作站）、`search-cli.mjs`、`pipeline.mjs`（含 `plan / prepare --batch-size 3 / next-batch / commit --batch / compound-list / compound-commit / extract-frames / repair / cache-video / storage / creators / follow / unfollow / config`），并内置零依赖标准 **MCP 4.3 Server**（39 个全生态工具，含 `clip_ecosystem_manifest` 全知入口、只读的个人沉淀池检索 `clipvault_distillery_search` 以及全套 ClipPro 音乐穿透/双轨分离/片段拆封/风向榜/拼装配方工具）。
 - **6 大原生平台 + 自定义可插拔平台接口**：官方原生专精支持**抖音 / 微信视频号 / B 站 / 小红书 / 快手 / YouTube**；想继续扩充知乎 / 西瓜 / TikTok / X 等任意平台，把 [`app/src/adapters/ADAPTER_SPEC.md`](app/src/adapters/ADAPTER_SPEC.md) 发给你的 Agent 按 3 条标准命令生成插件即可自动挂载。
-- **Windows 原生桌面应用**：基于 Electron 45（内置 Node 24 + 原生 `node:sqlite`，免装外部 Node.js），支持托盘常驻、内置一键扫码登录窗、顶栏实时穿透进度条、可选开机静默托盘自启与桌面通知。
+- **Windows 11 原生桌面应用（WinUI 3 + Electron 双轨兼容）**：主力原生桌面端 `native-winui/ClipVault.Native` 基于 WinUI 3 + WebView2（配合姊妹仓 [`ClipPro`](https://github.com/wanqianly/ClipPro) 双端命名管道互通），同时保留 Electron 45（内置 Node 24 + 原生 `node:sqlite`）打包链路，支持托盘常驻、内置一键扫码登录窗、顶栏实时穿透进度条与桌面通知。
 
 ---
 
 ## 快速开始（2 种方式，1 分钟上手）
 
 ### 方式一：普通用户最省事（推荐 · 免 `git clone`、免 `npm install`）
-1. 在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 下载并安装最新版 **`ClipVault-Setup.exe`**（或绿色便携版 **`ClipVault-Portable.exe`**），双击打开（后续有新版本时软件会自动温和提醒，并内置 **SHA-256 校验 + 双镜像自动回退**）；
+1. 在 [Releases 页面](https://github.com/wanqianly/ClipVault/releases/latest) 下载最新版安装包，双击打开（后续有新版本时软件会自动温和提醒，并内置 **SHA-256 校验 + 智能多线路自动测速回退**）；
    > 💡 **Windows SmartScreen 提示说明**：ClipVault 是 MIT 个人开源项目，未购买商业 EV 代码签名证书。首次运行安装包若弹出「Windows 已保护你的电脑」，点击弹窗上的 **「更多信息」→「仍要运行」** 即可放心安装（可自行核对 Release 附带的 `SHA256SUMS.txt`）。
 2. 点击左下角 **「设置与存储 → 操作指南」** 一键复制 Agent 指令，或直接把下面这句话发给你常用的 AI Agent（豆包、腾讯 WorkBuddy、Codex、Antigravity、Claude、OpenClaw 等）：
-> **「我已经打开了本地 ClipVault 3.5（`https://github.com/wanqianly/ClipVault`）：请先读取 `http://127.0.0.1:4688/api/health` 拿到本机路径，并通读 `AGENT_BOOTSTRAP.md`、`docs/AGENT_OPERATIONS.md` 与 `docs/CARD_EDITORIAL_SPEC.md`；帮我自检依赖（缺啥自动静默装好），先向我确认要开启哪些平台（抖音/视频号/B站/小红书/快手/YouTube）、**每个平台分别**扫「收藏」还是「喜爱/点赞」还是「都要」（写入 `platform_scopes`）以及定时时间，等我扫码后按分批强制注入与硬质检流程穿透最有价值的 Top 15 视频（本地压制可播 + `[MM:SS]` 时间码 + 热评），同时接管重点博主自动寻人、复利视频工作站（严格隔离对标博主与对标拆解）、个人沉淀池只读保护、下游 AI 剪辑工具接入（推荐豆包/Codex 自动剪辑或阿杜导演）和存储守护，最后用大白话汇报战果并告诉我以后不懂的地方怎么直接在置顶对话里问你。」**
+> **「我已经打开了本地 ClipVault 4.3 × ClipPro 2.1（`https://github.com/wanqianly/ClipVault`）：请先读取 `http://127.0.0.1:4688/api/health` 拿到本机路径（或直接调用 MCP `clip_ecosystem_manifest`），并通读 `AGENT_BOOTSTRAP.md`、`docs/AGENT_OPERATIONS.md` 与 `docs/CARD_EDITORIAL_SPEC.md`；帮我自检依赖（缺啥自动静默装好），先向我确认要开启哪些平台（抖音/视频号/B站/小红书/快手/YouTube）、**每个平台分别**扫「收藏」还是「喜爱/点赞」还是「都要」（写入 `platform_scopes`）以及定时时间，等我扫码后按分批强制注入与硬质检流程穿透最有价值的 Top 15 视频（本地压制可播 + `[MM:SS]` 时间码 + 热评 + 音乐穿透），同时接管重点博主自动寻人、个人沉淀池只读保护、ClipPro 对标拆解与 AI 拼装剪辑台、以及存储守护，最后用大白话汇报战果并告诉我以后不懂的地方怎么直接在置顶对话里问你。」**
 
-### 方式二：开发者源码运行与打包
+### 方式二：开发者源码运行与双仓编译
 
 ```bash
 cd app
@@ -134,14 +142,18 @@ pip install -r requirements.txt
 # 1. 环境自检（检查 FFmpeg / Python / 浏览器内核 / 登录态）
 npm run doctor
 
-# 2. 启动桌面应用（开发态，需完整安装 Electron 时直接运行 npm install）
-npm run desktop
+# 2. 启动本地引擎 / 测试套件
+npm run dev:server
+npm test
 
-# 3. 打包 Windows 原生安装包（NSIS）与单文件绿色便携版（Portable）
+# 3. 构建 Windows 11 原生 WinUI 3 客户端（需与 ClipPro 同级克隆在相同父目录）
+dotnet build ../native-winui/ClipVault.Native/ClipVault.Native.csproj -c Release -r win-x64
+
+# 4. 或使用 Electron 打包 Windows 安装包（NSIS）与单文件便携版
 npm run dist:win
 ```
 
-### 接入支持 MCP 的 Agent（19 个全权运维工具 · 沉淀池严格只读）
+### 接入支持 MCP 的 Agent（39 个全生态运维工具 · 沉淀池严格只读 · 同步联通 ClipPro）
 
 ```json
 {

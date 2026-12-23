@@ -543,6 +543,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       comments_checked_at: row.comments_checked_at || '',
       creator_zone: row.workspace_scope === 'benchmark' ? false : Boolean(row.creator_zone),
       workspace_scope: row.workspace_scope === 'benchmark' ? 'benchmark' : 'vault',
+      pro_linked: Boolean(row.pro_linked || row.workspace_scope === 'benchmark'),
+      pro_role: row.pro_role || (row.workspace_scope === 'benchmark' ? 'benchmark' : ''),
       deconstruct_status: row.deconstruct_status || 'none',
       deconstruct: (() => {
         const parsed = safeJsonParse(row.deconstruct_json, null);
@@ -588,7 +590,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       v.ad_flag, v.penetration_level, v.penetration_note, v.value_score, v.keyframes_json,
       v.contact_sheet_path, v.tldr, v.key_points_json, v.steps_json, v.resources_json,
       v.pitfalls, v.plain_explainer, v.deep_insights_json, v.music_meta_json, v.comment_highlights, v.comments_json, v.comments_checked_at,
-      v.creator_zone, v.workspace_scope, v.deconstruct_status, v.deconstruct_json,
+      v.creator_zone, v.workspace_scope, v.pro_linked, v.pro_role, v.deconstruct_status, v.deconstruct_json,
       v.benchmark_note, v.benchmark_niche, v.extra_notes, v.user_edited, v.is_demo, v.source,
       v.created_at, v.updated_at,
       CASE WHEN LENGTH(COALESCE(v.transcript, '')) > 0 THEN 1 ELSE 0 END AS has_transcript,
@@ -606,7 +608,7 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   const selectStatsProjection = `
     SELECT
       v.id, v.video_key, v.platform, v.author, v.author_sec_uid, v.category, v.tags_json,
-      v.rating, v.penetration_level, v.collected_at, v.workspace_scope, v.deconstruct_status, v.is_demo,
+      v.rating, v.penetration_level, v.collected_at, v.workspace_scope, v.pro_linked, v.pro_role, v.deconstruct_status, v.is_demo,
       COALESCE(u.status, 'inbox') AS status,
       COALESCE(u.starred, 0) AS starred,
       COALESCE(u.custom_category, '') AS custom_category,
@@ -1833,6 +1835,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     upsertClipProTemplate,
     updateClipProTemplate,
     deleteClipProTemplate,
+    listClipProFragments,
+    getClipProFragmentById,
+    upsertClipProFragment,
+    updateClipProFragment,
+    deleteClipProFragment,
     listClipProFormats,
     getClipProFormatById,
     upsertClipProFormat,
@@ -1843,6 +1850,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     upsertClipProMusicAsset,
     updateClipProMusicAsset,
     deleteClipProMusicAsset,
+    purgeUncuratedRadarMusic,
+    listClipProTrendItems,
+    replaceClipProTrendItems,
+    updateClipProTrendDetail,
     listClipProProjects,
     getClipProProjectById,
     upsertClipProProject,
@@ -1871,6 +1882,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
   });
   const {
     listFollowedCreators,
+    updateFollowedCreator,
+    getBenchmarkCreatorsDeepDive,
     upsertFollowedCreator,
     reconcileCreatorZoneFlags,
     removeFollowedCreator,
@@ -1886,6 +1899,146 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     markCreatorSynced,
     listCreatorZoneItems,
   } = compoundRepo;
+
+  const DEFAULT_CLIPPRO_PREFS = {
+    workspace_mode: 'knowledge', // 'knowledge' | 'work'
+    hide_from_vault_on_benchmark: true, // true = 设为对标时从知识库隐身防混杂；false = 知识库与 Pro 双端共存
+    auto_promote_music: true, // 视频入 Pro 时自动把已穿透的音轨与 BPM 写入热门音乐库
+    default_pro_tab: 'benchmark', // 'benchmark' | 'ppt' | 'motion' | 'music' | 'templates' | 'studio'
+    left_sidebar_collapsed: false,
+    right_drawer_open: false,
+    effect_autoplay_mode: 'hover', // 'hover' | 'click' | 'always'
+    compact_card_density: 'comfortable', // 'comfortable' | 'compact'
+    preferred_agent: 'codex', // 'codex' | 'doubao' | 'workbuddy' | 'claude' | 'custom'
+    pinned_nav_ids: [], // 左侧置顶导航 ID，如 ['ppt', 'motion']
+    pinned_motion_ids: [], // 置顶/收藏的动效 ID
+    pinned_popost_ids: [], // 置顶/收藏的 Popost 模板 ID
+    show_basic_motions: false, // 默认隐藏简单入门CSS玩具，仅展示导演级高阶动效与Clip招牌特效
+    enable_rift_transition: true, // 进入导演舱时启用中轴光裂双门退场转场
+  };
+
+  function normalizeStrArr(raw, max = 200) {
+    if (!Array.isArray(raw)) return [];
+    return [...new Set(raw.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, max);
+  }
+
+  function getClipProPrefs() {
+    const saved = getSetting('clippro_prefs', {}) || {};
+    const validTabs = ['benchmark', 'ppt', 'motion', 'music', 'templates', 'studio'];
+    const validAutoplay = ['hover', 'click', 'always'];
+    const validAgents = ['codex', 'doubao', 'workbuddy', 'claude', 'custom'];
+    return {
+      workspace_mode: saved.workspace_mode === 'work' ? 'work' : 'knowledge',
+      hide_from_vault_on_benchmark:
+        saved.hide_from_vault_on_benchmark !== undefined ? Boolean(saved.hide_from_vault_on_benchmark) : true,
+      auto_promote_music: saved.auto_promote_music !== undefined ? Boolean(saved.auto_promote_music) : true,
+      default_pro_tab: validTabs.includes(saved.default_pro_tab) ? saved.default_pro_tab : 'benchmark',
+      left_sidebar_collapsed: Boolean(saved.left_sidebar_collapsed),
+      right_drawer_open: Boolean(saved.right_drawer_open),
+      effect_autoplay_mode: validAutoplay.includes(saved.effect_autoplay_mode) ? saved.effect_autoplay_mode : 'hover',
+      compact_card_density: saved.compact_card_density === 'compact' ? 'compact' : 'comfortable',
+      preferred_agent: validAgents.includes(saved.preferred_agent) ? saved.preferred_agent : 'codex',
+      pinned_nav_ids: normalizeStrArr(saved.pinned_nav_ids, 12),
+      pinned_motion_ids: normalizeStrArr(saved.pinned_motion_ids, 200),
+      pinned_popost_ids: normalizeStrArr(saved.pinned_popost_ids, 200),
+      show_basic_motions: Boolean(saved.show_basic_motions),
+      enable_rift_transition: saved.enable_rift_transition !== undefined ? Boolean(saved.enable_rift_transition) : true,
+      music_radar: saved.music_radar && typeof saved.music_radar === 'object' ? saved.music_radar : {},
+      trends_radar: {
+        auto_sync_enabled: saved.trends_radar?.auto_sync_enabled !== undefined ? Boolean(saved.trends_radar.auto_sync_enabled) : true,
+        interval_days: Math.max(1, Math.min(30, Number(saved.trends_radar?.interval_days || 7) || 7)),
+        last_sync_at: String(saved.trends_radar?.last_sync_at || ''),
+        board_status: saved.trends_radar?.board_status && typeof saved.trends_radar.board_status === 'object' ? saved.trends_radar.board_status : {},
+      },
+    };
+  }
+
+  function saveClipProPrefs(patch = {}) {
+    const cur = getClipProPrefs();
+    const merged = {
+      ...cur,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    };
+    setSetting('clippro_prefs', merged);
+    return getClipProPrefs();
+  }
+
+  function ingestVideoToPro(videoId, opts = {}) {
+    const video = getItemById(Number(videoId));
+    if (!video || video.is_demo) return null;
+    const prefs = getClipProPrefs();
+    const validRoles = ['benchmark', 'material', 'inspiration'];
+    const role = validRoles.includes(String(opts.role || '').trim()) ? String(opts.role).trim() : 'benchmark';
+    const hideFromVault =
+      opts.hide_from_vault !== undefined
+        ? Boolean(opts.hide_from_vault)
+        : (role === 'benchmark' ? prefs.hide_from_vault_on_benchmark : false);
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      UPDATE videos
+      SET pro_linked = 1, pro_role = ?, updated_at = ?
+      WHERE id = ?
+    `).run(role, now, video.id);
+
+    if (hideFromVault) {
+      setVideoWorkspaceScope([video.id], 'benchmark', {
+        deconstruct_status: opts.deconstruct_mode === 'now' ? 'queued_now' : opts.deconstruct_mode === 'next' ? 'queued_next' : undefined,
+        benchmark_note: opts.benchmark_note,
+        benchmark_niche: opts.benchmark_niche,
+      });
+    } else if (opts.restore_to_vault) {
+      setVideoWorkspaceScope([video.id], 'vault');
+      db.prepare('UPDATE videos SET pro_linked = 1, pro_role = ?, updated_at = ? WHERE id = ?').run(role, now, video.id);
+    }
+
+    const includeMusic = opts.include_music !== undefined ? Boolean(opts.include_music) : prefs.auto_promote_music;
+    let promoted = null;
+    if (includeMusic && (video.music_meta?.local_audio_path || video.music_meta?.title)) {
+      promoted = promoteVideoToClipProAssets(video.id, { include_music: true, include_format: false });
+    }
+
+    let idea = null;
+    const noteText = String(opts.note || '').trim();
+    if (noteText) {
+      const tsSec = Number(opts.timestamp_sec);
+      const tsTag = Number.isFinite(tsSec) && tsSec >= 0
+        ? `${String(Math.floor(tsSec / 60)).padStart(2, '0')}:${String(Math.floor(tsSec % 60)).padStart(2, '0')}`
+        : '';
+      const ideaTitle = String(opts.idea_title || '').trim() || `${tsTag ? `[${tsTag}] ` : ''}${video.title.slice(0, 34)}`;
+      idea = upsertClipProIdea({
+        title: ideaTitle,
+        content: noteText,
+        kind: role === 'benchmark' ? 'hook' : 'idea',
+        tags: [role === 'benchmark' ? '对标拆解' : '视频灵感', ...(video.tags || []).slice(0, 3)],
+        linked_video_ids: [video.id],
+        reference_urls: video.url ? [video.url] : [],
+      });
+    }
+
+    let task = null;
+    if (opts.deconstruct_mode === 'now' || opts.deconstruct_mode === 'next') {
+      task = enqueueCompoundTask({
+        target_type: 'video',
+        target_id: video.id,
+        video_key: video.video_key,
+        platform: video.platform,
+        title: video.title,
+        url: video.url,
+        author: video.author,
+        mode: opts.deconstruct_mode,
+      });
+    }
+
+    return {
+      video: getItemById(video.id),
+      role,
+      hide_from_vault: hideFromVault,
+      music_asset: promoted?.music_asset || null,
+      idea,
+      task,
+    };
+  }
 
   function getStats() {
     // Lightweight SQL projection: skips raw_text, transcript, keyframes_json, comments_json, steps_json, deconstruct_json
@@ -2076,6 +2229,8 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     rebuildFtsIndex: () => fts.rebuildIfNeeded(true),
     getPlatforms,
     listFollowedCreators,
+    updateFollowedCreator,
+    getBenchmarkCreatorsDeepDive,
     upsertFollowedCreator,
     reconcileCreatorZoneFlags,
     removeFollowedCreator,
@@ -2104,6 +2259,11 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     upsertClipProTemplate,
     updateClipProTemplate,
     deleteClipProTemplate,
+    listClipProFragments,
+    getClipProFragmentById,
+    upsertClipProFragment,
+    updateClipProFragment,
+    deleteClipProFragment,
     listClipProFormats,
     getClipProFormatById,
     upsertClipProFormat,
@@ -2114,6 +2274,10 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     upsertClipProMusicAsset,
     updateClipProMusicAsset,
     deleteClipProMusicAsset,
+    purgeUncuratedRadarMusic,
+    listClipProTrendItems,
+    replaceClipProTrendItems,
+    updateClipProTrendDetail,
     listClipProProjects,
     getClipProProjectById,
     upsertClipProProject,
@@ -2127,6 +2291,9 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     promoteVideoToClipProAssets,
     getClipProAssetsStats,
     getClipProAssetsOverview,
+    getClipProPrefs,
+    saveClipProPrefs,
+    ingestVideoToPro,
     getStats,
     loadDemoData,
     clearDemoData,

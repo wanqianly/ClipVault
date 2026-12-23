@@ -291,4 +291,12 @@ test('v3.6.2 portrait studio layout, frame-0 aspect sync, header zero-overlap & 
     assert.ok(css.includes(cls), `Missing unfold CSS class ${cls}`);
   }
   assert.match(css, /:root\[data-fx="basic"\][\s\S]*\.cv-unfold-tile[\s\S]*animation:\s*none\s*!important/);
+
+  // Guard against WebView2 CDP Page.captureScreenshot clip.scale viewport-shrink regression
+  const nativeMainPath = path.join(APP_ROOT, '..', 'native-winui', 'ClipVault.Native', 'MainWindow.xaml.cs');
+  if (fs.existsSync(nativeMainPath)) {
+    const cs = fs.readFileSync(nativeMainPath, 'utf8');
+    assert.ok(!cs.includes('CallDevToolsProtocolMethodAsync("Page.captureScreenshot"'), 'MainWindow.xaml.cs must not call CDP Page.captureScreenshot (causes 52% WebView2 viewport shrink)');
+    assert.match(cs, /CapturePreviewAsync/, 'MainWindow.xaml.cs should use passive CoreWebView2.CapturePreviewAsync');
+  }
 });

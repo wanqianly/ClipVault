@@ -72,7 +72,7 @@ const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const REPO_RELEASES_URL = `${REPO_URL}/releases`;
 const REPO_ISSUES_NEW_URL = `${REPO_URL}/issues/new`;
 
-let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '3.6.2';
+let APP_VERSION = String(process.env.CLIPVAULT_APP_VERSION || '').trim() || '4.3.0';
 if (!process.env.CLIPVAULT_APP_VERSION) {
   try {
     const pkgPath = path.join(APP_ROOT, 'package.json');
@@ -1037,23 +1037,26 @@ const server = http.createServer(async (req, res) => {
       const agentOperationsPath = resolveDocPath('docs/AGENT_OPERATIONS.md', '../docs/AGENT_OPERATIONS.md');
       const editorialSpecPath = resolveDocPath('docs/CARD_EDITORIAL_SPEC.md', '../docs/CARD_EDITORIAL_SPEC.md');
       const adapterSpecPath = path.resolve(__dirname, '../adapters/ADAPTER_SPEC.md');
+      const personalAssetsDir = path.join(DATA_DIR, 'clippro', 'personal_assets');
       return sendJson(res, 200, {
         config_path: CONFIG_MIRROR_PATH,
         inbox_dir: INBOX_DIR,
         media_dir: MEDIA_DIR,
         distillery_dir: DISTILLERY_DIR,
+        personal_assets_dir: personalAssetsDir,
         catalog_index_path: store.catalogIndexPath,
         style_memory_path: store.styleMemoryMirrorPath,
         pipeline_cli: pipelinePath,
         search_cli: path.join(__dirname, 'search-cli.mjs'),
         mcp_server: mcpPath,
+        mcp_tool_count: 34,
         agent_bootstrap_path: agentBootstrapPath,
         agent_operations_path: agentOperationsPath,
         editorial_spec_path: editorialSpecPath,
         adapter_spec_path: adapterSpecPath,
         cli_command: `node "${pipelinePath}" plan && node "${pipelinePath}" prepare --batch-size 3 && node "${pipelinePath}" next-batch && node "${pipelinePath}" commit "<batch_summaries.json>" --batch 1`,
         api_endpoint: `http://${HOST}:${PORT}/api/import`,
-        agent_prompt: `你是主人 ClipVault ${APP_VERSION} 多平台短视频知识库、「复利视频工作站」与「AI 剪辑工作流」的全权专属管家（日常多平台穿透、保证新视频全部可播、时长校验与失败自动补录、历史缺失热评补齐、关键帧按需定点重抽、深度精读卡片升级、重点博主追更、复利工作站对标拆解、整库备份提醒、配置与存储上限调整、以及对接下游 AI 剪辑工具出片全部由你负责；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等技术词；主人不会装环境或拿不准怎么用时，由你全权代劳并提醒主人随时直接问你）。\n\n支持豆包 / 腾讯 WorkBuddy / Codex / Claude / DeepSeek / Antigravity 等任意 Agent，原生专精支持 6 大平台：抖音（douyin）、微信视频号（channels，本地零风控 MP4 直投）、哔哩哔哩（bilibili，官方/AI 字幕秒转 L4 + 1080P）、小红书（xiaohongshu，图文幻灯片+无水印视频双模）、快手（kuaishou，GraphQL 收藏/热评/无水印原片）、YouTube（youtube，官方/自动中英字幕秒转 + 原生章节 + 稍后观看/点赞）。\n\n【主人个性化认知画像（每次精读与解答必对齐）】\n${profileSummary}\n\n【v3.6 核心亮点与双域强隔离铁律】\n1. 抓取范围支持按平台独立配置并随时关闭/打开（platform_scopes，例如 {"douyin":["favorite"],"bilibili":[]}；传空数组 [] 表示暂停该平台抓取）。\n2. 深度精读引擎：为 L3/L4 视频补充结构化 deep_insights（core_mechanism 底层原理 / mental_models 心智模型 / counterpoints 反方边界 / concepts 白话词典 / action_scenarios 落地场景 / breadth_links 跨界延展 / follow_up_questions 追问清单 / personalized_angle 个性化视角）。\n3. 「复利视频工作站」对标数据严格隔离在 workspace_scope=benchmark，绝对禁止混入主知识库或重点关注博主专区！\n4. 「个人知识沉淀池」（${DISTILLERY_DIR}）仅允许只读查阅（clipvault_distillery_search），严禁擅自修改或删除！\n\n请严格按「分批强制注入 + 硬门禁质检」流水线干活（详细规范见 ${agentBootstrapPath} 与 ${agentOperationsPath}）：\n1. 先自检：node "${doctorPath}" --json。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，各平台独立范围：${scopeLabel}；**拿不准就多问主人**：检查 agent_questions_for_user 并合并发给主人确认）。\n3. 准备素材并切分为小批次：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（内置 7 信号纵横比自适应关键帧 + ffprobe 时长校验 + H.264 精压缓存 + 存储守护）。\n4. 逐批领活并提交：node "${pipelinePath}" next-batch → 按内联红线与主人画像产出 summaries（含 deep_insights）→ node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>（必要时先调 extract-frames 定点重抽关键帧）。\n5. 对标拆解队列：node "${pipelinePath}" compound-list / compound-commit。\n6. 汇报：用简短大白话汇报成功条数、各平台分布、可播条数与总占用空间。`,
+        agent_prompt: `你是主人 ClipVault（短视频知识库）+ ClipPro（创作弹药仓库与视频复刻工作台）双端一体化专属全权管家（连上 ClipVault 即同步打通 ClipPro 全部 29 个 MCP 工具与共享数据库；对主人永远用自然大白话，严禁吐出 JSON/SQLite/CLI/sec_uid 等底层技术词；主人不懂装环境或拿不准时，全权代劳并随时主动询问确认）。\n\n【重要 · 双端联动与静默待命守则】\n- 首次接手请优先调一次 MCP 工具 clip_ecosystem_manifest（或通读 ${agentBootstrapPath}），彻底掌握 ClipVault + ClipPro 的全部目录、编号体系（#V视频 / #B视频蓝图 / #FX01-#FX10私有动效源码 / #M音乐档案）和 29 个工具。\n- 如果主人当前只用 ClipVault（没打开/没用 ClipPro），请把 ClipPro 相关能力先静默放着待命，不要刷屏推销；一旦主人让你拆解对标博主、复刻视频、穿透热门音乐或调取动效源码，你已经知道一切，立刻直接干活！\n\n【主人个性化认知画像（每次精读与创作必对齐）】\n${profileSummary}\n\n【一、ClipVault 知识库日常职责（6 大原生平台：抖音/视频号/B站/小红书/快手/YouTube）】\n1. 先自检：node "${doctorPath}" --json。\n2. 生成计划：node "${pipelinePath}" plan（当前配置：平台 ${platLabel}，各平台独立范围：${scopeLabel}；有拿不准项先看 agent_questions_for_user 合并问主人）。\n3. 准备素材：node "${pipelinePath}" prepare --ids <video_key列表> --batch-size 3（自动抽关键帧、校验时长、H.264 精压、并默认同步提取完整原音频 + BPM + 爆火高潮秒段）。\n4. 逐批精读提交：node "${pipelinePath}" next-batch → 产出带 deep_insights 的高质量卡片 → node "${pipelinePath}" commit "<batch_summaries.json>" --batch <批号>。\n5. 严格红线：「个人知识沉淀池」（${DISTILLERY_DIR}）仅只读查阅（clipvault_distillery_search），严禁改写或删除；对标数据严格隔离在 workspace_scope=benchmark，绝不混入主库。\n\n【二、ClipPro 创作仓库与视频复刻职责（用到时自动唤醒）】\n1. 穿透视频同步穿透音乐：发现优质 BGM 或主人急穿透音频时，核验真实曲名、作者、发布时间、火爆期、爆火高潮秒段（viral_start_sec~viral_end_sec）、做视频推荐指数（1-100 与理由）并筛「精选可用 keep / 用不上 discard」，调用 clippro_commit_music 入试听台。\n2. 深度拆解与视频模板：按黄金前3秒钩子、五幕情绪节奏、切镜密度的六维规范拆解对标视频（clipvault_compound_commit），自动沉淀可复用视频蓝图（clippro_commit_blueprint），并可导出 cleanly named 视频复刻包（clippro_export_remake_pack）。\n3. 高阶私有动效复刻：主人私有原版动效源码位于 ${personalAssetsDir}\\fx\\（不开源，仅私有复用）。提到 #FX01–#FX10 时，必须调用 clippro_get_fx_spec 读取真实 .tsx/.html 源码或 React Bits 官方组件，严禁凭空编造简陋替代品！`,
       });
     }
 
@@ -1369,6 +1372,8 @@ const server = http.createServer(async (req, res) => {
 function shutdown() {
   clearInterval(inboxTimer);
   clearInterval(sseHeartbeatTimer);
+  clearInterval(musicRadarTimer);
+  clearInterval(trendsRadarTimer);
   if (inboxWatchTimer) clearTimeout(inboxWatchTimer);
   try { watcher?.close(); } catch {}
   for (const res of sseClients) { try { res.end(); } catch {} }
@@ -1376,10 +1381,64 @@ function shutdown() {
   setTimeout(() => process.exit(0), 1500).unref?.();
 }
 
+let musicRadarRunning = false;
+async function maybeRunDailyMusicRadar() {
+  if (musicRadarRunning) return;
+  try {
+    const radar = store.getClipProPrefs()?.music_radar || {};
+    if (!radar.auto_sync_daily) return;
+    const lastMs = radar.last_sync_at ? Date.parse(radar.last_sync_at) : 0;
+    if (lastMs && Date.now() - lastMs < 20 * 3600 * 1000) return;
+    musicRadarRunning = true;
+    await fetch(`http://${HOST}:${PORT}/api/clippro/music/sync-charts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scene: 'all',
+        top_n: 28,
+        auto_download: 8,
+      }),
+    });
+  } catch {
+    // Non-fatal background refresh
+  } finally {
+    musicRadarRunning = false;
+  }
+}
+const musicRadarTimer = setInterval(() => { void maybeRunDailyMusicRadar(); }, 60 * 60 * 1000);
+musicRadarTimer.unref?.();
+
+let trendsRadarRunning = false;
+async function maybeRunScheduledTrendsRadar() {
+  if (trendsRadarRunning) return;
+  try {
+    const radar = store.getClipProPrefs()?.trends_radar || {};
+    const enabled = radar.auto_sync_enabled !== undefined ? Boolean(radar.auto_sync_enabled) : true;
+    if (!enabled) return;
+    const intervalDays = Math.max(1, Math.min(30, Number(radar.interval_days || 7) || 7));
+    const lastMs = radar.last_sync_at ? Date.parse(radar.last_sync_at) : 0;
+    if (lastMs && Date.now() - lastMs < intervalDays * 86400 * 1000) return;
+    trendsRadarRunning = true;
+    await fetch(`http://${HOST}:${PORT}/api/clippro/trends/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit_per_board: 16 }),
+    });
+  } catch {
+    // Non-fatal background refresh
+  } finally {
+    trendsRadarRunning = false;
+  }
+}
+const trendsRadarTimer = setInterval(() => { void maybeRunScheduledTrendsRadar(); }, 60 * 60 * 1000);
+trendsRadarTimer.unref?.();
+
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 server.listen(PORT, HOST, () => {
   console.log(`[ClipVault] API listening on http://${HOST}:${PORT}`);
   scanInbox();
+  setTimeout(() => { void maybeRunDailyMusicRadar(); }, 18_000).unref?.();
+  setTimeout(() => { void maybeRunScheduledTrendsRadar(); }, 35_000).unref?.();
 });

@@ -58,37 +58,56 @@ public static class DesktopBridgeScript
           }
 
           async function captureRectToBgra(rect) {
-            const shot = await invoke('captureRect', rect || {});
-            if (!shot || !shot.dataBase64 || !shot.width || !shot.height) return null;
+            const r = rect || {};
+            if (!r.width || !r.height || r.width < 24 || r.height < 24) return null;
+            const shot = await invoke('captureRect', {
+              left: Math.max(0, Number(r.left || 0)),
+              top: Math.max(0, Number(r.top || 0)),
+              width: Number(r.width || 0),
+              height: Number(r.height || 0),
+            });
+            if (!shot || !shot.dataBase64) return null;
             const mime = shot.mime || 'image/jpeg';
             const resp = await fetch('data:' + mime + ';base64,' + shot.dataBase64);
             const blob = await resp.blob();
             const bitmap = await createImageBitmap(blob);
-            const w = bitmap.width;
-            const h = bitmap.height;
-            const canvas = typeof OffscreenCanvas !== 'undefined'
-              ? new OffscreenCanvas(w, h)
-              : Object.assign(document.createElement('canvas'), { width: w, height: h });
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
+            try {
+              const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+              const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+              let sx = 0, sy = 0, sw = bitmap.width, sh = bitmap.height;
+              if (shot.fullFrame) {
+                const scaleX = bitmap.width / vw;
+                const scaleY = bitmap.height / vh;
+                sx = Math.max(0, Math.min(bitmap.width - 1, Math.round(Number(r.left || 0) * scaleX)));
+                sy = Math.max(0, Math.min(bitmap.height - 1, Math.round(Number(r.top || 0) * scaleY)));
+                sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(Number(r.width) * scaleX)));
+                sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(Number(r.height) * scaleY)));
+              }
+              const downScale = Math.min(1, 768 / Math.max(1, sw));
+              const w = Math.max(1, Math.round(sw * downScale));
+              const h = Math.max(1, Math.round(sh * downScale));
+              const canvas = typeof OffscreenCanvas !== 'undefined'
+                ? new OffscreenCanvas(w, h)
+                : Object.assign(document.createElement('canvas'), { width: w, height: h });
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return null;
+              ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, w, h);
+              const imgData = ctx.getImageData(0, 0, w, h);
+              const data = imgData.data;
+              // CinemaParticleField expects BGRA byte order (sets swapRB = true when uploading rawBitmap)
+              for (let i = 0; i < data.length; i += 4) {
+                const red = data[i];
+                data[i] = data[i + 2];
+                data[i + 2] = red;
+              }
+              return {
+                width: w,
+                height: h,
+                bgra: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+              };
+            } finally {
               bitmap.close?.();
-              return null;
             }
-            ctx.drawImage(bitmap, 0, 0, w, h);
-            bitmap.close?.();
-            const imgData = ctx.getImageData(0, 0, w, h);
-            const data = imgData.data;
-            // CinemaParticleField expects BGRA byte order (sets swapRB = true when uploading rawBitmap)
-            for (let i = 0; i < data.length; i += 4) {
-              const r = data[i];
-              data[i] = data[i + 2];
-              data[i + 2] = r;
-            }
-            return {
-              width: w,
-              height: h,
-              bgra: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-            };
           }
 
           window.clipvaultDesktop = {

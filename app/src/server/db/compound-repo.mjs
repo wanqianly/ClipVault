@@ -27,24 +27,30 @@ export function createCompoundRepo({
     const targetRole = String(role || 'follow').trim().toLowerCase();
     const creators =
       targetRole === 'all'
-        ? db.prepare('SELECT * FROM followed_creators ORDER BY id DESC').all()
+        ? db.prepare('SELECT * FROM followed_creators ORDER BY pinned DESC, id DESC').all()
         : targetRole === 'benchmark'
-          ? db.prepare("SELECT * FROM followed_creators WHERE role = 'benchmark' ORDER BY id DESC").all()
-          : db.prepare("SELECT * FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow' ORDER BY id DESC").all();
+          ? db.prepare("SELECT * FROM followed_creators WHERE role = 'benchmark' ORDER BY pinned DESC, id DESC").all()
+          : db.prepare("SELECT * FROM followed_creators WHERE COALESCE(role, 'follow') = 'follow' ORDER BY pinned DESC, id DESC").all();
     const allVideos = db.prepare(selectJoinedBase).all().map(hydrateRow).filter((v) => v.status !== 'trash' && !v.is_demo);
     return creators.map((c) => {
       const cRole = c.role === 'benchmark' ? 'benchmark' : 'follow';
       const scopedVideos = allVideos.filter((v) =>
-        cRole === 'benchmark' ? v.workspace_scope === 'benchmark' : v.workspace_scope !== 'benchmark'
+        cRole === 'benchmark'
+          ? (v.workspace_scope === 'benchmark' || v.pro_linked)
+          : v.workspace_scope !== 'benchmark'
       );
       const matched = scopedVideos.filter((v) => creatorMatchesVideo(c, v));
       matched.sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
       return {
         ...c,
         role: cRole,
+        pinned: Boolean(c.pinned),
         niche: c.niche || '',
         benchmark_schedule: c.benchmark_schedule === 'now' ? 'now' : 'next',
         benchmark_note: c.benchmark_note || '',
+        persona_summary: c.persona_summary || '',
+        hook_formula: c.hook_formula || '',
+        pacing_profile: c.pacing_profile || '',
         history_days: Number(c.history_days || 365),
         initial_completed: Boolean(c.initial_completed),
         video_count: matched.length,
@@ -55,6 +61,120 @@ export function createCompoundRepo({
         avatar_url: c.avatar_url || matched.find((m) => m.author_avatar)?.author_avatar || '',
       };
     });
+  }
+
+  function updateFollowedCreator(id, patch = {}) {
+    const existing = db.prepare('SELECT * FROM followed_creators WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : Number(existing.pinned || 0);
+    const niche = patch.niche !== undefined ? String(patch.niche || '').trim().slice(0, 64) : (existing.niche || '');
+    const benchmarkNote = patch.benchmark_note !== undefined ? String(patch.benchmark_note || '').trim().slice(0, 600) : (existing.benchmark_note || '');
+    const personaSummary = patch.persona_summary !== undefined ? String(patch.persona_summary || '').trim().slice(0, 600) : (existing.persona_summary || '');
+    const hookFormula = patch.hook_formula !== undefined ? String(patch.hook_formula || '').trim().slice(0, 600) : (existing.hook_formula || '');
+    const pacingProfile = patch.pacing_profile !== undefined ? String(patch.pacing_profile || '').trim().slice(0, 400) : (existing.pacing_profile || '');
+    const schedule = patch.benchmark_schedule !== undefined ? (patch.benchmark_schedule === 'now' ? 'now' : 'next') : (existing.benchmark_schedule || 'next');
+    db.prepare(`
+      UPDATE followed_creators
+      SET pinned = ?, niche = ?, benchmark_note = ?, persona_summary = ?, hook_formula = ?, pacing_profile = ?, benchmark_schedule = ?, updated_at = ?
+      WHERE id = ?
+    `).run(pinned, niche, benchmarkNote, personaSummary, hookFormula, pacingProfile, schedule, now, existing.id);
+    return listFollowedCreators('all').find((c) => c.id === existing.id) || null;
+  }
+
+  function getBenchmarkCreatorsDeepDive() {
+    const benchCreators = listFollowedCreators('benchmark');
+    const followCreators = listFollowedCreators('follow');
+    const allVideos = db
+      .prepare(selectJoinedCompact)
+      .all()
+      .map(hydrateRow)
+      .filter((v) => v.status !== 'trash' && !v.is_demo);
+
+    const parseDur = (raw) => {
+      const s = String(raw || '').trim();
+      if (!s) return 0;
+      if (/^\d+(\.\d+)?$/.test(s)) return Number(s);
+      const parts = s.split(':').map(Number);
+      if (parts.some((n) => !Number.isFinite(n))) return 0;
+      if (parts.length === 2) return parts[0] * 60 + parts[1];
+      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      return 0;
+    };
+
+    const assignedVideoIds = new Set();
+    const deepCreators = benchCreators.map((c) => {
+      const matched = allVideos
+        .filter((v) => creatorMatchesVideo(c, v))
+        .sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
+      for (const m of matched) assignedVideoIds.add(m.id);
+
+      const hookCounts = {};
+      const topHooks = [];
+      const tagCounts = {};
+      let diggSum = 0;
+      let durSum = 0;
+      let durCnt = 0;
+      let musicCount = 0;
+      let topVideo = null;
+
+      for (const v of matched) {
+        diggSum += Number(v.digg_count || 0);
+        if (!topVideo || Number(v.digg_count || 0) > Number(topVideo.digg_count || 0)) topVideo = v;
+        const sec = parseDur(v.duration) || Number(v.music_meta?.duration_sec || 0);
+        if (sec > 0) { durSum += sec; durCnt += 1; }
+        if (v.music_meta?.local_audio_path || v.music_meta?.bpm) musicCount += 1;
+        for (const t of (v.tags || [])) tagCounts[t] = (tagCounts[t] || 0) + 1;
+        const ht = v.deconstruct?.hook_type || '';
+        const hl = v.deconstruct?.hook_line || v.tldr || '';
+        if (ht) hookCounts[ht] = (hookCounts[ht] || 0) + 1;
+        if (hl && topHooks.length < 6) {
+          topHooks.push({
+            video_id: v.id,
+            title: v.title,
+            hook_type: ht || '核心钩子',
+            hook_line: hl,
+            digg_count: v.digg_count,
+          });
+        }
+      }
+
+      const topTags = Object.entries(tagCounts)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8)
+        .map(([name, count]) => ({ name, count }));
+
+      return {
+        ...c,
+        videos: matched.slice(0, 60),
+        metrics: {
+          video_count: matched.length,
+          deconstructed_count: matched.filter((v) => v.deconstruct_status === 'done').length,
+          cached_count: matched.filter((v) => Boolean(v.local_video_path)).length,
+          music_count: musicCount,
+          avg_digg: matched.length ? Math.round(diggSum / matched.length) : 0,
+          avg_duration_sec: durCnt ? Math.round(durSum / durCnt) : 0,
+          top_video_title: topVideo?.title || '',
+          top_video_digg: topVideo?.digg_count || 0,
+        },
+        hook_distribution: Object.entries(hookCounts)
+          .sort((a, b) => b[1] - a[1])
+          .map(([type, count]) => ({ type, count })),
+        top_hooks: topHooks,
+        top_tags: topTags,
+      };
+    });
+
+    const proVideos = allVideos
+      .filter((v) => v.workspace_scope === 'benchmark' || v.pro_linked)
+      .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '') || b.id - a.id);
+
+    return {
+      creators: deepCreators,
+      follow_creators: followCreators,
+      pro_videos: proVideos.slice(0, 80),
+      standalone_pro_videos: proVideos.filter((v) => !assignedVideoIds.has(v.id)).slice(0, 40),
+    };
   }
 
   function reconcileCreatorZoneFlags() {
@@ -447,26 +567,64 @@ export function createCompoundRepo({
     return db.prepare('DELETE FROM compound_tasks WHERE id = ?').run(Number(id)).changes > 0;
   }
 
+  function normalizePersonaFields(raw = {}) {
+    const tags = Array.isArray(raw.persona_tags)
+      ? raw.persona_tags.map((t) => String(t || '').trim().slice(0, 24)).filter(Boolean).slice(0, 12)
+      : String(raw.persona_tags || '')
+          .split(/[,，、\s]+/)
+          .map((t) => t.trim().slice(0, 24))
+          .filter(Boolean)
+          .slice(0, 12);
+    return {
+      account_name: String(raw.account_name || '').trim().slice(0, 60),
+      niche: String(raw.niche || '').trim().slice(0, 80),
+      content_goal: String(raw.content_goal || '').trim().slice(0, 140),
+      audience: String(raw.audience || '').trim().slice(0, 160),
+      tone: String(raw.tone || '').trim().slice(0, 140),
+      opening_hook_style: String(raw.opening_hook_style || '').trim().slice(0, 180),
+      signature_cta: String(raw.signature_cta || '').trim().slice(0, 180),
+      visual_style: String(raw.visual_style || '').trim().slice(0, 200),
+      content_boundaries: String(raw.content_boundaries || '').trim().slice(0, 220),
+      moat_cases: String(raw.moat_cases || '').trim().slice(0, 320),
+      custom_rules: String(raw.custom_rules || '').trim().slice(0, 500),
+      persona_tags: tags,
+    };
+  }
+
   function getCreatorPersona() {
     const saved = getSetting('creator_persona', {}) || {};
+    const base = normalizePersonaFields(saved);
+    const presets = Array.isArray(saved.presets)
+      ? saved.presets
+          .slice(0, 6)
+          .map((p, i) => ({
+            id: String(p?.id || `preset_${i + 1}`).slice(0, 32),
+            label: String(p?.label || p?.account_name || `方案 ${i + 1}`).slice(0, 30),
+            ...normalizePersonaFields(p || {}),
+          }))
+      : [];
     return {
-      account_name: String(saved.account_name || ''),
-      niche: String(saved.niche || ''),
-      audience: String(saved.audience || ''),
-      tone: String(saved.tone || ''),
-      signature_cta: String(saved.signature_cta || ''),
-      custom_rules: String(saved.custom_rules || ''),
+      ...base,
+      active_preset_id: String(saved.active_preset_id || presets[0]?.id || 'main').slice(0, 32),
+      presets,
     };
   }
 
   function saveCreatorPersona(input = {}) {
+    const base = normalizePersonaFields(input);
+    const presets = Array.isArray(input.presets)
+      ? input.presets
+          .slice(0, 6)
+          .map((p, i) => ({
+            id: String(p?.id || `preset_${i + 1}`).slice(0, 32),
+            label: String(p?.label || p?.account_name || `方案 ${i + 1}`).slice(0, 30),
+            ...normalizePersonaFields(p || {}),
+          }))
+      : [];
     const clean = {
-      account_name: String(input.account_name || '').trim().slice(0, 60),
-      niche: String(input.niche || '').trim().slice(0, 80),
-      audience: String(input.audience || '').trim().slice(0, 120),
-      tone: String(input.tone || '').trim().slice(0, 120),
-      signature_cta: String(input.signature_cta || '').trim().slice(0, 160),
-      custom_rules: String(input.custom_rules || '').trim().slice(0, 500),
+      ...base,
+      active_preset_id: String(input.active_preset_id || presets[0]?.id || 'main').slice(0, 32),
+      presets,
     };
     return setSetting('creator_persona', clean);
   }
@@ -569,6 +727,8 @@ export function createCompoundRepo({
 
   return {
     listFollowedCreators,
+    updateFollowedCreator,
+    getBenchmarkCreatorsDeepDive,
     upsertFollowedCreator,
     reconcileCreatorZoneFlags,
     removeFollowedCreator,

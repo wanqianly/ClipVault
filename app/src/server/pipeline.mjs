@@ -1455,7 +1455,7 @@ async function cmdPrepare(args) {
     if (!cacheVideoEnabled && deleteSource) pyArgs.push('--delete-source');
     const hasOfficialSubtitle = Boolean(dlMeta.subtitle_transcript && dlMeta.subtitle_transcript.length >= 25);
     if (skipWhisper || hasOfficialSubtitle) pyArgs.push('--skip-whisper');
-    const shouldExtractMusic = cfg.penetration?.extract_music !== false && mediaKind === 'video' && fs.existsSync(tmpMp4);
+    const shouldExtractMusic = config.penetration?.extract_music !== false && mediaKind === 'video' && fs.existsSync(tmpMp4);
     if (shouldExtractMusic) pyArgs.push('--with-music');
 
     const perVideoTimeoutMs = Math.max(60, Number(args.timeout) || 900) * 1000;

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720" />
+  <title>Clip 招牌 · 中轴光裂双门开合转场</title>
+  <script type="application/json" id="popost-params">
+  {
+    "about": "ClipPro 标志性中轴光学裂隙双门退场转场：中央垂直高能光裂缝瞬间劈开画面，左右双门携色散光晕优雅退场，揭示深邃暗房新场景",
+    "class": "transition",
+    "seconds": 3.4,
+    "tags": ["clip-signature", "transition", "rift", "split-door", "cinema"],
+    "params": ["label", "beamColor"]
+  }
+  </script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 1280px; height: 720px; overflow: hidden; background: #050812; font-family: "Segoe UI", "PingFang SC", system-ui, sans-serif; }
+    body.overlay-mode { background: transparent !important; }
+    .stage { position: relative; width: 1280px; height: 720px; overflow: hidden; }
+    .under {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 14px;
+      background: radial-gradient(circle at 50% 48%, #101B36 0%, #060A16 64%, #03050C 100%);
+      color: #F8FAFC;
+    }
+    body.overlay-mode .under { display: none; }
+    .under-badge {
+      padding: 6px 16px; border-radius: 999px; font-size: 13px; font-weight: 700;
+      letter-spacing: 0.14em; color: #7DD3FC;
+      border: 1px solid rgba(56,189,248,0.45); background: rgba(56,189,248,0.12);
+    }
+    .under-title { font-size: 46px; font-weight: 800; letter-spacing: -0.02em; }
+    .under-sub { font-size: 17px; color: #94A3B8; }
+    .door {
+      position: absolute; top: 0; width: 642px; height: 720px;
+      background: linear-gradient(155deg, #EEF4FF 0%, #DCE8FA 48%, #CEDEF6 100%);
+      overflow: hidden; will-change: transform, opacity;
+    }
+    .door-left { left: 0; border-right: 2px solid rgba(56,189,248,0.9); box-shadow: 18px 0 60px rgba(56,189,248,0.35); }
+    .door-right { right: 0; border-left: 2px solid rgba(167,139,250,0.9); box-shadow: -18px 0 60px rgba(167,139,250,0.35); }
+    .door-grid {
+      position: absolute; inset: 0; opacity: 0.32;
+      background-image: linear-gradient(rgba(15,23,42,0.1) 1px, transparent 1px), linear-gradient(90deg, rgba(15,23,42,0.1) 1px, transparent 1px);
+      background-size: 48px 48px;
+    }
+    .door-mock {
+      position: absolute; top: 120px; width: 460px; height: 480px; border-radius: 24px;
+      background: rgba(255,255,255,0.62); border: 1px solid rgba(255,255,255,0.9);
+      box-shadow: 0 24px 48px rgba(15,23,42,0.12);
+    }
+    .door-left .door-mock { right: 54px; }
+    .door-right .door-mock { left: 54px; }
+    .rift-beam {
+      position: absolute; left: 50%; top: 50%; width: 6px; height: 720px;
+      transform: translate(-50%, -50%);
+      background: linear-gradient(180deg, transparent 0%, #7DD3FC 18%, #FFFFFF 50%, #C4B5FD 82%, transparent 100%);
+      box-shadow: 0 0 24px #38BDF8, 0 0 68px #818CF8, 0 0 110px rgba(56,189,248,0.8);
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="under" id="under">
+      <div class="under-badge">DIRECTOR DECK · DARKROOM</div>
+      <div class="under-title">进入暗房导演舱</div>
+      <div class="under-sub">中轴光裂双门转场 · AI 实时多轨可视化剪辑</div>
+    </div>
+    <div class="door door-left" id="dl"><div class="door-grid"></div><div class="door-mock"></div></div>
+    <div class="door door-right" id="dr"><div class="door-grid"></div><div class="door-mock"></div></div>
+    <div class="rift-beam" id="beam"></div>
+  </div>
+  <script>
+  (function () {
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('overlay') === '1') document.body.classList.add('overlay-mode');
+    const dl = document.getElementById('dl');
+    const dr = document.getElementById('dr');
+    const beam = document.getElementById('beam');
+    const under = document.getElementById('under');
+
+    function easeOutExpo(x) { return x >= 1 ? 1 : 1 - Math.pow(2, -10 * x); }
+    function renderFrame(sec) {
+      const cycle = 3.4;
+      const t = ((Number(sec) || 0) % cycle) / cycle;
+      // 0..0.18 rift ignites vertically; 0.18..0.52 doors slide apart; 0.52..0.76 hold open; 0.76..1.0 close back
+      let beamH = 0, beamOp = 0, split = 0;
+      if (t < 0.18) {
+        const p = t / 0.18;
+        beamH = easeOutExpo(p);
+        beamOp = Math.min(1, p * 1.6);
+        split = 0;
+      } else if (t < 0.52) {
+        const p = (t - 0.18) / 0.34;
+        split = easeOutExpo(p);
+        beamH = 1;
+        beamOp = Math.max(0, 1 - p * 1.45);
+      } else if (t < 0.76) {
+        split = 1; beamH = 0; beamOp = 0;
+      } else {
+        const p = (t - 0.76) / 0.24;
+        split = 1 - easeOutExpo(p);
+        beamH = p > 0.65 ? (p - 0.65) / 0.35 : 0;
+        beamOp = beamH * 0.7;
+      }
+      const dx = split * 680;
+      dl.style.transform = `translate3d(${-dx}px, 0, 0)`;
+      dr.style.transform = `translate3d(${dx}px, 0, 0)`;
+      beam.style.transform = `translate(-50%, -50%) scaleY(${beamH.toFixed(3)}) scaleX(${(1 + split * 4.5).toFixed(2)})`;
+      beam.style.opacity = beamOp.toFixed(3);
+      if (under) {
+        under.style.transform = `scale(${(0.92 + split * 0.08).toFixed(4)})`;
+        under.style.opacity = (0.3 + split * 0.7).toFixed(3);
+      }
+    }
+    window.__popostScene = { render: renderFrame };
+    renderFrame(1.1);
+  })();
+  </script>
+</body>
+</html>

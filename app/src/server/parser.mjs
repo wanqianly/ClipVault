@@ -71,6 +71,8 @@ export function normalizeMusicMeta(raw) {
   const energyProfile = Array.isArray(obj.energy_profile)
     ? obj.energy_profile.map((x) => Math.max(0, Math.min(100, Math.round(Number(x) || 0)))).slice(0, 64)
     : [];
+  const viralStartSec = Math.max(0, Number(obj.viral_start_sec || 0) || 0);
+  const viralEndSec = Math.max(0, Number(obj.viral_end_sec || 0) || 0);
   const detectedVia = String(obj.detected_via || '').trim().slice(0, 48);
   const extractedAt = String(obj.extracted_at || '').trim().slice(0, 40);
 
@@ -98,6 +100,8 @@ export function normalizeMusicMeta(raw) {
     beat_markers_sec: beatMarkers,
     highlight_beats_sec: highlightBeats,
     energy_profile: energyProfile,
+    viral_start_sec: Number(viralStartSec.toFixed(1)),
+    viral_end_sec: Number(viralEndSec.toFixed(1)),
     detected_via: detectedVia,
     extracted_at: extractedAt,
     compliance_note: MUSIC_COMPLIANCE_NOTE,
@@ -135,6 +139,8 @@ export function mergeMusicMeta(existingRaw, incomingRaw) {
     beat_markers_sec: inc.beat_markers_sec.length > 0 ? inc.beat_markers_sec : ex.beat_markers_sec,
     highlight_beats_sec: inc.highlight_beats_sec.length > 0 ? inc.highlight_beats_sec : ex.highlight_beats_sec,
     energy_profile: inc.energy_profile.length > 0 ? inc.energy_profile : ex.energy_profile,
+    viral_start_sec: inc.viral_end_sec > inc.viral_start_sec ? inc.viral_start_sec : ex.viral_start_sec,
+    viral_end_sec: inc.viral_end_sec > inc.viral_start_sec ? inc.viral_end_sec : ex.viral_end_sec,
     detected_via: preferPlatformVia(ex.detected_via, inc.detected_via),
     extracted_at: inc.extracted_at || ex.extracted_at,
   });

@@ -15,6 +15,8 @@ import { resolvePythonBin, resolveRuntimePaths } from '../server/paths.mjs';
 import { computeStorageStatus, enforceStorageGuard } from '../server/video-cache.mjs';
 import { buildBaselineDeconstruct, buildRemixAssetPack } from '../server/compound-engine.mjs';
 import { computeVideoKey, detectPlatform, getBeijingDateString, mergeMusicMeta } from '../server/parser.mjs';
+import { getMotionSpecByCode, loadCuratedMotionCatalog } from '../server/clippro/clippro-motion-catalog.mjs';
+import { loadAduDynamicPacks } from '../server/clippro/clippro-template-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,9 +29,9 @@ const BATCH_MANIFEST_PATH = path.join(RUNTIME.workDir, 'batches', 'manifest.json
 const APP_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '3.6.2');
+    return String(pkg.version || '4.3.0');
   } catch {
-    return '3.6.2';
+    return '4.3.0';
   }
 })();
 
@@ -89,6 +91,11 @@ function buildAgentReminder(store) {
 }
 
 const TOOLS = [
+  {
+    name: 'clip_ecosystem_manifest',
+    description: '【首次连接必调 · 全知地图】一次性获取 ClipVault（知识库）+ ClipPro（创作弹药库与视频复刻工作台）双端完整地图：全部路径、29 个工具分工、私有个人资产目录（fx/music/remake_packs）、#V/#B/#FX/#M 编号规则、以及「若主人当前没用 ClipPro 则 Pro 能力先静默待命」守则。',
+    inputSchema: { type: 'object', properties: {} },
+  },
   {
     name: 'clipvault_search',
     description: '按关键词、领域或穿透等级搜索本地 ClipVault 视频知识库（按标题/工具/结论/正文相关度自动排序，附带命中缘由与正文摘录）。',
@@ -380,6 +387,234 @@ const TOOLS = [
         aspect_ratio: { type: 'string', description: '目标画幅，默认 9:16' },
       },
       required: ['id'],
+    },
+  },
+  {
+    name: 'clippro_list_fx',
+    description: '【ClipPro 导演级高阶动效库】列出全部 10 大旗舰交互动效（#FX01~#FX10 WebGL2 粒子场/棱镜极光/React Bits GLSL/Astra 粒子球/3D 叠牌）与筛选后的高阶 Three.js/GSAP 导演动效清单（#FX11+）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        category: { type: 'string', description: '可选分类筛选：Clip 招牌 / Shader 光影 / 3D 空间 / 粒子与节拍 / 交互微动效 / 文字动效 / 电影运镜 / AI 与 UI 叙事 / 数据叙事 / 电影转场 / 光影氛围' },
+        query: { type: 'string', description: '可选关键词或编号搜索（如 #FX01 / 粒子 / 3D）' },
+        limit: { type: 'number', description: '返回条数上限（默认 30）' },
+      },
+    },
+  },
+  {
+    name: 'clippro_get_fx_spec',
+    description: '【ClipPro 编号直出完整动效代码与参数】只要用户提到一个动效编号（如 #FX01 / #FX03 / #FX12），立即调用本工具获取该动效的精准来源、React Bits MCP/shadcn 安装命令、默认参数 JSON 与本机可运行源码片段，彻底杜绝 AI 瞎写或降配复刻。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: '动效编号或 ID（如 #FX01 / FX03 / #FX12 / clip-webgl-particles）' },
+      },
+      required: ['code'],
+    },
+  },
+  {
+    name: 'clippro_list_video_templates',
+    description: '【ClipPro 真实视频模板库】列出已从真实爆款视频逆向提取的视频节奏蓝图（含五段结构、切镜密度、推荐 #FX 动效与可替换槽位 slots）以及本机 13 套阿杜动态视频模板包。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_adu_packs: { type: 'boolean', description: '是否同时列出本机 13 套阿杜动态视频包（默认 true）' },
+      },
+    },
+  },
+  {
+    name: 'clippro_commit_music',
+    description: '【ClipPro 音乐试听台入库/更新】供同一个 Agent 在穿透视频或响应「急穿透音乐」时写入真实曲名、音乐作者、完整原音频本地路径、发布时间、火爆时间、爆火高潮秒段（viral_start_sec 到 viral_end_sec）、做视频推荐指数（1-100）与筛选状态（keep 精选可用 / inbox 待听 / discard 用不上）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: '可选：更新已有音乐资产 ID' },
+        source_video_id: { type: 'integer', description: '可选：关联 ClipVault 视频 ID' },
+        title: { type: 'string', description: '真实音乐曲名（必填）' },
+        author: { type: 'string', description: '歌手 / 作曲作者' },
+        platform: { type: 'string', description: '来源平台：douyin / bilibili / xiaohongshu / youtube 等' },
+        audio_path: { type: 'string', description: '完整原音频本地绝对路径或 /api/media/... 路径' },
+        published_at: { type: 'string', description: '曲目发布时间（如 2026-10-18）' },
+        viral_period: { type: 'string', description: '火爆时间 / 趋势期（如 2026-12 爆发上升期）' },
+        viral_start_sec: { type: 'number', description: '爆火/高潮黄金区间起始秒数（如 14.5）' },
+        viral_end_sec: { type: 'number', description: '爆火/高潮黄金区间结束秒数（如 38.0）' },
+        recommend_score: { type: 'integer', description: '当前做视频推荐指数 1-100（综合热度、卡点与适配度）' },
+        recommend_reason: { type: 'string', description: '推荐理由与适用视频类型（如 适合 AI 工具硬核盘点前 3 秒强起势）' },
+        curation_status: { type: 'string', enum: ['keep', 'inbox', 'discard'], description: '筛选状态：keep(精选可用) / inbox(待听筛选) / discard(用不上)' },
+        bpm: { type: 'number', description: 'BPM 速度' },
+        duration_sec: { type: 'number', description: '原音频总时长（秒）' },
+        mood_tags: { type: 'array', items: { type: 'string' }, description: '风格/情绪标签' },
+        source_url: { type: 'string', description: '来源视频或音乐链接' },
+        starred: { type: 'boolean', description: '是否置顶' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'clippro_commit_blueprint',
+    description: '【ClipPro AI 穿透视频模板】由 Agent 自行穿透任意爆款视频并提交结构化双视图视频模板蓝图（锁定骨架五幕节奏、切镜节奏、推荐 #FX 动效与可替换槽位 slots），主人无需手动拆解。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_video_id: { type: 'integer', description: '来源视频 ID（可选）' },
+        name: { type: 'string', description: '模板名称（必填）' },
+        aspect_ratio: { type: 'string', description: '画幅比例：9:16 或 16:9' },
+        duration_sec: { type: 'number', description: '参考总时长（秒）' },
+        blueprint: {
+          type: 'object',
+          description: '蓝图结构对象：{ canvas, pacing, audio_grid, segments: [{ id, role_zh, start_sec, end_sec, duration_sec, shot_count, color, recommended_fx, cue }], slots: [{ key, label, value, example }] }',
+        },
+        tags: { type: 'array', items: { type: 'string' }, description: '模板标签' },
+        notes: { type: 'string', description: '适用赛道与核心复刻要领' },
+      },
+      required: ['name', 'blueprint'],
+    },
+  },
+  {
+    name: 'clippro_export_remake_pack',
+    description: '【ClipPro 视频复刻包导出】把指定视频/蓝图、爆款拆解、二创脚本与配套原音频整理为文件名一一对应的私有复刻包（存放在 data/clippro/personal_assets/remake_packs/，绝不污染开源仓库），返回精确路径可直接拖给任意 Agent。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        video_id: { type: 'integer', description: '来源视频 ID' },
+        template_id: { type: 'integer', description: '来源视频蓝图模板 ID' },
+        remix_script: { type: 'string', description: '可选：附带最新二创口播脚本' },
+      },
+    },
+  },
+  {
+    name: 'clippro_unpack_fragment',
+    description: '【进阶 · 视频片段拆封】当主人只想精准复刻某一段（如 00:05–00:18 黄金钩子/神级转场）而非整条视频时，自动用本机 ffmpeg 切出独立 MP4 片段原片 + 独立音频 + 密集分镜参考帧 + 专属片段复刻包，编号 #S 入拆封片段仓。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        video_id: { type: 'integer', description: '来源视频 ID' },
+        start_sec: { type: 'number', description: '片段入点（秒）' },
+        end_sec: { type: 'number', description: '片段出点（秒）' },
+        title: { type: 'string', description: '片段标题（如：3秒反转黄金开场）' },
+        role_tag: { type: 'string', description: '功能标签：黄金开场钩子 / 神级转场 / 视觉实证 / 数据对比 / 情绪反转 / 金句收口' },
+        technique_notes: { type: 'string', description: '可选：该片段运镜与复刻要点' },
+        fx_codes: { type: 'array', items: { type: 'string' }, description: '可选：配套私有高阶动效编号（如 ["#FX01","#FX04"]）' },
+      },
+      required: ['video_id', 'start_sec', 'end_sec'],
+    },
+  },
+  {
+    name: 'clippro_list_fragments',
+    description: '列出 ClipPro「拆封片段仓」全部原子片段（#S1, #S2...），含独立 MP4、密集分镜帧、该段逐字稿与复刻包路径，支持跨博主多片段拼装成新爆款。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        role_tag: { type: 'string', description: '可选功能标签筛选' },
+        q: { type: 'string', description: '可选关键词搜索' },
+      },
+    },
+  },
+  {
+    name: 'clippro_sync_hot_music',
+    description: '【进阶 · 做视频专用 BGM 场景分榜雷达】一键拉取抖音/快手/剪映卡点热歌、科技展示/高燃电音、Vlog氛围/听歌识曲/影视金曲与轻量纯音乐 4 大剪辑场景实时榜单（覆盖网易云日更BGM/QQ抖音电音识曲/酷狗抖音快手DJ共15路真实数据源），均衡自动下载 Top 8 完整原音频（.m4a）算出真实 BPM、48 柱波形与爆火高潮秒段入试听台。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scene: { type: 'string', description: '场景分榜：all（默认综合4场景） / douyin_cut（抖音剪映卡点） / tech_edm（科技展示高燃电音） / vlog_mood（Vlog氛围与识曲影视） / instrumental（纯音乐铺底）' },
+        top_n: { type: 'integer', description: '拉取榜单曲目数（默认 28）' },
+        auto_download: { type: 'integer', description: '自动下载完整原音频并算高潮的曲数（默认 8）' },
+      },
+    },
+  },
+  {
+    name: 'clippro_list_video_trends',
+    description: '【进阶 · 做视频爆款风向榜查询】读取当前已同步的抖音实时热点选题榜、B站全站飙升/科技数码/知识干货/影视剪辑/AI工具热门视频榜、以及 GitHub 今日飙升开源项目榜，帮助主人快速选今天拍什么爆款、找哪条视频来拆封复刻。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        board: { type: 'string', description: '榜单过滤：all / douyin_hot / bili_popular / bili_tech / bili_know / bili_film / bili_ai / github_ai' },
+        q: { type: 'string', description: '关键词筛选' },
+        limit: { type: 'integer', description: '返回条数上限（默认 20）' },
+      },
+    },
+  },
+  {
+    name: 'clippro_sync_video_trends',
+    description: '【进阶 · 实时刷新做视频爆款风向榜 + 定时周期 + 中文项目解读回写】实时抓取今日抖音热点榜、B站 5 大爆款视频榜与 GitHub 今日飙升榜（含中文用途说明），也支持设置定时刷新周期（默认 7 天）或由 Agent 批量回写中文「干什么的/亮点/爆款拍法」深度解读（传 enrich_items）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        boards: { type: 'array', items: { type: 'string' }, description: '可选刷新指定分榜' },
+        limit_per_board: { type: 'integer', description: '每个分榜拉取条数（默认 16）' },
+        auto_sync_enabled: { type: 'boolean', description: '可选：开启或关闭定时自动刷新（默认开启）' },
+        interval_days: { type: 'integer', description: '可选：定时刷新天数周期（默认 7 天，可选 1~30）' },
+        enrich_items: {
+          type: 'array',
+          description: '可选：由 Agent 批量回写中文项目解读，每项 { uid, zh_what, zh_category, zh_why_hot, zh_video_angle, zh_audience }',
+          items: { type: 'object' },
+        },
+      },
+    },
+  },
+  {
+    name: 'clippro_separate_audio',
+    description: '【后台自动 · 音乐纯音乐版/人声版双轨分离】由接入的 Agent 在后台调用本机 UVR5 将任意热门音乐或视频原声分离为「曲名_纯音乐.mp3（去人声伴奏，适合口播垫乐）」和「曲名_人声.mp3（干声）」，自动落盘并写入试听台数据库，供主人随时一键切换试听与复制。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        music_asset_id: { type: 'integer', description: 'ClipPro 音乐资产 ID（与 video_id 二选一）' },
+        video_id: { type: 'integer', description: 'ClipVault 视频 ID（可选，从原视频音轨分离）' },
+        model: { type: 'string', description: '可选模型文件名（默认 UVR-MDX-NET-Inst_HQ_3.onnx）' },
+      },
+    },
+  },
+  {
+    name: 'clippro_auto_unpack_fragments',
+    description: '【后台自动 · AI 自动拆封 2–3 段精华入选择仓】由 Agent 在后台结合视频分幕结构与节奏，自动切出最值钱的 2–3 段独立 MP4 + 音频 + 密集分镜帧（编号 #S）送入 ClipPro 片段选择仓，主人无需手动填写起止秒数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        video_id: { type: 'integer', description: 'ClipVault 视频 ID（必填）' },
+        max_fragments: { type: 'integer', description: '最多拆封段数（默认 3，范围 1-5）' },
+        fx_codes: { type: 'array', items: { type: 'string' }, description: '可选：配套私有动效编号' },
+      },
+      required: ['video_id'],
+    },
+  },
+  {
+    name: 'clippro_update_benchmark_creator',
+    description: '【后台自动 · 对标博主深度剖析归档】由 Agent 在后台归纳对标博主的垂直赛道、人设差异化、黄金前 3 秒钩子公式与镜头切镜节奏，写入对标博主剖析仪表盘。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        creator_id: { type: 'integer', description: '对标博主 ID（必填）' },
+        niche: { type: 'string', description: '赛道与定位标签' },
+        persona_summary: { type: 'string', description: '人设定位与差异化护城河' },
+        hook_formula: { type: 'string', description: '黄金前 3 秒钩子公式与高频句式' },
+        pacing_profile: { type: 'string', description: '镜头语言、均镜时长与切镜节奏规律' },
+      },
+      required: ['creator_id'],
+    },
+  },
+  {
+    name: 'clippro_creator_persona',
+    description: '【后台自动 · 读写主人完整 4 维自媒体人设档案】支持 get 读取当前完整人设（含多套主/副号预设），或 save 在完成 AI 5 题采访/讨论后自动写回账号定位、镜头口播人格、视觉审美与内容红线、差异化护城河与反差标签。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'save'], description: 'get 读取 / save 保存（默认 get）' },
+        persona: {
+          type: 'object',
+          description: 'action="save" 时写入的完整人设对象：account_name, niche, content_goal, audience, tone, opening_hook_style, signature_cta, visual_style, content_boundaries, moat_cases, custom_rules, persona_tags, active_preset_id, presets',
+        },
+      },
+    },
+  },
+  {
+    name: 'clippro_get_studio_recipe',
+    description: '【AI 拼装剪辑台 · 一键取走最新物理出片配方包】读取主人在 ClipPro「AI 拼装剪辑台」里编排并一键打包好的完整配方（含已精准物理裁切好的 S1/S2 视频段 MP4、已裁好区间的 M1/M2 原曲/纯音乐 MP3、D1/D2 动效源码路径、编排公式与主人的一句话制作指令），零歧义直接出片。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        recipe_id: { type: 'string', description: '可选配方 ID（如 R_20261223_131500）；留空默认读取最新打包的配方' },
+        list_recent: { type: 'boolean', description: '设为 true 时同时列出最近 10 份打包配方摘要' },
+      },
     },
   },
 ];
@@ -1010,6 +1245,409 @@ async function handleToolCall(name, args = {}) {
       return { ok: true, promoted, stats: store.getClipProAssetsStats() };
     }
 
+    if (name === 'clippro_list_fx') {
+      const popostSkillDir = path.join(RUNTIME.clipproDir, 'plugins', 'popost', 'skills', 'popost');
+      const curated = loadCuratedMotionCatalog(popostSkillDir, { includeBasic: false });
+      const catFilter = String(args.category || '').trim();
+      const q = String(args.query || '').trim().toLowerCase();
+      const lim = Math.max(1, Math.min(100, Number(args.limit) || 30));
+      const items = curated.items
+        .filter((m) => {
+          if (catFilter && m.category !== catFilter) return false;
+          if (q && !`${m.code} ${m.name} ${m.title_zh} ${m.category} ${m.about}`.toLowerCase().includes(q)) return false;
+          return true;
+        })
+        .slice(0, lim)
+        .map((m) => ({
+          code: m.code,
+          name: m.name,
+          title_zh: m.title_zh,
+          category: m.category,
+          engine: m.engine,
+          seconds: m.seconds,
+          params: m.params,
+          about: m.about,
+          is_signature: Boolean(m.is_signature),
+        }));
+      return { ok: true, total_curated: curated.items.length, returned: items.length, items };
+    }
+
+    if (name === 'clippro_get_fx_spec') {
+      const popostSkillDir = path.join(RUNTIME.clipproDir, 'plugins', 'popost', 'skills', 'popost');
+      const spec = getMotionSpecByCode(args.code || '', popostSkillDir);
+      if (!spec) return { error: `未找到编号为 ${args.code || ''} 的动效，请先调用 clippro_list_fx 查看全部编号` };
+      return spec;
+    }
+
+    if (name === 'clippro_list_video_templates') {
+      const blueprints = store.listClipProTemplates({ asset_type: 'video_blueprint' }).map((t) => ({
+        id: t.id,
+        name: t.name,
+        aspect_ratio: t.aspect_ratio,
+        duration_sec: t.duration_sec,
+        source_video_id: t.source_video_id,
+        manifest_path: t.manifest_path,
+        slots: t.slots,
+        blueprint: t.spec?.blueprint || null,
+      }));
+      const includeAdu = args.include_adu_packs !== false;
+      const aduPacks = includeAdu ? loadAduDynamicPacks(path.join(RUNTIME.clipproDir, 'plugins')) : [];
+      return {
+        ok: true,
+        video_blueprints_count: blueprints.length,
+        video_blueprints: blueprints,
+        adu_dynamic_packs_count: aduPacks.length,
+        adu_dynamic_packs: aduPacks.map((p) => ({
+          code: p.code,
+          slug: p.slug,
+          name: p.name,
+          style: p.style_label,
+          version: p.version,
+          fps: p.fps,
+          scene_count: p.scene_count,
+          manifest_path: p.manifest_path,
+        })),
+      };
+    }
+
+    if (name === 'clippro_commit_music') {
+      const saved = args.id
+        ? store.updateClipProMusicAsset(Number(args.id), args)
+        : store.upsertClipProMusicAsset(args);
+      if (!saved) return { error: '未找到指定音乐记录或写入失败' };
+      return { ok: true, music_asset: saved };
+    }
+
+    if (name === 'clippro_commit_blueprint') {
+      const bp = args.blueprint && typeof args.blueprint === 'object' ? args.blueprint : {};
+      const slots = Array.isArray(bp.slots) ? bp.slots : [];
+      const packDir = path.join(RUNTIME.clipproDir, 'templates');
+      fs.mkdirSync(packDir, { recursive: true });
+      const cleanName = String(args.name || 'AI穿透视频模板').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').slice(0, 36);
+      const manifestPath = path.join(packDir, `${cleanName}_blueprint.json`);
+      fs.writeFileSync(manifestPath, JSON.stringify(bp, null, 2), 'utf8');
+      const saved = store.upsertClipProTemplate({
+        slug: args.source_video_id ? `vbp_v${Number(args.source_video_id)}` : undefined,
+        name: String(args.name || 'AI穿透视频模板'),
+        asset_type: 'video_blueprint',
+        source_plugin: 'agent-penetrated-blueprint',
+        source_video_id: Number(args.source_video_id || 0),
+        aspect_ratio: String(args.aspect_ratio || bp.canvas?.aspect_ratio || '9:16'),
+        duration_sec: Number(args.duration_sec || bp.canvas?.duration_sec || 0),
+        manifest_path: manifestPath,
+        spec: { blueprint: bp },
+        slots,
+        tags: Array.isArray(args.tags) ? args.tags : ['AI穿透蓝图'],
+        notes: String(args.notes || '由共享 Agent 自动穿透沉淀的视频节奏蓝图'),
+        starred: true,
+      });
+      return { ok: true, template: saved, manifest_path: manifestPath };
+    }
+
+    if (name === 'clippro_export_remake_pack') {
+      try {
+        const resp = await fetch('http://127.0.0.1:4688/api/clippro/remake-pack/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args || {}),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `导出复刻包失败（请确认 ClipVault 本机引擎在线）：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_unpack_fragment') {
+      try {
+        const resp = await fetch('http://127.0.0.1:4688/api/clippro/fragments/unpack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args || {}),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `拆封视频片段失败（请确认本机引擎 127.0.0.1:4688 在线）：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_list_fragments') {
+      const list = store.listClipProFragments({
+        role_tag: args.role_tag || 'all',
+        q: args.q || '',
+      });
+      return {
+        total: list.length,
+        fragments: list.map((f) => ({
+          code: f.code,
+          id: f.id,
+          title: f.title,
+          role_tag: f.role_tag,
+          source_video_id: f.source_video_id,
+          source_author: f.source_author,
+          start_sec: f.start_sec,
+          end_sec: f.end_sec,
+          duration_sec: f.duration_sec,
+          clip_mp4_path: f.clip_mp4_path,
+          clip_audio_path: f.clip_audio_path,
+          pack_md_path: f.pack_md_path,
+          fx_codes: f.fx_codes,
+          transcript_excerpt: (f.transcript_excerpt || '').slice(0, 260),
+        })),
+      };
+    }
+
+    if (name === 'clippro_sync_hot_music') {
+      try {
+        const resp = await fetch('http://127.0.0.1:4688/api/clippro/music/sync-charts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args || {}),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `做视频 BGM 场景分榜同步失败（请确认本机引擎 127.0.0.1:4688 在线）：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_list_video_trends') {
+      const lim = Math.max(1, Math.min(60, Number(args.limit) || 20));
+      const items = store.listClipProTrendItems({ board: args.board || 'all', q: args.q || '' }).slice(0, lim);
+      const tMeta = store.getClipProPrefs()?.trends_radar || {};
+      return {
+        ok: true,
+        total: items.length,
+        schedule: {
+          auto_sync_enabled: tMeta.auto_sync_enabled !== undefined ? Boolean(tMeta.auto_sync_enabled) : true,
+          interval_days: Number(tMeta.interval_days || 7),
+          last_sync_at: tMeta.last_sync_at || '',
+        },
+        items: items.map((x) => ({
+          uid: x.uid,
+          board: x.board,
+          board_label: x.board_label,
+          rank: x.rank,
+          title: x.title,
+          author: x.author,
+          platform: x.platform,
+          url: x.url,
+          hot_value: x.hot_value,
+          fav_rate: x.fav_rate,
+          viral_score: x.viral_score,
+          duration_text: x.duration_text,
+          badge_text: x.badge_text,
+          summary: x.summary,
+          detail: x.detail || {},
+        })),
+      };
+    }
+
+    if (name === 'clippro_sync_video_trends') {
+      try {
+        if (args?.auto_sync_enabled !== undefined || args?.interval_days !== undefined) {
+          await fetch('http://127.0.0.1:4688/api/clippro/trends/schedule', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              auto_sync_enabled: args.auto_sync_enabled,
+              interval_days: args.interval_days,
+            }),
+          });
+        }
+        if (Array.isArray(args?.enrich_items) && args.enrich_items.length > 0) {
+          const er = await fetch('http://127.0.0.1:4688/api/clippro/trends/enrich', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: args.enrich_items }),
+          });
+          return await er.json();
+        }
+        const resp = await fetch('http://127.0.0.1:4688/api/clippro/trends/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args || {}),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `刷新做视频爆款风向榜失败（请确认本机引擎 127.0.0.1:4688 在线）：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_separate_audio') {
+      try {
+        const resp = await fetch('http://127.0.0.1:4688/api/clippro/tools/audio-separate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args || {}),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `纯音乐/人声双轨分离失败（请确认本机引擎 127.0.0.1:4688 在线）：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_auto_unpack_fragments') {
+      try {
+        const resp = await fetch('http://127.0.0.1:4688/api/clippro/fragments/auto-unpack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args || {}),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `自动拆封视频精华片段失败（请确认本机引擎 127.0.0.1:4688 在线）：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_update_benchmark_creator') {
+      const cid = Number(args.creator_id || 0);
+      if (!cid) return { error: '缺少 creator_id' };
+      try {
+        const { creator_id: _cid, ...patch } = args || {};
+        const resp = await fetch(`http://127.0.0.1:4688/api/clippro/benchmark/creators/${cid}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        return await resp.json();
+      } catch (err) {
+        return { error: `更新对标博主深度剖析档案失败：${String(err?.message || err)}` };
+      }
+    }
+
+    if (name === 'clippro_creator_persona') {
+      const act = String(args.action || 'get').toLowerCase();
+      if (act === 'save') {
+        const saved = store.saveCreatorPersona(args.persona || {});
+        return { ok: true, persona: saved };
+      }
+      return { ok: true, persona: store.getCreatorPersona() };
+    }
+
+    if (name === 'clippro_get_studio_recipe') {
+      const recipesRoot = path.join(RUNTIME.clipproDir, 'personal_assets', 'studio_recipes');
+      const targetId = String(args.recipe_id || '').trim();
+      let recipe = null;
+      if (targetId && fs.existsSync(recipesRoot)) {
+        const dirs = fs.readdirSync(recipesRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name.startsWith(targetId));
+        if (dirs[0]) {
+          const rp = path.join(recipesRoot, dirs[0].name, 'recipe.json');
+          if (fs.existsSync(rp)) recipe = JSON.parse(fs.readFileSync(rp, 'utf8'));
+        }
+      } else {
+        const latestPath = path.join(recipesRoot, '_latest_recipe.json');
+        if (fs.existsSync(latestPath)) {
+          recipe = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
+        }
+      }
+      const recent = [];
+      if (args.list_recent && fs.existsSync(recipesRoot)) {
+        for (const d of fs.readdirSync(recipesRoot, { withFileTypes: true }).filter((x) => x.isDirectory())) {
+          const rp = path.join(recipesRoot, d.name, 'recipe.json');
+          if (!fs.existsSync(rp)) continue;
+          try {
+            const p = JSON.parse(fs.readFileSync(rp, 'utf8'));
+            recent.push({ recipe_id: p.recipe_id, title: p.title, formula: p.formula, created_at: p.created_at, pack_dir: p.pack_dir });
+          } catch {}
+        }
+        recent.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+      }
+      if (!recipe) {
+        return { ok: true, recipe: null, message: '目前还没有在 AI 拼装剪辑台打包过配方，等主人在剪辑台点「一键打包给 AI」后再读取。', recent: recent.slice(0, 10) };
+      }
+      let markdown = '';
+      if (recipe.recipe_md_path && fs.existsSync(recipe.recipe_md_path)) {
+        markdown = fs.readFileSync(recipe.recipe_md_path, 'utf8');
+      }
+      return {
+        ok: true,
+        recipe,
+        markdown,
+        ...(args.list_recent ? { recent: recent.slice(0, 10) } : {}),
+      };
+    }
+
+    if (name === 'clip_ecosystem_manifest') {
+      const stats = store.getStats();
+      const personalDir = path.join(RUNTIME.clipproDir, 'personal_assets');
+      const fxDir = path.join(personalDir, 'fx');
+      const musicDir = path.join(personalDir, 'music');
+      const packsDir = path.join(personalDir, 'remake_packs');
+      const clipproRepoDir = path.resolve(APP_ROOT, '..', '..', 'ClipPro');
+      const clipproInstalled = fs.existsSync(clipproRepoDir);
+      const fxFiles = fs.existsSync(fxDir) ? fs.readdirSync(fxDir) : [];
+      const packFolders = fs.existsSync(packsDir) ? fs.readdirSync(packsDir) : [];
+      const cfg = store.getConfig();
+      const styleMem = store.getStyleMemory();
+      return {
+        ecosystem: 'ClipVault + ClipPro Dual-Warehouse (Zero-Copy Shared SQLite WAL)',
+        version: APP_VERSION,
+        silent_standby_rule:
+          '连上 ClipVault 即已同步联通 ClipPro 全部能力。如果主人当前没有使用 ClipPro 或只是日常看片整理，请把 ClipPro 相关工具和提示静默放着、绝不主动推销或打扰；一旦主人要求拆解对标博主、复刻视频、穿透音乐/纯音乐分离、调取高阶动效源码或打开 ClipPro，你已掌握一切，直接无缝上手。',
+        background_agent_division:
+          '【人机后台分工铁律】音乐穿透与纯音乐/人声双轨分离（clippro_separate_audio）、做视频BGM与风向榜同步（clippro_sync_hot_music / clippro_sync_video_trends）、对标博主深度剖析归纳（clippro_update_benchmark_creator）、爆款自动拆封精华片段入选择仓（clippro_auto_unpack_fragments）、AI采访建档完整4维人设（clippro_creator_persona）全部由接入的 Agent 在后台自动完成；主人前端只负责看片感受、置顶收藏、挑选素材与手动精裁心仪片段。',
+        clippro_status: {
+          installed_locally: clipproInstalled,
+          workspace_dir: clipproInstalled ? clipproRepoDir : '',
+          has_pro_data: Boolean(
+            (stats.compound_stats?.creators_count || 0) > 0 ||
+            (stats.clippro_assets_stats?.templates || 0) > 0 ||
+            (stats.clippro_assets_stats?.music || 0) > 0
+          ),
+        },
+        paths: {
+          app_root: APP_ROOT,
+          db_path: DB_PATH,
+          media_dir: RUNTIME.mediaDir,
+          distillery_dir_readonly: store.distilleryDir,
+          catalog_index_md: store.catalogIndexPath,
+          style_memory_md: store.styleMemoryMirrorPath,
+          agent_bootstrap_md: path.resolve(APP_ROOT, '..', 'AGENT_BOOTSTRAP.md'),
+          pipeline_cli: path.resolve(APP_ROOT, 'src', 'server', 'pipeline.mjs'),
+          personal_assets_private_not_opensource: {
+            root: personalDir,
+            fx_sources_dir: fxDir,
+            fx_files_count: fxFiles.length,
+            fx_files: fxFiles,
+            music_audio_dir: musicDir,
+            remake_packs_dir: packsDir,
+            remake_packs_count: packFolders.length,
+          },
+        },
+        code_conventions: {
+          '#V<id>': '视频条目 ID（调 clipvault_get_video 读取逐字稿/关键帧/原片/热评/音乐）',
+          '#S<id> / S1, S2': '原子拆封视频片段（精准切出的短片 MP4 + 音频 + 密集分镜帧 + 片段复刻包；剪辑台内编号为 S1, S2…）',
+          '#B<id>': '视频节奏蓝图模板（支持一键按幕真拆出 S1~Sn 独立 MP4；调 clippro_list_video_templates / clippro_commit_blueprint）',
+          '#FX01-#FX11 / D1, D2': '主人私有高阶实时动效/转场源码（剪辑台内编号为 D1, D2…；调 clippro_get_fx_spec 读取真实 .tsx/.html 源码）',
+          '#M<id> / M1, M2': '做视频 BGM 与音乐裁切段（整首入剪辑台后可精准裁切区间与切换纯音乐/原曲/人声；打包时物理生成精准 MP3）',
+          'R_<timestamp>': 'AI 拼装剪辑台一键打包的完整出片配方（含全部已裁切好的物理文件与一句话要求；调 clippro_get_studio_recipe 读取）',
+        },
+        live_inventory: {
+          vault_videos: stats.counts,
+          followed_creators: stats.followed_creators,
+          benchmark_compound: stats.compound_stats,
+          distillery_notes_readonly: stats.distillery_stats,
+          clippro_assets: stats.clippro_assets_stats,
+        },
+        owner_profile: styleMem.reader_profile || {},
+        platforms_config: {
+          enabled: cfg.platforms,
+          platform_scopes: cfg.platform_scopes,
+        },
+        workflow_playbooks: {
+          clipvault_daily: 'clipvault_stats -> pipeline plan/prepare -> clipvault_next_batch -> clipvault_commit_batch（含深度精读 + 自动穿透音乐与高潮秒段）',
+          clippro_dissect_and_remake: 'clipvault_get_video(#V) -> 六维爆款深度拆解(clipvault_compound_commit) + 归档博主深度档案(clippro_update_benchmark_creator) -> 后台自动拆 2-3 段精华入选择仓(clippro_auto_unpack_fragments)或整片蓝图(clippro_commit_blueprint) -> 查私有动效源码(clippro_get_fx_spec) -> 打包复刻包(clippro_export_remake_pack)',
+          clippro_music_curation: 'clippro_sync_hot_music（后台自动拉4大做视频BGM榜 + 下载高分完整原音频与高潮秒段） -> 对精选/高分带人声曲目自动后台分离纯音乐版+人声版(clippro_separate_audio) -> 核验真实曲名、发布时间、火爆期、高潮秒段、推荐指数与留弃筛选 -> clippro_commit_music',
+          clippro_persona_interview: 'clippro_creator_persona(action="get") -> 5题轻松采访主人 -> clippro_creator_persona(action="save", persona={...}) 落盘完整4维人设',
+        },
+        red_lines: [
+          '对标拆解数据严格隔离在 workspace_scope="benchmark"，绝不混入主知识库或重点关注博主区。',
+          '个人知识沉淀池（distillery）严格只读，严禁改写或删除。',
+          'personal_assets/ 属于主人私有个人资产（不随开源发布），可直接使用与引用，严禁推送到公开仓库。',
+          '对主人始终用自然大白话汇报，绝不抛 JSON/SQLite/CLI/sec_uid 等底层黑话。',
+        ],
+      };
+    }
+
     if (name === 'clipvault_stats') {
       const stats = store.getStats();
       const storage = computeStorageStatus({ appRoot: APP_ROOT, dataDir: RUNTIME.dataDir, mediaDir: RUNTIME.mediaDir, store });
@@ -1064,6 +1702,8 @@ rl.on('line', (line) => {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
         serverInfo: { name: 'clipvault-mcp', version: APP_VERSION },
+        instructions:
+          '你已同时接入主人的 ClipVault（短视频知识库）与 ClipPro（创作弹药库与 AI 拼装剪辑台）统一本地生态（39 个全生态工具）。首次交互请调用 clip_ecosystem_manifest 掌握全部路径、编号规则（S1/M1/D1 与 #V/#S/#B/#FX/#M）与人机后台分工铁律：音乐穿透、纯音乐/人声双轨分离（clippro_separate_audio）、对标博主深度剖析归纳、爆款精华自动拆封、热榜刷新与人设建档全部由你在后台自动完成；主人在 AI 拼装剪辑台打包好切片配方后，可调用 clippro_get_studio_recipe 零歧义直接取走真实切片文件与配方单出片。静默守则：若主人当前未用 ClipPro，Pro 能力先静默放着不打扰；一旦用到立即无缝调用。',
       },
     });
   }

@@ -1059,9 +1059,9 @@ test('v3.6.0 deep_insights normalization, reader_profile persistence, white-scre
   const prefsSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'readingPrefs.ts'), 'utf8');
   assert.match(prefsSrc, /return false;/, 'portrait adapt must default OFF');
   const metaSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'buildMeta.ts'), 'utf8');
-  assert.match(metaSrc, /version:\s*'3\.6\.2'/);
-  assert.match(metaSrc, /gitUpdates:\s*18/);
-  assert.match(metaSrc, /localIterations:\s*28/);
+  assert.match(metaSrc, /version:\s*'4\.3\.0'/);
+  assert.match(metaSrc, /gitUpdates:\s*19/);
+  assert.match(metaSrc, /localIterations:\s*35/);
 });
 
 test('v3.6.1 hardening, crash guard, keyframe safety, and bundle slimming invariants', () => {
@@ -1078,7 +1078,7 @@ test('v3.6.1 hardening, crash guard, keyframe safety, and bundle slimming invari
   assert.match(mainSrc, /crTotal === totalKnownBytes/, 'updater Range resume must validate total length');
 
   const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '3.6.2');
+  assert.equal(pkg.version, '4.3.0');
   assert.equal(pkg.build.compression, 'maximum');
   assert.deepEqual(pkg.build.electronLanguages, ['zh-CN', 'en-US']);
 });

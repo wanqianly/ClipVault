@@ -203,8 +203,12 @@ void main() {
 
   float localT = computeLocalT(v_uv, u_rect, u_progress, u_mode, u_seed, u_originNorm, u_targetNorm, 0.5);
 
-  // Smooth dissolve front: sharp pixels remain 100% solid until the exact luminous peel edge!
-  float alphaMask = 1.0 - smoothstep(0.0, 0.14, localT);
+  // Smooth dissolve front: sharp pixels dissolve smoothly into micro-sand;
+  // on exit modes (close/delete/return/trash/flow), softly melt Pass 1 within 0.05..0.34
+  // so no corner near the return target ever lingers as a solid floating patch!
+  float isExit = step(0.5, u_mode) * (1.0 - step(5.5, u_mode));
+  float exitSolidFade = mix(1.0, 1.0 - smoothstep(0.05, 0.34, u_progress), isExit);
+  float alphaMask = (1.0 - smoothstep(0.0, 0.14, localT)) * exitSolidFade;
   if (alphaMask < 0.01) discard;
 
   vec4 texel = texture(u_tex, v_uv);
@@ -872,6 +876,22 @@ function paintDomAccurateSnapshot(
   }
 
   const measured = measureDomShell(opts.domShell, rect, W, H);
+  const rawMedia = opts.mediaSource || loadedCover || null;
+  const media = rawMedia && isCanvasSafeMedia(rawMedia) ? rawMedia : null;
+
+  // Soft liquid-glass wash (radial ambient glow, NEVER opaque grey wireframe boxes!)
+  const glassGrad = ctx.createRadialGradient(W * 0.42, H * 0.36, 12, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
+  if (isDark) {
+    glassGrad.addColorStop(0, 'rgba(30, 41, 59, 0.76)');
+    glassGrad.addColorStop(0.65, 'rgba(15, 23, 42, 0.58)');
+    glassGrad.addColorStop(1, 'rgba(11, 17, 32, 0.35)');
+  } else {
+    glassGrad.addColorStop(0, 'rgba(248, 251, 255, 0.72)');
+    glassGrad.addColorStop(0.65, 'rgba(232, 241, 252, 0.48)');
+    glassGrad.addColorStop(1, 'rgba(220, 234, 250, 0.24)');
+  }
+  ctx.fillStyle = glassGrad;
+  ctx.fillRect(0, 0, W, H);
 
   const headerR: MeasuredRegion = measured?.header || {
     x: 0,
@@ -882,38 +902,6 @@ function paintDomAccurateSnapshot(
     border,
   };
   const splitX = measured?.leftPane ? measured.leftPane.x + measured.leftPane.w : Math.round(W * 0.593);
-
-  if (measured?.leftPane) {
-    ctx.fillStyle = isOpaqueCssColor(measured.leftPane.bg) ? measured.leftPane.bg : inset;
-    ctx.fillRect(measured.leftPane.x, measured.leftPane.y, measured.leftPane.w, measured.leftPane.h);
-  } else {
-    ctx.fillStyle = inset;
-    ctx.fillRect(0, headerR.h, splitX, H - headerR.h);
-  }
-
-  if (measured?.rightPane) {
-    ctx.fillStyle = isOpaqueCssColor(measured.rightPane.bg) ? measured.rightPane.bg : surface;
-    ctx.fillRect(measured.rightPane.x, measured.rightPane.y, measured.rightPane.w, measured.rightPane.h);
-  } else {
-    ctx.fillStyle = surface;
-    ctx.fillRect(splitX, headerR.h, W - splitX, H - headerR.h);
-  }
-
-  ctx.fillStyle = border;
-  ctx.fillRect(splitX, headerR.h, 1, H - headerR.h);
-  ctx.fillStyle = isOpaqueCssColor(headerR.bg) ? headerR.bg : topbar;
-  ctx.fillRect(headerR.x, headerR.y, headerR.w, headerR.h);
-  ctx.fillStyle = border;
-  ctx.fillRect(0, headerR.y + headerR.h, W, 1);
-
-  ctx.fillStyle = ink;
-  ctx.globalAlpha = 0.45;
-  ctx.fillRect(18, headerR.y + headerR.h * 0.36, 140, Math.max(4, headerR.h * 0.28));
-  ctx.fillStyle = accent;
-  ctx.globalAlpha = 0.65;
-  ctx.fillRect(172, headerR.y + headerR.h * 0.34, 42, Math.max(4, headerR.h * 0.32));
-  ctx.globalAlpha = 1;
-
   const stageR = measured?.videoStage || {
     x: 16,
     y: headerR.h + 14,
@@ -923,16 +911,10 @@ function paintDomAccurateSnapshot(
     border,
   };
 
-  ctx.save();
-  drawRoundedRectPath(ctx, stageR.x, stageR.y, stageR.w, stageR.h, 12);
-  ctx.clip();
-
-  ctx.fillStyle = '#080B13';
-  ctx.fillRect(stageR.x, stageR.y, stageR.w, stageR.h);
-
-  const rawMedia = opts.mediaSource || loadedCover || null;
-  const media = rawMedia && isCanvasSafeMedia(rawMedia) ? rawMedia : null;
   if (media) {
+    ctx.save();
+    drawRoundedRectPath(ctx, stageR.x, stageR.y, stageR.w, stageR.h, 14);
+    ctx.clip();
     try {
       const mw =
         media instanceof HTMLVideoElement
@@ -947,97 +929,27 @@ function paintDomAccurateSnapshot(
             ? media.naturalHeight
             : media.height;
       if (mw > 0 && mh > 0) {
-        ctx.save();
-        ctx.globalAlpha = 0.32;
-        const fillScale = Math.max(stageR.w / mw, stageR.h / mh) * 1.15;
-        const fw = mw * fillScale;
-        const fh = mh * fillScale;
-        ctx.drawImage(media, stageR.x + (stageR.w - fw) * 0.5, stageR.y + (stageR.h - fh) * 0.5, fw, fh);
-        ctx.restore();
-
-        const vig = ctx.createRadialGradient(
-          stageR.x + stageR.w * 0.5,
-          stageR.y + stageR.h * 0.5,
-          stageR.h * 0.12,
-          stageR.x + stageR.w * 0.5,
-          stageR.y + stageR.h * 0.5,
-          Math.max(stageR.w, stageR.h) * 0.65
-        );
-        vig.addColorStop(0, 'rgba(8, 11, 19, 0.22)');
-        vig.addColorStop(1, 'rgba(6, 9, 16, 0.76)');
-        ctx.fillStyle = vig;
-        ctx.fillRect(stageR.x, stageR.y, stageR.w, stageR.h);
-
+        // Keep natural aspect ratio without stretched sidebars so portrait videos never leave a wide ghost box
         const fitScale = Math.min(stageR.w / mw, stageR.h / mh);
         const dw = mw * fitScale;
         const dh = mh * fitScale;
+        ctx.globalAlpha = 0.76;
         ctx.drawImage(media, stageR.x + (stageR.w - dw) * 0.5, stageR.y + (stageR.h - dh) * 0.5, dw, dh);
+        ctx.globalAlpha = 1;
       }
     } catch {}
-  } else {
-    const grad = ctx.createLinearGradient(stageR.x, stageR.y, stageR.x + stageR.w, stageR.y + stageR.h);
-    grad.addColorStop(0, '#0D1322');
-    grad.addColorStop(1, '#1A2438');
-    ctx.fillStyle = grad;
-    ctx.fillRect(stageR.x, stageR.y, stageR.w, stageR.h);
+    ctx.restore();
   }
+
+  // Luminous accent refraction shimmer across the glass surface (zero synthetic grey box silhouettes!)
+  const shimmer = ctx.createRadialGradient(stageR.x + stageR.w * 0.5, stageR.y + stageR.h * 0.5, 8, stageR.x + stageR.w * 0.5, stageR.y + stageR.h * 0.5, Math.max(W, H) * 0.55);
+  shimmer.addColorStop(0, accent);
+  shimmer.addColorStop(1, 'transparent');
+  ctx.save();
+  ctx.fillStyle = shimmer;
+  ctx.globalAlpha = media ? 0.12 : 0.24;
+  ctx.fillRect(0, 0, W, H);
   ctx.restore();
-
-  const rulerR = measured?.ruler || {
-    x: stageR.x,
-    y: stageR.y + stageR.h + 12,
-    w: stageR.w,
-    h: 24,
-    bg: surfaceBase,
-    border,
-  };
-  drawRoundedRectPath(ctx, rulerR.x, rulerR.y, rulerR.w, rulerR.h, 7);
-  ctx.fillStyle = isOpaqueCssColor(rulerR.bg) ? rulerR.bg : surfaceBase;
-  ctx.fill();
-  const ticks = 44;
-  for (let i = 0; i < ticks; i++) {
-    const rx = rulerR.x + 8 + (i / (ticks - 1)) * Math.max(10, rulerR.w - 16);
-    const isRed = i === 3;
-    const isAmber = i === 13 || i === 23 || i === 33;
-    const rh = isRed ? rulerR.h * 0.68 : isAmber ? rulerR.h * 0.52 : rulerR.h * 0.25;
-    ctx.fillStyle = isRed ? '#E11D48' : isAmber ? '#D97706' : inkMuted;
-    ctx.globalAlpha = isRed || isAmber ? 0.92 : 0.3;
-    ctx.fillRect(rx, rulerR.y + rulerR.h - rh - 3, 2, rh);
-  }
-  ctx.globalAlpha = 1;
-
-  if (measured?.spotlight) {
-    const sp = measured.spotlight;
-    drawRoundedRectPath(ctx, sp.x, sp.y, sp.w, sp.h, 7);
-    ctx.fillStyle = isOpaqueCssColor(sp.bg) ? sp.bg : surfaceBase;
-    ctx.fill();
-    ctx.fillStyle = accent;
-    ctx.globalAlpha = 0.45;
-    ctx.fillRect(sp.x + 8, sp.y + sp.h * 0.38, sp.w * 0.55, 4);
-    ctx.globalAlpha = 1;
-  }
-  if (measured?.filmstrip) {
-    const fs = measured.filmstrip;
-    ctx.fillStyle = inset;
-    drawRoundedRectPath(ctx, fs.x, fs.y, fs.w, fs.h, 7);
-    ctx.fill();
-    if (fs.h > fs.w * 1.4) {
-      // Portrait vertical filmstrip: render stacked vertical thumbnail blocks
-      const pad = 4;
-      const tileW = Math.max(8, fs.w - pad * 2);
-      const tileH = Math.round(tileW * 1.4);
-      const count = Math.min(5, Math.max(1, Math.floor((fs.h - 20) / (tileH + 4))));
-      for (let i = 0; i < count; i++) {
-        const ty = fs.y + 18 + i * (tileH + 4);
-        if (ty + tileH > fs.y + fs.h - 2) break;
-        drawRoundedRectPath(ctx, fs.x + pad, ty, tileW, tileH, 4);
-        ctx.fillStyle = i === 0 ? accent : surfaceBase;
-        ctx.globalAlpha = i === 0 ? 0.55 : 0.72;
-        ctx.fill();
-      }
-      ctx.globalAlpha = 1;
-    }
-  }
   if (measured?.hookCard) {
     const hc = measured.hookCard;
     drawRoundedRectPath(ctx, hc.x, hc.y, hc.w, hc.h, 8);

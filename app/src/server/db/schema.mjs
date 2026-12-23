@@ -347,11 +347,14 @@ export function initDatabaseSchema(db) {
     ['media_released', 'INTEGER DEFAULT 0'],
     ['deep_insights_json', "TEXT DEFAULT '{}'"],
     ['music_meta_json', "TEXT DEFAULT '{}'"],
+    ['pro_linked', 'INTEGER DEFAULT 0'],
+    ['pro_role', "TEXT DEFAULT ''"],
   ];
   for (const [col, def] of migrations) {
     if (!cols.has(col)) db.exec(`ALTER TABLE videos ADD COLUMN ${col} ${def};`);
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_videos_workspace_scope ON videos(workspace_scope);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_videos_pro_linked ON videos(pro_linked);');
 
   const creatorCols = new Set(db.prepare('PRAGMA table_info(followed_creators)').all().map((c) => c.name));
   const creatorMigrations = [
@@ -360,6 +363,10 @@ export function initDatabaseSchema(db) {
     ['niche', "TEXT DEFAULT ''"],
     ['benchmark_schedule', "TEXT DEFAULT 'next'"],
     ['benchmark_note', "TEXT DEFAULT ''"],
+    ['pinned', 'INTEGER DEFAULT 0'],
+    ['persona_summary', "TEXT DEFAULT ''"],
+    ['hook_formula', "TEXT DEFAULT ''"],
+    ['pacing_profile', "TEXT DEFAULT ''"],
   ];
   for (const [col, def] of creatorMigrations) {
     if (!creatorCols.has(col)) db.exec(`ALTER TABLE followed_creators ADD COLUMN ${col} ${def};`);
@@ -388,7 +395,90 @@ export function initDatabaseSchema(db) {
     ['instrumental_path', "TEXT DEFAULT ''"],
     ['vocals_path', "TEXT DEFAULT ''"],
     ['separation_model', "TEXT DEFAULT ''"],
+    ['published_at', "TEXT DEFAULT ''"],
+    ['viral_period', "TEXT DEFAULT ''"],
+    ['viral_start_sec', 'REAL DEFAULT 0'],
+    ['viral_end_sec', 'REAL DEFAULT 0'],
+    ['recommend_score', 'INTEGER DEFAULT 0'],
+    ['recommend_reason', "TEXT DEFAULT ''"],
+    ['curation_status', "TEXT DEFAULT 'inbox'"],
+    ['source_url', "TEXT DEFAULT ''"],
+    ['chart_source', "TEXT DEFAULT ''"],
+    ['chart_rank', 'INTEGER DEFAULT 0'],
+    ['bvid', "TEXT DEFAULT ''"],
+    ['song_id', "TEXT DEFAULT ''"],
+    ['scene_board', "TEXT DEFAULT ''"],
   ]);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS clippro_trend_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      uid TEXT UNIQUE NOT NULL,
+      board TEXT NOT NULL,
+      board_label TEXT DEFAULT '',
+      item_kind TEXT DEFAULT 'video',
+      platform TEXT DEFAULT '',
+      rank INTEGER DEFAULT 0,
+      title TEXT NOT NULL,
+      author TEXT DEFAULT '',
+      cover_url TEXT DEFAULT '',
+      url TEXT DEFAULT '',
+      external_id TEXT DEFAULT '',
+      summary TEXT DEFAULT '',
+      duration_sec INTEGER DEFAULT 0,
+      duration_text TEXT DEFAULT '',
+      published_at TEXT DEFAULT '',
+      hot_value INTEGER DEFAULT 0,
+      like_count INTEGER DEFAULT 0,
+      fav_count INTEGER DEFAULT 0,
+      comment_count INTEGER DEFAULT 0,
+      coin_count INTEGER DEFAULT 0,
+      fav_rate REAL DEFAULT 0,
+      like_rate REAL DEFAULT 0,
+      viral_score INTEGER DEFAULT 0,
+      badge_text TEXT DEFAULT '',
+      tags_json TEXT DEFAULT '[]',
+      detail_json TEXT DEFAULT '{}',
+      synced_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_clippro_trends_board_rank ON clippro_trend_items(board, rank ASC);
+  `);
+  ensureCols('clippro_trend_items', [
+    ['detail_json', "TEXT DEFAULT '{}'"],
+  ]);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS clippro_fragments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      source_video_id INTEGER DEFAULT 0,
+      source_video_title TEXT DEFAULT '',
+      source_author TEXT DEFAULT '',
+      platform TEXT DEFAULT '',
+      title TEXT NOT NULL,
+      role_tag TEXT DEFAULT '高能片段',
+      start_sec REAL DEFAULT 0,
+      end_sec REAL DEFAULT 0,
+      duration_sec REAL DEFAULT 0,
+      width INTEGER DEFAULT 0,
+      height INTEGER DEFAULT 0,
+      fps REAL DEFAULT 30,
+      clip_mp4_path TEXT DEFAULT '',
+      clip_audio_path TEXT DEFAULT '',
+      pack_dir TEXT DEFAULT '',
+      pack_md_path TEXT DEFAULT '',
+      keyframes_json TEXT DEFAULT '[]',
+      transcript_excerpt TEXT DEFAULT '',
+      technique_notes TEXT DEFAULT '',
+      fx_codes_json TEXT DEFAULT '[]',
+      bpm INTEGER DEFAULT 0,
+      starred INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_clippro_fragments_video ON clippro_fragments(source_video_id);
+    CREATE INDEX IF NOT EXISTS idx_clippro_fragments_role ON clippro_fragments(role_tag);
+  `);
   ensureCols('clippro_projects', [
     ['project_kind', "TEXT DEFAULT 'video'"],
     ['target_editor', "TEXT DEFAULT 'popost'"],

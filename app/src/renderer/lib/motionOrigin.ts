@@ -456,7 +456,7 @@ export function pulseMotionElement(
 
 export async function captureRectBitmap(
   rect: ParticleRect | null | undefined,
-  timeoutMs = 75
+  timeoutMs = 220
 ): Promise<RawBgraBitmap | null> {
   if (typeof window === 'undefined' || !rect || rect.width < 24 || rect.height < 24) return null;
   const desktopCap = (window as unknown as { clipvaultDesktop?: CaptureDesktopBridge }).clipvaultDesktop?.captureRect;

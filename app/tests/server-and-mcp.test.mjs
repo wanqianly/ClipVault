@@ -200,13 +200,37 @@ describe('HTTP Server & MCP 19-Tool End-to-End Integration', () => {
     mcp.kill();
 
     const tools = toolsResp?.result?.tools || [];
-    assert.equal(tools.length, 22, `expected 22 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 39, `expected 39 MCP tools, got ${tools.length}`);
     const names = new Set(tools.map((t) => t.name));
+    assert.ok(names.has('clip_ecosystem_manifest'));
+    assert.ok(names.has('clippro_unpack_fragment'));
+    assert.ok(names.has('clippro_auto_unpack_fragments'));
+    assert.ok(names.has('clippro_list_fragments'));
+    assert.ok(names.has('clippro_sync_hot_music'));
+    assert.ok(names.has('clippro_separate_audio'));
+    assert.ok(names.has('clippro_update_benchmark_creator'));
+    assert.ok(names.has('clippro_creator_persona'));
+    assert.ok(names.has('clippro_list_video_trends'));
+    assert.ok(names.has('clippro_sync_video_trends'));
     assert.ok(names.has('clipvault_next_batch'));
     assert.ok(names.has('clipvault_extract_frames'));
     assert.ok(names.has('clipvault_extract_music'));
     assert.ok(names.has('clipvault_list_clippro_assets'));
     assert.ok(names.has('clipvault_promote_to_clippro'));
+    assert.ok(names.has('clippro_list_fx'));
+    assert.ok(names.has('clippro_get_fx_spec'));
+    assert.ok(names.has('clippro_list_video_templates'));
+    assert.ok(names.has('clippro_commit_music'));
+    assert.ok(names.has('clippro_commit_blueprint'));
+    assert.ok(names.has('clippro_export_remake_pack'));
+
+    // Also verify HTTP zero-hallucination #FX spec endpoint works for #FX03 (React Bits Aurora GLSL)
+    const fxSpecRes = await fetch(`${BASE_URL}/api/clippro/fx/FX03/spec`);
+    assert.equal(fxSpecRes.status, 200);
+    const fxSpec = await fxSpecRes.json();
+    assert.equal(fxSpec.ok, true);
+    assert.equal(fxSpec.code, '#FX03');
+    assert.ok(fxSpec.install_cmd.includes('Aurora-TS-TW'));
     assert.ok(names.has('clipvault_repair_queue'));
     assert.ok(names.has('clipvault_unfollow_creator'));
     assert.ok(names.has('clipvault_compound_list'));

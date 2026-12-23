@@ -4,6 +4,11 @@ app/node_modules/
 app/dist/
 app/release/
 app/tsconfig.tsbuildinfo
+bin/
+obj/
+.vs/
+*.user
+*.suo
 __pycache__/
 *.pyc
 
