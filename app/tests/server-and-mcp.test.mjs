@@ -200,9 +200,10 @@ describe('HTTP Server & MCP 19-Tool End-to-End Integration', () => {
     mcp.kill();
 
     const tools = toolsResp?.result?.tools || [];
-    assert.equal(tools.length, 39, `expected 39 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length, 40, `expected 40 MCP tools, got ${tools.length}`);
     const names = new Set(tools.map((t) => t.name));
     assert.ok(names.has('clip_ecosystem_manifest'));
+    assert.ok(names.has('clippro_lyria_status'));
     assert.ok(names.has('clippro_unpack_fragment'));
     assert.ok(names.has('clippro_auto_unpack_fragments'));
     assert.ok(names.has('clippro_list_fragments'));

@@ -617,6 +617,14 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'clippro_lyria_status',
+    description: '【版权红绿灯与 Lyria 3.5 原创 BGM 实记账本（只读）】查看收藏精选音乐的绿灯原创轨就绪数、待转列表、本机实记花费与今日/本月硬熔断余量（不暴露明文 API Key）。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
 ];
 
 function send(obj) {
@@ -1563,6 +1571,41 @@ async function handleToolCall(name, args = {}) {
         recipe,
         markdown,
         ...(args.list_recent ? { recent: recent.slice(0, 10) } : {}),
+      };
+    }
+
+    if (name === 'clippro_lyria_status') {
+      const cfg = store.getClipProPrefs()?.lyria_original || {};
+      const ledger = store.getLyriaLedgerSummary({
+        dailyCapUsd: cfg.daily_cap_usd ?? 0.4,
+        monthlyCapUsd: cfg.monthly_cap_usd ?? 5.0,
+        limit: 15,
+      });
+      const all = store.listClipProMusicAssets();
+      const scope = cfg.target_scope || 'favorites';
+      const inScope = all.filter((x) => {
+        if (x.curation_status === 'discard') return false;
+        if (scope === 'starred') return Boolean(x.starred);
+        if (scope === 'keep') return x.curation_status === 'keep';
+        return Boolean(x.starred) || x.curation_status === 'keep';
+      });
+      const pending = inScope.filter((x) => !(x.ai_original_path && fs.existsSync(x.ai_original_path)));
+      const ready = all.filter((x) => Boolean(x.ai_original_path && fs.existsSync(x.ai_original_path)));
+      return {
+        ok: true,
+        config: cfg,
+        ledger,
+        green_ready_count: ready.length,
+        in_scope_total: inScope.length,
+        pending_count: pending.length,
+        pending_items: pending.slice(0, 12).map((x) => ({
+          id: x.id,
+          title: x.title,
+          author: x.author,
+          bpm: x.bpm,
+          starred: Boolean(x.starred),
+          curation_status: x.curation_status,
+        })),
       };
     }
 

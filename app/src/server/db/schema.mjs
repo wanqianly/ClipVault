@@ -408,7 +408,33 @@ export function initDatabaseSchema(db) {
     ['bvid', "TEXT DEFAULT ''"],
     ['song_id', "TEXT DEFAULT ''"],
     ['scene_board', "TEXT DEFAULT ''"],
+    ['ai_original_path', "TEXT DEFAULT ''"],
+    ['ai_original_model', "TEXT DEFAULT ''"],
+    ['ai_original_prompt', "TEXT DEFAULT ''"],
+    ['ai_original_bpm', 'REAL DEFAULT 0'],
+    ['ai_original_duration_sec', 'REAL DEFAULT 0'],
+    ['ai_original_created_at', "TEXT DEFAULT ''"],
+    ['copyright_tier', "TEXT DEFAULT ''"],
   ]);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS clippro_lyria_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      music_asset_id INTEGER DEFAULT 0,
+      music_title TEXT DEFAULT '',
+      model TEXT NOT NULL,
+      cost_usd REAL DEFAULT 0.08,
+      status TEXT DEFAULT 'ok',
+      trigger_source TEXT DEFAULT 'manual',
+      key_source TEXT DEFAULT '',
+      prompt_preview TEXT DEFAULT '',
+      output_path TEXT DEFAULT '',
+      error_message TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_lyria_ledger_created ON clippro_lyria_ledger(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_lyria_ledger_music ON clippro_lyria_ledger(music_asset_id);
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS clippro_trend_items (
@@ -439,12 +465,16 @@ export function initDatabaseSchema(db) {
       badge_text TEXT DEFAULT '',
       tags_json TEXT DEFAULT '[]',
       detail_json TEXT DEFAULT '{}',
+      starred INTEGER NOT NULL DEFAULT 0,
+      starred_at TEXT DEFAULT '',
       synced_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_clippro_trends_board_rank ON clippro_trend_items(board, rank ASC);
   `);
   ensureCols('clippro_trend_items', [
     ['detail_json', "TEXT DEFAULT '{}'"],
+    ['starred', 'INTEGER NOT NULL DEFAULT 0'],
+    ['starred_at', "TEXT DEFAULT ''"],
   ]);
 
   db.exec(`

@@ -152,6 +152,15 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       beat_markers_sec: safeJsonParse(row.beat_markers_json, []),
       highlight_beats_sec: safeJsonParse(row.highlight_beats_json, []),
       mood_tags: safeJsonParse(row.mood_tags_json, []),
+      ai_original_path: row.ai_original_path || '',
+      ai_original_model: row.ai_original_model || '',
+      ai_original_prompt: row.ai_original_prompt || '',
+      ai_original_bpm: Number(row.ai_original_bpm || 0),
+      ai_original_duration_sec: Number(row.ai_original_duration_sec || 0),
+      ai_original_created_at: row.ai_original_created_at || '',
+      copyright_tier: (row.copyright_tier === 'green' || row.copyright_tier === 'yellow')
+        ? row.copyright_tier
+        : (row.ai_original_path ? 'green' : 'yellow'),
       compliance_note: row.compliance_note || MUSIC_COMPLIANCE_NOTE,
       starred: Boolean(row.starred),
       created_at: row.created_at,
@@ -498,6 +507,14 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     const beatMarkers = input.beat_markers_sec !== undefined ? normNumList(input.beat_markers_sec, 200) : safeJsonParse(existing?.beat_markers_json, []);
     const highlightBeats = input.highlight_beats_sec !== undefined ? normNumList(input.highlight_beats_sec, 48) : safeJsonParse(existing?.highlight_beats_json, []);
     const moodTags = input.mood_tags !== undefined ? normStrList(input.mood_tags, 16) : safeJsonParse(existing?.mood_tags_json, []);
+    const aiOriginalPath = String(input.ai_original_path ?? existing?.ai_original_path ?? '').trim().slice(0, 500);
+    const aiOriginalModel = String(input.ai_original_model ?? existing?.ai_original_model ?? '').trim().slice(0, 80);
+    const aiOriginalPrompt = String(input.ai_original_prompt ?? existing?.ai_original_prompt ?? '').trim().slice(0, 2000);
+    const aiOriginalBpm = Number(input.ai_original_bpm ?? existing?.ai_original_bpm ?? 0) || 0;
+    const aiOriginalDurationSec = Number(input.ai_original_duration_sec ?? existing?.ai_original_duration_sec ?? 0) || 0;
+    const aiOriginalCreatedAt = String(input.ai_original_created_at ?? existing?.ai_original_created_at ?? '').trim().slice(0, 48);
+    const rawTier = String(input.copyright_tier ?? existing?.copyright_tier ?? '').trim().toLowerCase();
+    const copyrightTier = rawTier === 'green' || rawTier === 'yellow' ? rawTier : (aiOriginalPath ? 'green' : 'yellow');
     const complianceNote = String(input.compliance_note ?? existing?.compliance_note ?? MUSIC_COMPLIANCE_NOTE).trim().slice(0, 400);
     const starred = input.starred !== undefined ? (input.starred ? 1 : 0) : Number(existing?.starred || 0);
 
@@ -510,7 +527,10 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
             recommend_score = ?, recommend_reason = ?, curation_status = ?, source_url = ?,
             chart_source = ?, chart_rank = ?, bvid = ?, song_id = ?, scene_board = ?,
             duration_sec = ?, bpm = ?, beat_confidence = ?, energy_profile_json = ?, beat_markers_json = ?,
-            highlight_beats_json = ?, mood_tags_json = ?, compliance_note = ?, starred = ?, updated_at = ?
+            highlight_beats_json = ?, mood_tags_json = ?,
+            ai_original_path = ?, ai_original_model = ?, ai_original_prompt = ?,
+            ai_original_bpm = ?, ai_original_duration_sec = ?, ai_original_created_at = ?, copyright_tier = ?,
+            compliance_note = ?, starred = ?, updated_at = ?
         WHERE id = ?
       `).run(
         sourceVideoId,
@@ -542,6 +562,13 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
         JSON.stringify(beatMarkers),
         JSON.stringify(highlightBeats),
         JSON.stringify(moodTags),
+        aiOriginalPath,
+        aiOriginalModel,
+        aiOriginalPrompt,
+        aiOriginalBpm,
+        aiOriginalDurationSec,
+        aiOriginalCreatedAt,
+        copyrightTier,
         complianceNote,
         starred,
         now,
@@ -557,8 +584,10 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
         recommend_score, recommend_reason, curation_status, source_url,
         chart_source, chart_rank, bvid, song_id, scene_board,
         duration_sec, bpm, beat_confidence, energy_profile_json, beat_markers_json, highlight_beats_json,
-        mood_tags_json, compliance_note, starred, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        mood_tags_json, ai_original_path, ai_original_model, ai_original_prompt,
+        ai_original_bpm, ai_original_duration_sec, ai_original_created_at, copyright_tier,
+        compliance_note, starred, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       slug,
       sourceVideoId,
@@ -590,6 +619,13 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       JSON.stringify(beatMarkers),
       JSON.stringify(highlightBeats),
       JSON.stringify(moodTags),
+      aiOriginalPath,
+      aiOriginalModel,
+      aiOriginalPrompt,
+      aiOriginalBpm,
+      aiOriginalDurationSec,
+      aiOriginalCreatedAt,
+      copyrightTier,
       complianceNote,
       starred,
       now,
@@ -620,6 +656,100 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       }
     }
     return removed;
+  }
+
+  // --- Lyria 3.5 Local Usage Ledger (Honest local tracking, never fabricated balances) ---
+  function recordLyriaUsage(entry = {}) {
+    const now = new Date().toISOString();
+    const res = db.prepare(`
+      INSERT INTO clippro_lyria_ledger (
+        music_asset_id, music_title, model, cost_usd, status, trigger_source,
+        key_source, prompt_preview, output_path, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      Number(entry.music_asset_id || 0),
+      String(entry.music_title || '').slice(0, 160),
+      String(entry.model || 'lyria-3.5').slice(0, 64),
+      Number(entry.cost_usd ?? 0.08) || 0,
+      String(entry.status || 'ok').slice(0, 24),
+      String(entry.trigger_source || 'manual').slice(0, 32),
+      String(entry.key_source || '').slice(0, 48),
+      String(entry.prompt_preview || '').slice(0, 280),
+      String(entry.output_path || '').slice(0, 500),
+      String(entry.error_message || '').slice(0, 400),
+      now
+    );
+    return Number(res.lastInsertRowid || 0);
+  }
+
+  function getLyriaLedgerSummary({ dailyCapUsd = 0.4, monthlyCapUsd = 5.0, limit = 20 } = {}) {
+    const rows = db.prepare('SELECT * FROM clippro_lyria_ledger ORDER BY id DESC LIMIT 500').all();
+    const bjNow = new Date(Date.now() + 8 * 3600 * 1000);
+    const todayKey = bjNow.toISOString().slice(0, 10);
+    const monthKey = bjNow.toISOString().slice(0, 7);
+
+    let todaySpendUsd = 0;
+    let todayCount = 0;
+    let monthSpendUsd = 0;
+    let monthCount = 0;
+    let totalSpendUsd = 0;
+    let totalSongs = 0;
+    let manualImportCount = 0;
+
+    for (const r of rows) {
+      if (r.status !== 'ok') continue;
+      const cost = Number(r.cost_usd || 0);
+      if (r.trigger_source === 'manual_upload' || cost <= 0) {
+        manualImportCount += 1;
+        continue;
+      }
+      totalSpendUsd += cost;
+      totalSongs += 1;
+      const bjRow = new Date(Date.parse(r.created_at) + 8 * 3600 * 1000);
+      const rowDay = Number.isNaN(bjRow.getTime()) ? '' : bjRow.toISOString().slice(0, 10);
+      const rowMonth = Number.isNaN(bjRow.getTime()) ? '' : bjRow.toISOString().slice(0, 7);
+      if (rowDay === todayKey) {
+        todaySpendUsd += cost;
+        todayCount += 1;
+      }
+      if (rowMonth === monthKey) {
+        monthSpendUsd += cost;
+        monthCount += 1;
+      }
+    }
+
+    const round2 = (n) => Math.round(n * 100) / 100;
+    return {
+      scope_note: '本机 ClipPro 实记成功调用账本（不含其他设备/网页消耗；官方真实剩余赠金请点右侧直达账单）',
+      today_date_bj: todayKey,
+      month_bj: monthKey,
+      today_count: todayCount,
+      today_spend_usd: round2(todaySpendUsd),
+      today_remaining_usd: round2(Math.max(0, Number(dailyCapUsd || 0.4) - todaySpendUsd)),
+      daily_cap_usd: round2(Number(dailyCapUsd || 0.4)),
+      daily_cap_reached: todaySpendUsd + 0.001 >= Number(dailyCapUsd || 0.4),
+      month_count: monthCount,
+      month_spend_usd: round2(monthSpendUsd),
+      month_remaining_usd: round2(Math.max(0, Number(monthlyCapUsd || 5.0) - monthSpendUsd)),
+      monthly_cap_usd: round2(Number(monthlyCapUsd || 5.0)),
+      monthly_cap_reached: monthSpendUsd + 0.001 >= Number(monthlyCapUsd || 5.0),
+      total_songs_generated: totalSongs,
+      total_spend_usd: round2(totalSpendUsd),
+      manual_import_count: manualImportCount,
+      recent: rows.slice(0, Math.max(1, Math.min(50, Number(limit || 20)))).map((r) => ({
+        id: r.id,
+        music_asset_id: Number(r.music_asset_id || 0),
+        music_title: r.music_title || '',
+        model: r.model || '',
+        cost_usd: Number(r.cost_usd || 0),
+        status: r.status || 'ok',
+        trigger_source: r.trigger_source || 'manual',
+        key_source: r.key_source || '',
+        output_path: r.output_path || '',
+        error_message: r.error_message || '',
+        created_at: r.created_at,
+      })),
+    };
   }
 
   // --- Live Video & Creator Trend Charts ---
@@ -653,6 +783,8 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       badge_text: row.badge_text || '',
       tags: safeJsonParse(row.tags_json, []),
       detail: safeJsonParse(row.detail_json, {}),
+      starred: Boolean(row.starred),
+      starred_at: row.starred_at || '',
       synced_at: row.synced_at || '',
     };
   };
@@ -660,9 +792,11 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
   function listClipProTrendItems(filters = {}) {
     const board = String(filters.board || 'all').trim().toLowerCase();
     const q = String(filters.q || '').trim().toLowerCase();
-    const rows = board && board !== 'all'
-      ? db.prepare('SELECT * FROM clippro_trend_items WHERE board = ? ORDER BY rank ASC, viral_score DESC').all(board)
-      : db.prepare('SELECT * FROM clippro_trend_items ORDER BY viral_score DESC, rank ASC').all();
+    const rows = board === 'starred'
+      ? db.prepare('SELECT * FROM clippro_trend_items WHERE starred = 1 ORDER BY starred_at DESC, viral_score DESC').all()
+      : board && board !== 'all'
+        ? db.prepare('SELECT * FROM clippro_trend_items WHERE board = ? ORDER BY starred DESC, rank ASC, viral_score DESC').all(board)
+        : db.prepare('SELECT * FROM clippro_trend_items ORDER BY starred DESC, viral_score DESC, rank ASC').all();
     return rows.map(hydrateTrend).filter((it) => {
       if (!q) return true;
       const d = it.detail || {};
@@ -674,24 +808,29 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
   function replaceClipProTrendItems(items = [], syncedBoards = []) {
     const now = new Date().toISOString();
     const boardsToClear = [...new Set((Array.isArray(syncedBoards) && syncedBoards.length ? syncedBoards : items.map((x) => x.board)).filter(Boolean))];
-    // Preserve any existing Agent-enriched or fetched deep details keyed by uid
+    // Preserve Agent-enriched details AND starred protection so starred items NEVER disappear on refresh!
     const prevDetailMap = new Map();
+    const prevStarMap = new Map();
     for (const b of boardsToClear) {
-      const prevRows = db.prepare('SELECT uid, detail_json FROM clippro_trend_items WHERE board = ?').all(String(b));
+      const prevRows = db.prepare('SELECT uid, detail_json, starred, starred_at FROM clippro_trend_items WHERE board = ?').all(String(b));
       for (const r of prevRows) {
         const parsed = safeJsonParse(r.detail_json, null);
         if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
           prevDetailMap.set(r.uid, parsed);
         }
+        if (Number(r.starred) === 1) {
+          prevStarMap.set(r.uid, { starred: 1, starred_at: r.starred_at || now });
+        }
       }
     }
-    const delBoard = db.prepare('DELETE FROM clippro_trend_items WHERE board = ?');
+    // Only clear UNSTARRED rows; starred items remain permanently protected across every refresh!
+    const delBoard = db.prepare('DELETE FROM clippro_trend_items WHERE board = ? AND starred = 0');
     const ins = db.prepare(`
       INSERT OR REPLACE INTO clippro_trend_items (
         uid, board, board_label, item_kind, platform, rank, title, author, cover_url, url, external_id,
         summary, duration_sec, duration_text, published_at, hot_value, like_count, fav_count,
-        comment_count, coin_count, fav_rate, like_rate, viral_score, badge_text, tags_json, detail_json, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        comment_count, coin_count, fav_rate, like_rate, viral_score, badge_text, tags_json, detail_json, starred, starred_at, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -701,6 +840,7 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
         const uid = String(it.uid).slice(0, 120);
         const incomingDetail = it.detail && typeof it.detail === 'object' ? it.detail : {};
         const prevDetail = prevDetailMap.get(uid);
+        const prevStar = prevStarMap.get(uid);
         const mergedDetail = prevDetail && prevDetail.source === 'agent'
           ? { ...incomingDetail, ...prevDetail, source: 'agent' }
           : prevDetail && prevDetail.readme_excerpt && !incomingDetail.readme_excerpt
@@ -733,6 +873,8 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
           String(it.badge_text || '').slice(0, 48),
           JSON.stringify(Array.isArray(it.tags) ? it.tags.slice(0, 6) : []),
           JSON.stringify(mergedDetail || {}),
+          prevStar ? 1 : (it.starred ? 1 : 0),
+          prevStar ? prevStar.starred_at : (it.starred ? now : ''),
           now
         );
       }
@@ -742,6 +884,17 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       throw err;
     }
     return listClipProTrendItems();
+  }
+
+  function toggleClipProTrendStar(uid, starred) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return null;
+    const row = db.prepare('SELECT * FROM clippro_trend_items WHERE uid = ?').get(cleanUid);
+    if (!row) return null;
+    const nextStar = starred !== undefined ? (starred ? 1 : 0) : (Number(row.starred) === 1 ? 0 : 1);
+    const nextAt = nextStar ? new Date().toISOString() : '';
+    db.prepare('UPDATE clippro_trend_items SET starred = ?, starred_at = ? WHERE uid = ?').run(nextStar, nextAt, cleanUid);
+    return hydrateTrend(db.prepare('SELECT * FROM clippro_trend_items WHERE uid = ?').get(cleanUid));
   }
 
   function updateClipProTrendDetail(uid, detailPatch = {}) {
@@ -1263,9 +1416,12 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     updateClipProMusicAsset,
     deleteClipProMusicAsset,
     purgeUncuratedRadarMusic,
+    recordLyriaUsage,
+    getLyriaLedgerSummary,
     listClipProTrendItems,
     replaceClipProTrendItems,
     updateClipProTrendDetail,
+    toggleClipProTrendStar,
     listClipProProjects,
     getClipProProjectById,
     upsertClipProProject,

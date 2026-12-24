@@ -1374,6 +1374,7 @@ function shutdown() {
   clearInterval(sseHeartbeatTimer);
   clearInterval(musicRadarTimer);
   clearInterval(trendsRadarTimer);
+  clearInterval(lyriaOriginalTimer);
   if (inboxWatchTimer) clearTimeout(inboxWatchTimer);
   try { watcher?.close(); } catch {}
   for (const res of sseClients) { try { res.end(); } catch {} }
@@ -1433,6 +1434,30 @@ async function maybeRunScheduledTrendsRadar() {
 const trendsRadarTimer = setInterval(() => { void maybeRunScheduledTrendsRadar(); }, 60 * 60 * 1000);
 trendsRadarTimer.unref?.();
 
+let lyriaOriginalRunning = false;
+async function maybeRunScheduledLyriaOriginal() {
+  if (lyriaOriginalRunning) return;
+  try {
+    const cfg = store.getClipProPrefs()?.lyria_original || {};
+    if (!cfg.auto_generate_enabled) return;
+    const intervalHours = Math.max(1, Math.min(168, Number(cfg.interval_hours || 24) || 24));
+    const lastMs = cfg.last_run_at ? Date.parse(cfg.last_run_at) : 0;
+    if (lastMs && Date.now() - lastMs < intervalHours * 3600 * 1000) return;
+    lyriaOriginalRunning = true;
+    await fetch(`http://${HOST}:${PORT}/api/clippro/music/lyria-batch-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trigger_source: 'scheduled' }),
+    });
+  } catch {
+    // Non-fatal scheduled Lyria check
+  } finally {
+    lyriaOriginalRunning = false;
+  }
+}
+const lyriaOriginalTimer = setInterval(() => { void maybeRunScheduledLyriaOriginal(); }, 60 * 60 * 1000);
+lyriaOriginalTimer.unref?.();
+
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
@@ -1441,4 +1466,5 @@ server.listen(PORT, HOST, () => {
   scanInbox();
   setTimeout(() => { void maybeRunDailyMusicRadar(); }, 18_000).unref?.();
   setTimeout(() => { void maybeRunScheduledTrendsRadar(); }, 35_000).unref?.();
+  setTimeout(() => { void maybeRunScheduledLyriaOriginal(); }, 52_000).unref?.();
 });

@@ -586,11 +586,373 @@ export function createClipProAssetsRoutes(opts = {}) {
       return true;
     }
 
-    // Unified Video-Making BGM Listening Deck API (4 video-creation scene boards + video-penetrated tracks, pure audio intelligence!)
+    // Unified Video-Making BGM Listening Deck API (4 video-creation scene boards + video-penetrated + isolated CC0 & My Original pools!)
+    // --- Lyria 3.5 Original BGM & CC0 Pool Helpers ---
+    const LYRIA_KEY_FILE = path.join(CLIPPRO_DIR, 'lyria_api_key.local');
+    const LYRIA_ORIGINAL_DIR = path.join(CLIPPRO_DIR, 'personal_assets', 'music', 'original');
+    const CC0_POOL_DIR = path.join(CLIPPRO_DIR, 'personal_assets', 'music', 'cc0_pool');
+    let lyriaKeyProbeCache = { at: 0, data: null };
+
+    function classifyMusicEcosystem(item = {}) {
+      const scene = String(item.scene_board || '').trim().toLowerCase();
+      if (scene === 'cc0_free') {
+        return {
+          id: 'cc0',
+          label: '🟢 CC0免版权',
+          short: 'CC0 · 7平台通发',
+          cls: 'bg-emerald-500/14 border-emerald-500/40 text-emerald-700 dark:text-emerald-300',
+          safe_platforms: ['抖音', 'B站', '小红书', '微信视频号', '快手', '知乎', '西瓜视频'],
+          note: '全球 CC0 / 免版税可商用：1 个 MP4 通发全 7 平台，零静音、零版权投诉风险',
+        };
+      }
+      if (scene === 'my_original') {
+        return {
+          id: 'original',
+          label: '✨ 我的原创',
+          short: '原创 · 7平台通发',
+          cls: 'bg-fuchsia-500/14 border-fuchsia-500/40 text-fuchsia-700 dark:text-fuchsia-300',
+          safe_platforms: ['抖音', 'B站', '小红书', '微信视频号', '快手', '知乎', '西瓜视频'],
+          note: '独立原创曲：音频指纹空白，1 个 MP4 通发全 7 平台（AI 创作按平台规范勾选 AI 声明）',
+        };
+      }
+      const hay = `${item.chart_source || ''} ${item.viral_period || ''} ${item.platform || ''} ${item.source_url || ''} ${item.recommend_reason || ''}`.toLowerCase();
+      const hasByte = /抖音|剪映|汽水|西瓜|头条|douyin|jianying|bytedance/.test(hay);
+      const hasTencent = /酷狗|qq音乐|qq-|酷我|腾讯|视频号|kugou|qq_/.test(hay);
+      const hasNetease = /网易|云音乐|netease|music\.163/.test(hay);
+      const hasKuaishou = /快手|kuaishou/.test(hay);
+
+      if (hasByte && !hasTencent && !hasNetease) {
+        return {
+          id: 'bytedance',
+          label: '🎵 字节系',
+          short: '字节系 · 抖/西稳',
+          cls: 'bg-sky-500/12 border-sky-400/40 text-sky-700 dark:text-sky-300',
+          safe_platforms: ['抖音', '西瓜视频'],
+          note: '字节跳动曲库体系（抖音/剪映/汽水）：发抖音/西瓜非商单较稳；跨发 B站 / 微信视频号 / 小红书慎用（易静音或侵权）',
+        };
+      }
+      if (hasTencent && !hasNetease) {
+        return {
+          id: 'tencent',
+          label: '🎶 腾讯系',
+          short: hasByte ? '腾讯/字节热曲' : '腾讯系 · 慎跨B站',
+          cls: 'bg-amber-500/12 border-amber-400/40 text-amber-700 dark:text-amber-300',
+          safe_platforms: ['抖音', '快手', '微信视频号(需核曲库)'],
+          note: '腾讯音乐体系（QQ音乐/酷狗）：商业版权较严，跨发 B站 / 小红书 / 商业接单高危',
+        };
+      }
+      if (hasNetease) {
+        return {
+          id: 'netease',
+          label: '💿 网易系',
+          short: hasByte ? '网易/字节热曲' : '网易系 · 跨平台高危',
+          cls: 'bg-rose-500/12 border-rose-400/40 text-rose-700 dark:text-rose-300',
+          safe_platforms: ['抖音(需核曲库)', '快手'],
+          note: '网易云 / 独立音乐人版权体系：跨发 B站 / 微信视频号 / 小红书 / 西瓜激励极易触发版权检测',
+        };
+      }
+      if (hasKuaishou) {
+        return {
+          id: 'kuaishou',
+          label: '⚡ 快手系',
+          short: '快手系 · 慎跨平台',
+          cls: 'bg-orange-500/12 border-orange-400/40 text-orange-700 dark:text-orange-300',
+          safe_platforms: ['快手', '抖音'],
+          note: '快手短视频曲库：跨发 B站 / 视频号 / 小红书慎用',
+        };
+      }
+      return {
+        id: 'video_orig',
+        label: '💎 原片原声',
+        short: '原片穿透 · 需核版权',
+        cls: 'bg-slate-500/12 border-slate-400/35 text-slate-700 dark:text-slate-300',
+        safe_platforms: [],
+        note: '来自视频原片穿透：跨发 7 平台前请核实原曲归属，或换用「🟢 CC0免版权 / ✨ 我的原创」池',
+      };
+    }
+
+    async function analyzeLocalMusicFile(absPath) {
+      if (!absPath || !fs.existsSync(absPath)) return {};
+      try {
+        const res = await runAppToolPython({
+          appRoot: APP_ROOT,
+          scriptName: 'clippro_hot_music_radar.py',
+          args: ['--analyze-file', absPath],
+          timeoutMs: 90_000,
+        });
+        return res && res.ok ? res : {};
+      } catch {
+        return {};
+      }
+    }
+
+    function buildLyriaInstrumentalPrompt(item = {}) {
+      const rawBpm = Math.round(Number(item.bpm || 0));
+      const scene = String(item.scene_board || '').trim().toLowerCase();
+      const dur = Number(item.duration_sec || 0);
+      const vStart = Number(item.viral_start_sec || 0);
+      const vEnd = Number(item.viral_end_sec || 0);
+      const bpm = Math.max(70, Math.min(176, rawBpm > 0 ? rawBpm : (scene === 'instrumental' || scene === 'vlog_mood' ? 98 : 122)));
+      const targetSec = dur >= 45 && dur <= 150 ? Math.round(dur) : dur > 150 ? 110 : 90;
+      const styles = {
+        douyin_cut: 'high-impact modern electronic beat-sync soundtrack, crisp punchy kick drums, tight snare snaps, driving sub-bass, gleaming synth hooks, engineered for rhythmic short-video edits and motion transitions',
+        tech_edm: 'futuristic sleek tech showcase electronic track, polished arpeggiated synthesizers, deep clean sub-bass, crisp hi-hat grooves, Apple keynote & motion-graphics energy',
+        vlog_mood: 'cinematic atmospheric indie-electronic and warm acoustic-hybrid instrumental, lush Rhodes keys, subtle warmth, emotive chord progression, crisp modern drums',
+        instrumental: 'clean refined minimalist instrumental underscore, warm piano and airy plucked synths, gentle steady pulse, leaving clear midrange space for voiceover',
+        penetrated: 'modern cinematic beat-driven electronic-pop instrumental with crisp percussive transients, punchy low-end groove, and clear rhythmic downbeats for video editing',
+      };
+      const styleDesc = styles[scene] || styles.douyin_cut;
+      const dropAt = vEnd > vStart && vEnd > 5 ? Math.max(10, Math.min(42, Math.round(vStart >= 8 ? vStart : 16))) : 16;
+      const structure =
+        vEnd > vStart && vEnd > 5
+          ? `Build crisp rhythmic tension in the intro and unleash an unmistakable high-energy peak drop around 0:${String(dropAt).padStart(2, '0')} with strong downbeat accents every bar for clean visual cuts.`
+          : 'Open with an immediate 4-bar hooky motif, build clean momentum into a bright rhythmic drop around 0:16, include a brief breathable bridge, and resolve into a second punchy climax.';
+      const moodMap = [
+        ['高燃', 'energetic uplifting'],
+        ['科技', 'futuristic high-tech'],
+        ['卡点', 'sharp beat-sync rhythmic'],
+        ['暗黑', 'moody dark cinematic'],
+        ['情绪', 'emotional atmospheric'],
+        ['氛围', 'lush ambient'],
+        ['复古', 'retro synthwave'],
+        ['治愈', 'warm comforting'],
+        ['爽感', 'adrenaline-pumping'],
+        ['高级', 'sleek luxury minimalist'],
+      ];
+      const hay = `${(Array.isArray(item.mood_tags) ? item.mood_tags.join(' ') : '')} ${item.recommend_reason || ''}`;
+      const moods = moodMap.filter(([zh]) => hay.includes(zh)).map(([, en]) => en).slice(0, 4);
+      const moodClause = moods.length ? `Mood & texture: ${moods.join(', ')}.` : 'Mood & texture: crisp, catchy, contemporary, high-craft studio polish.';
+      return `Create a 100% original, royalty-safe ${targetSec}-second instrumental track at exactly ${bpm} BPM. Style: ${styleDesc}. ${moodClause} Structure: ${structure} Strict rules: PURE INSTRUMENTAL ONLY — strictly NO vocals, NO singing, NO humming, NO spoken words, NO vocal chops. Mastering: clean studio stereo mix, punchy kick and snare transients for easy video beat-cutting, balanced headroom.`;
+    }
+
+    async function probeLyriaKeyCached(force = false) {
+      if (!force && lyriaKeyProbeCache.data && Date.now() - lyriaKeyProbeCache.at < 60_000) {
+        return lyriaKeyProbeCache.data;
+      }
+      try {
+        const resProbe = await runAppToolPython({
+          appRoot: APP_ROOT,
+          scriptName: 'clippro_lyria_original.py',
+          args: ['--probe-key', '--key-file', LYRIA_KEY_FILE],
+          timeoutMs: 12_000,
+        });
+        lyriaKeyProbeCache = { at: Date.now(), data: resProbe };
+        return resProbe;
+      } catch {
+        return { ok: false, configured: false, source: 'none', masked: '', proxy_detected: false, model: 'lyria-3.5', unit_cost_usd: 0.08 };
+      }
+    }
+
+    function isMusicInLyriaScope(m, scope = 'favorites') {
+      if (!m || m.curation_status === 'discard') return false;
+      if (scope === 'starred') return Boolean(m.starred);
+      if (scope === 'keep') return m.curation_status === 'keep';
+      return Boolean(m.starred) || m.curation_status === 'keep';
+    }
+
+    function computeCreditDaysLeft(expiresAt = '') {
+      const s = String(expiresAt || '').trim();
+      if (!s) return null;
+      const ms = Date.parse(s.length === 10 ? `${s}T23:59:59+08:00` : s);
+      if (Number.isNaN(ms)) return null;
+      return Math.ceil((ms - Date.now()) / 86_400_000);
+    }
+
+    async function buildLyriaStatusPayload(forceKeyProbe = false) {
+      const prefs = store.getClipProPrefs()?.lyria_original || {};
+      const keyProbe = await probeLyriaKeyCached(forceKeyProbe);
+      const ledger = store.getLyriaLedgerSummary({
+        dailyCapUsd: prefs.daily_cap_usd ?? 0.4,
+        monthlyCapUsd: prefs.monthly_cap_usd ?? 5.0,
+        limit: 20,
+      });
+      const allSaved = store.listClipProMusicAssets();
+      const scope = prefs.target_scope || 'favorites';
+      const inScope = allSaved.filter((x) => isMusicInLyriaScope(x, scope));
+      const pending = inScope.filter((x) => !(x.ai_original_path && fs.existsSync(x.ai_original_path)));
+      const ready = allSaved.filter((x) => Boolean(x.ai_original_path && fs.existsSync(x.ai_original_path)));
+      const daysLeft = computeCreditDaysLeft(prefs.credit_expires_at);
+      return {
+        ok: true,
+        key: {
+          configured: Boolean(keyProbe.configured),
+          source: keyProbe.source || 'none',
+          masked: keyProbe.masked || '',
+          proxy_detected: Boolean(keyProbe.proxy_detected),
+          model: keyProbe.model || 'lyria-3.5',
+          unit_cost_usd: Number(keyProbe.unit_cost_usd || 0.08),
+          has_local_key_file: fs.existsSync(LYRIA_KEY_FILE),
+        },
+        config: {
+          auto_generate_enabled: Boolean(prefs.auto_generate_enabled),
+          target_scope: scope,
+          interval_hours: Number(prefs.interval_hours || 24),
+          max_per_run: Number(prefs.max_per_run || 2),
+          daily_cap_usd: Number(prefs.daily_cap_usd ?? 0.4),
+          monthly_cap_usd: Number(prefs.monthly_cap_usd ?? 5.0),
+          credit_total_usd: Number(prefs.credit_total_usd ?? 300),
+          credit_expires_at: String(prefs.credit_expires_at || ''),
+          credit_days_left: daysLeft,
+          last_run_at: String(prefs.last_run_at || ''),
+          last_run_summary: String(prefs.last_run_summary || ''),
+        },
+        ledger,
+        queue: {
+          in_scope_total: inScope.length,
+          pending_count: pending.length,
+          ready_count: ready.length,
+          pending_items: pending.slice(0, 12).map((x) => ({
+            id: x.id,
+            title: x.title,
+            author: x.author,
+            bpm: x.bpm,
+            starred: Boolean(x.starred),
+            curation_status: x.curation_status,
+          })),
+        },
+        official_links: {
+          ai_studio_spend: 'https://aistudio.google.com/spend',
+          cloud_billing_reports: 'https://console.cloud.google.com/billing/reports',
+          gemini_web_music: 'https://gemini.google.com/app',
+        },
+      };
+    }
+
+    async function runLyriaForSingleAsset(asset, { promptOverride = '', triggerSource = 'manual', model = 'lyria-3.5' } = {}) {
+      const prefs = store.getClipProPrefs()?.lyria_original || {};
+      const ledger = store.getLyriaLedgerSummary({
+        dailyCapUsd: prefs.daily_cap_usd ?? 0.4,
+        monthlyCapUsd: prefs.monthly_cap_usd ?? 5.0,
+      });
+      if (ledger.daily_cap_reached) {
+        const msg = `已达今日硬熔断上限（$${ledger.today_spend_usd.toFixed(2)} / $${ledger.daily_cap_usd.toFixed(2)}），已拦截调用`;
+        store.recordLyriaUsage({
+          music_asset_id: asset.id,
+          music_title: asset.title,
+          model,
+          cost_usd: 0,
+          status: 'blocked',
+          trigger_source: triggerSource,
+          error_message: msg,
+        });
+        return { ok: false, statusCode: 429, error: msg, blocked: true };
+      }
+      if (ledger.monthly_cap_reached) {
+        const msg = `已达本月硬熔断上限（$${ledger.month_spend_usd.toFixed(2)} / $${ledger.monthly_cap_usd.toFixed(2)}），已拦截调用`;
+        store.recordLyriaUsage({
+          music_asset_id: asset.id,
+          music_title: asset.title,
+          model,
+          cost_usd: 0,
+          status: 'blocked',
+          trigger_source: triggerSource,
+          error_message: msg,
+        });
+        return { ok: false, statusCode: 429, error: msg, blocked: true };
+      }
+
+      fs.mkdirSync(LYRIA_ORIGINAL_DIR, { recursive: true });
+      const explicitPrompt = String(promptOverride || '').trim();
+      const refAudioAbs =
+        (asset.instrumental_path && fs.existsSync(asset.instrumental_path) && asset.instrumental_path) ||
+        resolveMediaAbs(MEDIA_DIR, asset.audio_path || '') ||
+        (asset.audio_path && fs.existsSync(asset.audio_path) ? asset.audio_path : '');
+      const fallbackPrompt = explicitPrompt || buildLyriaInstrumentalPrompt(asset);
+      const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+      const safeStem = safeAssetFilename(asset.title || `music_${asset.id}`, 28);
+      const outPath = path.join(LYRIA_ORIGINAL_DIR, `lyria_${asset.id}_${safeStem}_${stamp}.mp3`);
+
+      const pyArgs = [
+        '--key-file', LYRIA_KEY_FILE,
+        '--model', model,
+        ...(explicitPrompt ? ['--prompt', explicitPrompt] : []),
+        ...(refAudioAbs ? ['--reference-audio', refAudioAbs] : []),
+        '--meta-json', JSON.stringify({
+          bpm: asset.bpm || 0,
+          scene_board: asset.scene_board || '',
+          duration_sec: asset.duration_sec || 0,
+          viral_start_sec: asset.viral_start_sec || 0,
+          viral_end_sec: asset.viral_end_sec || 0,
+          mood_tags: asset.mood_tags || [],
+          recommend_reason: asset.recommend_reason || '',
+        }),
+        '--out', outPath,
+      ];
+
+      const pyRes = await runAppToolPython({
+        appRoot: APP_ROOT,
+        scriptName: 'clippro_lyria_original.py',
+        args: pyArgs,
+        timeoutMs: 280_000,
+      });
+      const prompt = String(pyRes?.prompt || fallbackPrompt);
+
+      if (!pyRes?.ok || !pyRes.output_path || !fs.existsSync(pyRes.output_path)) {
+        const errMsg = String(pyRes?.error || 'Lyria 生成失败');
+        store.recordLyriaUsage({
+          music_asset_id: asset.id,
+          music_title: asset.title,
+          model,
+          cost_usd: 0,
+          status: 'failed',
+          trigger_source: triggerSource,
+          key_source: pyRes?.key_source || '',
+          prompt_preview: prompt.slice(0, 260),
+          error_message: errMsg,
+        });
+        return { ok: false, statusCode: 502, error: errMsg };
+      }
+
+      const nowIso = new Date().toISOString();
+      const updated = store.updateClipProMusicAsset(asset.id, {
+        ai_original_path: pyRes.output_path,
+        ai_original_model: pyRes.model || model,
+        ai_original_prompt: prompt,
+        ai_original_bpm: Number(pyRes.bpm || asset.bpm || 0),
+        ai_original_duration_sec: Number(pyRes.duration_sec || 0),
+        ai_original_created_at: nowIso,
+        copyright_tier: 'green',
+      });
+      store.recordLyriaUsage({
+        music_asset_id: asset.id,
+        music_title: asset.title,
+        model: pyRes.model || model,
+        cost_usd: Number(pyRes.cost_usd ?? 0.08),
+        status: 'ok',
+        trigger_source: triggerSource,
+        key_source: pyRes.key_source || '',
+        prompt_preview: prompt.slice(0, 260),
+        output_path: pyRes.output_path,
+      });
+      broadcast('vault_updated', { reason: 'clippro_music_original_ready', id: asset.id });
+      return {
+        ok: true,
+        statusCode: 200,
+        music_asset: updated,
+        ai_original_url: toClipProFileUrl(pyRes.output_path) || '',
+        ai_original_abs_path: pyRes.output_path,
+        cost_usd: Number(pyRes.cost_usd ?? 0.08),
+        duration_sec: Number(pyRes.duration_sec || 0),
+        elapsed_ms: Number(pyRes.elapsed_ms || 0),
+        key_source: pyRes.key_source || '',
+      };
+    }
+
     if (method === 'GET' && pathname === '/api/clippro/music-hub') {
+      fs.mkdirSync(CC0_POOL_DIR, { recursive: true });
+      fs.mkdirSync(LYRIA_ORIGINAL_DIR, { recursive: true });
       const q = String(urlObj.searchParams.get('q') || '').trim().toLowerCase();
       const statusFilter = String(urlObj.searchParams.get('curation_status') || 'all').trim().toLowerCase();
       const sceneFilter = String(urlObj.searchParams.get('scene_board') || 'all').trim().toLowerCase();
+      const clipproPrefs = store.getClipProPrefs() || {};
+      const boardPinsMap = clipproPrefs.music_board_pins || {};
+      const pinnedBoardsForId = (id) => {
+        const num = Number(id || 0);
+        if (!num) return [];
+        return Object.entries(boardPinsMap)
+          .filter(([, ids]) => Array.isArray(ids) && ids.includes(num))
+          .map(([b]) => b);
+      };
       const savedAssets = store.listClipProMusicAssets();
       const savedByVideoId = new Map();
       const savedByKey = new Map();
@@ -606,18 +968,31 @@ export function createClipProAssetsRoutes(opts = {}) {
         const audioAbs = resolveMediaAbs(MEDIA_DIR, a.audio_path) || (a.audio_path && fs.existsSync(a.audio_path) ? a.audio_path : '');
         const instAbs = a.instrumental_path && fs.existsSync(a.instrumental_path) ? a.instrumental_path : '';
         const vocAbs = a.vocals_path && fs.existsSync(a.vocals_path) ? a.vocals_path : '';
+        const aiOrigAbs = a.ai_original_path && fs.existsSync(a.ai_original_path) ? a.ai_original_path : '';
         const inferredScene = a.scene_board || (a.source_video_id > 0 || String(a.slug || '').startsWith('qmus_') ? 'penetrated' : 'douyin_cut');
+        const isIsolatedGreenPool = inferredScene === 'cc0_free' || inferredScene === 'my_original';
+        const effectiveTier = isIsolatedGreenPool || aiOrigAbs ? 'green' : (a.copyright_tier === 'green' ? 'green' : 'yellow');
+        const eco = classifyMusicEcosystem({ ...a, scene_board: inferredScene });
+        const pBoards = pinnedBoardsForId(a.id);
+        // Backwards compatibility: if legacy starred=true and not yet in any board_pins, treat as pinned in its home board
+        if (a.starred && !pBoards.includes(inferredScene)) pBoards.push(inferredScene);
         combined.push({
           ...a,
           scene_board: inferredScene,
-          code: `#M${String(mIdx).padStart(2, '0')}`,
+          code: inferredScene === 'cc0_free' ? `#C${String(mIdx).padStart(2, '0')}` : inferredScene === 'my_original' ? `#O${String(mIdx).padStart(2, '0')}` : `#M${String(mIdx).padStart(2, '0')}`,
           origin: 'clippro_saved',
           audio_abs_path: audioAbs,
           instrumental_abs_path: instAbs,
           vocals_abs_path: vocAbs,
+          ai_original_abs_path: aiOrigAbs,
           audio_url: a.audio_path?.startsWith('/api/media/') ? a.audio_path : toClipProFileUrl(a.audio_path) || a.audio_path || '',
           instrumental_url: instAbs ? toClipProFileUrl(a.instrumental_path) || '' : '',
           vocals_url: vocAbs ? toClipProFileUrl(a.vocals_path) || '' : '',
+          ai_original_url: aiOrigAbs ? toClipProFileUrl(a.ai_original_path) || '' : '',
+          copyright_tier: effectiveTier,
+          ecosystem: eco,
+          pinned_boards: pBoards,
+          suggested_lyria_prompt: a.ai_original_prompt || buildLyriaInstrumentalPrompt({ ...a, scene_board: inferredScene }),
         });
       }
 
@@ -633,7 +1008,7 @@ export function createClipProAssetsRoutes(opts = {}) {
         const vEnd = Number(m.viral_end_sec || 0);
         const autoRec = Math.min(96, Math.max(58, Math.round(62 + (bpmNum >= 85 && bpmNum <= 155 ? 14 : 6) + Math.min(14, beatConf * 20) + (Number(v.digg_count || 0) >= 5000 ? 8 : 0))));
         const audioAbs = resolveMediaAbs(MEDIA_DIR, m.local_audio_path || '');
-        combined.push({
+        const draftObj = {
           id: 0,
           source_video_id: v.id,
           source_video_key: v.video_key,
@@ -651,6 +1026,15 @@ export function createClipProAssetsRoutes(opts = {}) {
           vocals_path: '',
           vocals_abs_path: '',
           vocals_url: '',
+          ai_original_path: '',
+          ai_original_abs_path: '',
+          ai_original_url: '',
+          ai_original_model: '',
+          ai_original_prompt: '',
+          ai_original_bpm: 0,
+          ai_original_duration_sec: 0,
+          ai_original_created_at: '',
+          copyright_tier: 'yellow',
           published_at: v.published_at || v.collected_at || '',
           viral_period: v.collected_at ? `${String(v.collected_at).slice(0, 7)} 热门期` : '',
           viral_start_sec: vStart,
@@ -669,14 +1053,18 @@ export function createClipProAssetsRoutes(opts = {}) {
           mood_tags: Array.isArray(v.tags) ? v.tags.slice(0, 5) : [],
           digg_count: Number(v.digg_count || 0),
           starred: false,
-        });
+        };
+        draftObj.ecosystem = classifyMusicEcosystem(draftObj);
+        draftObj.pinned_boards = [];
+        draftObj.suggested_lyria_prompt = buildLyriaInstrumentalPrompt(draftObj);
+        combined.push(draftObj);
       }
 
       const filtered = combined.filter((item) => {
         if (statusFilter && statusFilter !== 'all' && item.curation_status !== statusFilter) return false;
         if (sceneFilter && sceneFilter !== 'all' && item.scene_board !== sceneFilter) return false;
         if (!q) return true;
-        const hay = `${item.code} ${item.title} ${item.author} ${item.platform} ${item.scene_board || ''} ${item.chart_source || ''} ${item.viral_period || ''} ${item.recommend_reason || ''} ${(item.mood_tags || []).join(' ')}`.toLowerCase();
+        const hay = `${item.code} ${item.title} ${item.author} ${item.platform} ${item.scene_board || ''} ${item.chart_source || ''} ${item.viral_period || ''} ${item.recommend_reason || ''} ${item.ecosystem?.label || ''} ${(item.mood_tags || []).join(' ')}`.toLowerCase();
         return hay.includes(q);
       });
       filtered.sort(
@@ -687,25 +1075,37 @@ export function createClipProAssetsRoutes(opts = {}) {
           (b.digg_count || 0) - (a.digg_count || 0)
       );
 
-      const radarPrefs = store.getClipProPrefs()?.music_radar || {};
+      const radarPrefs = clipproPrefs.music_radar || {};
+      const lyriaStatus = await buildLyriaStatusPayload(false);
+      const hotOnly = combined.filter((x) => x.scene_board !== 'cc0_free' && x.scene_board !== 'my_original');
       const sceneCounts = {
-        all: combined.length,
+        all: hotOnly.length,
         douyin_cut: combined.filter((x) => x.scene_board === 'douyin_cut').length,
         tech_edm: combined.filter((x) => x.scene_board === 'tech_edm').length,
         vlog_mood: combined.filter((x) => x.scene_board === 'vlog_mood').length,
         instrumental: combined.filter((x) => x.scene_board === 'instrumental').length,
         penetrated: combined.filter((x) => x.scene_board === 'penetrated').length,
+        cc0_free: combined.filter((x) => x.scene_board === 'cc0_free').length,
+        my_original: combined.filter((x) => x.scene_board === 'my_original').length,
       };
       sendJson(res, 200, {
         ok: true,
         items: filtered,
         total: filtered.length,
+        cc0_pool_dir: CC0_POOL_DIR,
+        original_pool_dir: LYRIA_ORIGINAL_DIR,
+        board_pins: boardPinsMap,
         counts: {
           all: combined.length,
+          hot_all: hotOnly.length,
+          favorites: combined.filter((x) => (Boolean(x.starred) || x.curation_status === 'keep') && x.curation_status !== 'discard').length,
           keep: combined.filter((x) => x.curation_status === 'keep').length,
           inbox: combined.filter((x) => x.curation_status === 'inbox').length,
           discard: combined.filter((x) => x.curation_status === 'discard').length,
           ready_audio: combined.filter((x) => Boolean(x.audio_url || x.audio_abs_path)).length,
+          cc0_free: sceneCounts.cc0_free,
+          my_original: sceneCounts.my_original,
+          ai_original: combined.filter((x) => Boolean(x.ai_original_url || x.ai_original_abs_path)).length,
         },
         scene_counts: sceneCounts,
         radar_meta: {
@@ -716,6 +1116,7 @@ export function createClipProAssetsRoutes(opts = {}) {
             : ['wy_short_2026', 'wy_jianying_cut', 'kugou_douyin', 'kugou_kuaishou', 'qq_douyin', 'wy_tech_showcase', 'wy_edm', 'qq_edm', 'wy_vlog_mood', 'qq_shazam', 'wy_talk_pure'],
           last_source_status: radarPrefs.last_source_status || {},
         },
+        lyria_status: lyriaStatus,
         saved_count: savedAssets.length,
         vault_count: combined.length - savedAssets.length,
       });
@@ -892,6 +1293,7 @@ export function createClipProAssetsRoutes(opts = {}) {
       const items = store.listClipProTrendItems({ board, q });
       const counts = {
         all: allItems.length,
+        starred: allItems.filter((x) => Boolean(x.starred)).length,
         douyin_hot: allItems.filter((x) => x.board === 'douyin_hot').length,
         bili_popular: allItems.filter((x) => x.board === 'bili_popular').length,
         bili_tech: allItems.filter((x) => x.board === 'bili_tech').length,
@@ -919,6 +1321,23 @@ export function createClipProAssetsRoutes(opts = {}) {
           board_status: tMeta.board_status || {},
         },
       });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/trends/star') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const uid = String(body.uid || '').trim();
+      if (!uid) {
+        sendJson(res, 400, { ok: false, error: '缺少风向条目 uid' });
+        return true;
+      }
+      const updated = store.toggleClipProTrendStar(uid, body.starred);
+      if (!updated) {
+        sendJson(res, 404, { ok: false, error: '未找到该风向条目' });
+        return true;
+      }
+      broadcast('vault_updated', { reason: 'clippro_trend_starred', uid, starred: updated.starred });
+      sendJson(res, 200, { ok: true, item: updated });
       return true;
     }
 
@@ -1079,6 +1498,615 @@ export function createClipProAssetsRoutes(opts = {}) {
       };
       store.saveClipProPrefs({ ...curPrefs, music_radar: nextRadar });
       sendJson(res, 200, { ok: true, radar_meta: nextRadar });
+      return true;
+    }
+
+    // --- Lyria 3.5 Original BGM Status, Config, Single Generate, Manual Import (Scheme B) & Scheduled Batch ---
+    if (method === 'GET' && pathname === '/api/clippro/music/lyria-status') {
+      const force = urlObj.searchParams.get('refresh') === '1';
+      sendJson(res, 200, await buildLyriaStatusPayload(force));
+      return true;
+    }
+
+    if (method === 'PATCH' && pathname === '/api/clippro/music/lyria-config') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const curPrefs = store.getClipProPrefs() || {};
+      const curLyria = curPrefs.lyria_original || {};
+      const nextLyria = {
+        ...curLyria,
+        ...(body.auto_generate_enabled !== undefined ? { auto_generate_enabled: Boolean(body.auto_generate_enabled) } : {}),
+        ...(body.target_scope && ['favorites', 'starred', 'keep'].includes(String(body.target_scope))
+          ? { target_scope: String(body.target_scope) }
+          : {}),
+        ...(body.interval_hours !== undefined ? { interval_hours: Math.max(1, Math.min(168, Number(body.interval_hours) || 24)) } : {}),
+        ...(body.max_per_run !== undefined ? { max_per_run: Math.max(1, Math.min(5, Number(body.max_per_run) || 2)) } : {}),
+        ...(body.daily_cap_usd !== undefined ? { daily_cap_usd: Math.max(0.08, Math.min(20, Number(body.daily_cap_usd) || 0.4)) } : {}),
+        ...(body.monthly_cap_usd !== undefined ? { monthly_cap_usd: Math.max(0.16, Math.min(100, Number(body.monthly_cap_usd) || 5.0)) } : {}),
+        ...(body.credit_total_usd !== undefined ? { credit_total_usd: Math.max(0, Math.min(10000, Number(body.credit_total_usd) || 0)) } : {}),
+        ...(body.credit_expires_at !== undefined ? { credit_expires_at: String(body.credit_expires_at || '').trim().slice(0, 24) } : {}),
+      };
+      if (typeof body.local_api_key === 'string') {
+        const trimmed = body.local_api_key.trim();
+        if (trimmed) {
+          fs.mkdirSync(path.dirname(LYRIA_KEY_FILE), { recursive: true });
+          fs.writeFileSync(LYRIA_KEY_FILE, trimmed, 'utf8');
+        } else if (body.clear_local_api_key === true && fs.existsSync(LYRIA_KEY_FILE)) {
+          fs.unlinkSync(LYRIA_KEY_FILE);
+        }
+        lyriaKeyProbeCache = { at: 0, data: null };
+      } else if (body.clear_local_api_key === true && fs.existsSync(LYRIA_KEY_FILE)) {
+        fs.unlinkSync(LYRIA_KEY_FILE);
+        lyriaKeyProbeCache = { at: 0, data: null };
+      }
+      store.saveClipProPrefs({ ...curPrefs, lyria_original: nextLyria });
+      broadcast('vault_updated', { reason: 'clippro_lyria_config_updated' });
+      sendJson(res, 200, await buildLyriaStatusPayload(true));
+      return true;
+    }
+
+    const genOrigMatch = pathname.match(/^\/api\/clippro\/music\/(\d+)\/generate-original$/);
+    if (method === 'POST' && genOrigMatch) {
+      const id = Number(genOrigMatch[1]);
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const asset = store.getClipProMusicAssetById(id);
+      if (!asset) {
+        sendJson(res, 404, { ok: false, error: '找不到该音乐资产（请先标可用/入库）' });
+        return true;
+      }
+      const out = await runLyriaForSingleAsset(asset, {
+        promptOverride: String(body.prompt || ''),
+        triggerSource: String(body.trigger_source || 'manual'),
+        model: String(body.model || 'lyria-3.5'),
+      });
+      const lyriaStatus = await buildLyriaStatusPayload(false);
+      sendJson(res, out.statusCode || (out.ok ? 200 : 500), { ...out, lyria_status: lyriaStatus });
+      return true;
+    }
+
+    const delOrigMatch = pathname.match(/^\/api\/clippro\/music\/(\d+)\/original$/);
+    if (method === 'DELETE' && delOrigMatch) {
+      const id = Number(delOrigMatch[1]);
+      const asset = store.getClipProMusicAssetById(id);
+      if (!asset) {
+        sendJson(res, 404, { ok: false, error: '找不到该音乐资产' });
+        return true;
+      }
+      if (asset.ai_original_path && asset.ai_original_path.includes('personal_assets') && fs.existsSync(asset.ai_original_path)) {
+        try { fs.unlinkSync(asset.ai_original_path); } catch {}
+      }
+      const updated = store.updateClipProMusicAsset(id, {
+        ai_original_path: '',
+        ai_original_model: '',
+        ai_original_prompt: '',
+        ai_original_bpm: 0,
+        ai_original_duration_sec: 0,
+        ai_original_created_at: '',
+        copyright_tier: 'yellow',
+      });
+      broadcast('vault_updated', { reason: 'clippro_music_original_removed', id });
+      sendJson(res, 200, { ok: true, music_asset: updated, lyria_status: await buildLyriaStatusPayload(false) });
+      return true;
+    }
+
+    const importOrigMatch = pathname.match(/^\/api\/clippro\/music\/(\d+)\/import-original$/);
+    if (method === 'POST' && importOrigMatch) {
+      const id = Number(importOrigMatch[1]);
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const asset = store.getClipProMusicAssetById(id);
+      if (!asset) {
+        sendJson(res, 404, { ok: false, error: '找不到该音乐资产' });
+        return true;
+      }
+      fs.mkdirSync(LYRIA_ORIGINAL_DIR, { recursive: true });
+      const rawName = String(body.filename || 'original.mp3').trim();
+      const ext = ['.mp3', '.wav', '.m4a', '.ogg', '.flac'].includes(path.extname(rawName).toLowerCase())
+        ? path.extname(rawName).toLowerCase()
+        : '.mp3';
+      const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+      const safeStem = safeAssetFilename(asset.title || `music_${id}`, 28);
+      const dst = path.join(LYRIA_ORIGINAL_DIR, `orig_import_${id}_${safeStem}_${stamp}${ext}`);
+
+      if (body.data_base64) {
+        const cleanB64 = String(body.data_base64).replace(/^data:[^;]+;base64,/, '');
+        const buf = Buffer.from(cleanB64, 'base64');
+        if (buf.length < 2048 || buf.length > 45 * 1024 * 1024) {
+          sendJson(res, 400, { ok: false, error: '音频文件大小异常（需在 2KB – 45MB 之间）' });
+          return true;
+        }
+        fs.writeFileSync(dst, buf);
+      } else if (body.source_path && fs.existsSync(String(body.source_path))) {
+        fs.copyFileSync(String(body.source_path), dst);
+      } else {
+        sendJson(res, 400, { ok: false, error: '请拖入或选择一个 MP3/WAV/M4A 音频文件' });
+        return true;
+      }
+
+      const promptUsed = String(body.prompt || '').trim() || asset.ai_original_prompt || buildLyriaInstrumentalPrompt(asset);
+      const nowIso = new Date().toISOString();
+      const updated = store.updateClipProMusicAsset(id, {
+        ai_original_path: dst,
+        ai_original_model: String(body.model || 'manual_import'),
+        ai_original_prompt: promptUsed,
+        ai_original_bpm: Number(body.bpm || asset.bpm || 0),
+        ai_original_duration_sec: Number(body.duration_sec || asset.duration_sec || 0),
+        ai_original_created_at: nowIso,
+        copyright_tier: 'green',
+      });
+      store.recordLyriaUsage({
+        music_asset_id: id,
+        music_title: asset.title,
+        model: 'manual_import',
+        cost_usd: 0,
+        status: 'ok',
+        trigger_source: 'manual_upload',
+        key_source: 'gemini_web_pro_free',
+        prompt_preview: promptUsed.slice(0, 260),
+        output_path: dst,
+      });
+      broadcast('vault_updated', { reason: 'clippro_music_original_imported', id });
+      sendJson(res, 200, {
+        ok: true,
+        music_asset: updated,
+        ai_original_url: toClipProFileUrl(dst) || '',
+        ai_original_abs_path: dst,
+        lyria_status: await buildLyriaStatusPayload(false),
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/music/lyria-batch-run') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const triggerSource = String(body.trigger_source || 'manual');
+      const curPrefs = store.getClipProPrefs() || {};
+      const cfg = curPrefs.lyria_original || {};
+      const scope = cfg.target_scope || 'favorites';
+      const maxPerRun = Math.max(1, Math.min(5, Number(body.max_per_run || cfg.max_per_run || 2) || 2));
+
+      const candidates = store
+        .listClipProMusicAssets()
+        .filter((x) => isMusicInLyriaScope(x, scope) && !(x.ai_original_path && fs.existsSync(x.ai_original_path)));
+      const batch = candidates.slice(0, maxPerRun);
+
+      const results = [];
+      let succeeded = 0;
+      let stoppedReason = '';
+      for (const asset of batch) {
+        const r = await runLyriaForSingleAsset(asset, { triggerSource });
+        results.push({ id: asset.id, title: asset.title, ok: r.ok, error: r.error || '', cost_usd: r.cost_usd || 0 });
+        if (r.ok) succeeded += 1;
+        if (r.blocked) {
+          stoppedReason = r.error || '达到花费硬熔断上限';
+          break;
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const summary = batch.length === 0
+        ? '当前收藏精选曲目已全部拥有绿灯原创轨，无需调用 API'
+        : `本次处理 ${batch.length} 首，成功生成 ${succeeded} 首绿灯原创轨${stoppedReason ? `（${stoppedReason}）` : ''}`;
+      store.saveClipProPrefs({
+        ...curPrefs,
+        lyria_original: { ...cfg, last_run_at: nowIso, last_run_summary: summary },
+      });
+      sendJson(res, 200, {
+        ok: true,
+        processed: batch.length,
+        succeeded,
+        remaining_pending: Math.max(0, candidates.length - succeeded),
+        summary,
+        results,
+        lyria_status: await buildLyriaStatusPayload(false),
+      });
+      return true;
+    }
+
+    // --- Independent Per-Board Pinning (每个分类池子独立置顶到本池顶部) ---
+    if (method === 'POST' && pathname === '/api/clippro/music/board-pin') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const board = String(body.board || 'all').trim().slice(0, 32) || 'all';
+      const musicId = Number(body.music_id || 0);
+      if (musicId <= 0) {
+        sendJson(res, 400, { ok: false, error: '请先将该曲目入库后再置顶' });
+        return true;
+      }
+      const asset = store.getClipProMusicAssetById(musicId);
+      if (!asset) {
+        sendJson(res, 404, { ok: false, error: '曲目不存在' });
+        return true;
+      }
+      const curPrefs = store.getClipProPrefs() || {};
+      const pinsMap = { ...(curPrefs.music_board_pins || {}) };
+      const curList = Array.isArray(pinsMap[board]) ? [...pinsMap[board]] : [];
+      const pinned = body.pinned !== undefined ? Boolean(body.pinned) : !curList.includes(musicId);
+      const nextList = pinned
+        ? [musicId, ...curList.filter((x) => Number(x) !== musicId)]
+        : curList.filter((x) => Number(x) !== musicId);
+      pinsMap[board] = nextList;
+      store.saveClipProPrefs({ ...curPrefs, music_board_pins: pinsMap });
+
+      // Keep starred synced if pinning in home board or all, and auto-revive discarded track if pinned
+      const anyPinned = Object.values(pinsMap).some((arr) => Array.isArray(arr) && arr.includes(musicId));
+      const nextStatus = pinned && asset.curation_status === 'discard' ? 'keep' : asset.curation_status;
+      store.updateClipProMusicAsset(musicId, { starred: anyPinned, curation_status: nextStatus });
+
+      broadcast('vault_updated', { reason: 'clippro_music_board_pin_updated', board, music_id: musicId, pinned });
+      sendJson(res, 200, { ok: true, board, music_id: musicId, pinned, board_pins: pinsMap });
+      return true;
+    }
+
+    // --- Isolated CC0 Royalty-Free Pool: Official Openverse CC0 Search (Zero-Key, Zero-Cost, 100% CC0) ---
+    if (method === 'GET' && pathname === '/api/clippro/music/cc0/search') {
+      const qRaw = String(urlObj.searchParams.get('q') || 'ambient').trim() || 'ambient';
+      const page = Math.max(1, Math.min(10, Number(urlObj.searchParams.get('page') || 1) || 1));
+      const apiUrl = `https://api.openverse.org/v1/audio/?license=cc0&q=${encodeURIComponent(qRaw)}&page=${page}&page_size=14`;
+      try {
+        const resp = await fetch(apiUrl, {
+          headers: { 'User-Agent': 'ClipPro/2.1 (CC0 Audio Library)' },
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (!resp.ok) {
+          sendJson(res, 502, { ok: false, error: `Openverse CC0 接口返回 HTTP ${resp.status}` });
+          return true;
+        }
+        const data = await resp.json();
+        const rawList = Array.isArray(data?.results) ? data.results : [];
+        const results = rawList
+          .filter((x) => x && x.url && /^https?:\/\//i.test(String(x.url)))
+          .map((x) => ({
+            id: String(x.id || ''),
+            title: String(x.title || 'CC0 Audio').replace(/\.(wav|mp3|ogg|flac|m4a)$/i, '').trim().slice(0, 100),
+            creator: String(x.creator || x.provider || 'CC0 Creator').trim().slice(0, 60),
+            license: 'CC0 1.0 Public Domain',
+            source: String(x.provider || x.source || 'openverse').trim(),
+            duration_sec: Math.round(Number(x.duration || 0) / 1000),
+            url: String(x.url),
+            foreign_landing_url: String(x.foreign_landing_url || ''),
+            tags: Array.isArray(x.tags) ? x.tags.map((t) => String(t?.name || t || '').trim()).filter(Boolean).slice(0, 5) : [],
+          }));
+        sendJson(res, 200, {
+          ok: true,
+          query: qRaw,
+          page,
+          total: Number(data?.result_count || results.length),
+          results,
+        });
+      } catch (err) {
+        sendJson(res, 502, { ok: false, error: `连接 Openverse CC0 曲库失败：${err.message || err}` });
+      }
+      return true;
+    }
+
+    // --- Isolated CC0 Pool: Download a verified CC0 track into CC0_POOL_DIR & analyze BPM/waveform/climax ---
+    if (method === 'POST' && pathname === '/api/clippro/music/cc0/download') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const dlUrl = String(body.url || '').trim();
+      if (!/^https?:\/\//i.test(dlUrl)) {
+        sendJson(res, 400, { ok: false, error: '无效的 CC0 音频下载地址' });
+        return true;
+      }
+      const title = String(body.title || 'CC0 免版权纯音乐').trim().slice(0, 110);
+      const creator = String(body.creator || 'CC0 Public Domain').trim().slice(0, 64);
+      const sourceName = String(body.source || 'Openverse/Freesound').trim();
+      fs.mkdirSync(CC0_POOL_DIR, { recursive: true });
+      const urlExt = path.extname(new URL(dlUrl).pathname).toLowerCase();
+      const ext = ['.mp3', '.wav', '.m4a', '.ogg', '.flac'].includes(urlExt) ? urlExt : '.mp3';
+      const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+      const dst = path.join(CC0_POOL_DIR, `cc0_${safeAssetFilename(title, 34)}_${stamp}${ext}`);
+
+      try {
+        const resp = await fetch(dlUrl, {
+          headers: { 'User-Agent': 'ClipPro/2.1 (CC0 Audio Library)' },
+          signal: AbortSignal.timeout(35_000),
+        });
+        if (!resp.ok) {
+          sendJson(res, 502, { ok: false, error: `下载 CC0 音频失败：HTTP ${resp.status}` });
+          return true;
+        }
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length < 2048 || buf.length > 50 * 1024 * 1024) {
+          sendJson(res, 400, { ok: false, error: '下载到的音频文件大小异常' });
+          return true;
+        }
+        fs.writeFileSync(dst, buf);
+      } catch (err) {
+        sendJson(res, 502, { ok: false, error: `下载 CC0 音频失败：${err.message || err}` });
+        return true;
+      }
+
+      const analyzed = await analyzeLocalMusicFile(dst);
+      const dur = Number(analyzed.duration_sec || body.duration_sec || 0);
+      const bpm = Number(analyzed.bpm || 0);
+      const slug = `cc0_${crypto.createHash('sha1').update(`${dlUrl}|${title}`).digest('hex').slice(0, 12)}`;
+      const saved = store.upsertClipProMusicAsset({
+        slug,
+        title,
+        author: creator,
+        platform: 'cc0',
+        audio_path: dst,
+        scene_board: 'cc0_free',
+        copyright_tier: 'green',
+        curation_status: 'keep',
+        chart_source: `CC0 · ${sourceName}`,
+        viral_period: 'CC0 1.0 · 免费可商用 · 无需署名',
+        source_url: String(body.foreign_landing_url || dlUrl),
+        published_at: getBeijingDateString(),
+        duration_sec: dur,
+        bpm,
+        beat_confidence: Number(analyzed.beat_confidence || 0),
+        energy_profile: Array.isArray(analyzed.energy_profile) ? analyzed.energy_profile : [],
+        beat_markers_sec: Array.isArray(analyzed.beat_markers_sec) ? analyzed.beat_markers_sec : [],
+        highlight_beats_sec: Array.isArray(analyzed.highlight_beats_sec) ? analyzed.highlight_beats_sec : [],
+        viral_start_sec: Number(analyzed.viral_start_sec || 0),
+        viral_end_sec: Number(analyzed.viral_end_sec || 0),
+        mood_tags: Array.isArray(body.tags) ? body.tags.slice(0, 5) : ['CC0', '免版权', '7平台通发'],
+        recommend_score: 90,
+        recommend_reason: `CC0 1.0 免版权常备池（${sourceName}）· 7 平台通发无侵权风险`,
+      });
+      broadcast('vault_updated', { reason: 'clippro_cc0_music_added', id: saved?.id });
+      sendJson(res, 200, { ok: true, music_asset: saved, audio_url: toClipProFileUrl(dst) || '' });
+      return true;
+    }
+
+    // --- Isolated CC0 Pool: Auto-scan local CC0_POOL_DIR for manually downloaded Pixabay/YouTube/Freesound/爱给网 tracks ---
+    if (method === 'POST' && pathname === '/api/clippro/music/cc0/scan-folder') {
+      fs.mkdirSync(CC0_POOL_DIR, { recursive: true });
+      const exts = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac']);
+      const existingPaths = new Set(
+        store
+          .listClipProMusicAssets()
+          .map((x) => path.resolve(String(x.audio_path || '')).toLowerCase())
+          .filter(Boolean)
+      );
+      const entries = fs.readdirSync(CC0_POOL_DIR, { withFileTypes: true });
+      const added = [];
+      let skipped = 0;
+      for (const ent of entries) {
+        if (!ent.isFile()) continue;
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!exts.has(ext)) continue;
+        const abs = path.join(CC0_POOL_DIR, ent.name);
+        if (existingPaths.has(path.resolve(abs).toLowerCase())) {
+          skipped += 1;
+          continue;
+        }
+        const stat = fs.statSync(abs);
+        if (stat.size < 2048) continue;
+        const stem = path.basename(ent.name, ext).replace(/^cc0_/i, '').replace(/[_-]+/g, ' ').trim() || ent.name;
+        const analyzed = await analyzeLocalMusicFile(abs);
+        const slug = `cc0_local_${crypto.createHash('sha1').update(path.resolve(abs).toLowerCase()).digest('hex').slice(0, 12)}`;
+        const saved = store.upsertClipProMusicAsset({
+          slug,
+          title: stem.slice(0, 100),
+          author: '本地 CC0 常备池',
+          platform: 'cc0',
+          audio_path: abs,
+          scene_board: 'cc0_free',
+          copyright_tier: 'green',
+          curation_status: 'keep',
+          chart_source: '本地免版权常备文件夹',
+          viral_period: 'CC0 / 免版税可商用 · 7平台通发',
+          published_at: getBeijingDateString(),
+          duration_sec: Number(analyzed.duration_sec || 0),
+          bpm: Number(analyzed.bpm || 0),
+          beat_confidence: Number(analyzed.beat_confidence || 0),
+          energy_profile: Array.isArray(analyzed.energy_profile) ? analyzed.energy_profile : [],
+          beat_markers_sec: Array.isArray(analyzed.beat_markers_sec) ? analyzed.beat_markers_sec : [],
+          highlight_beats_sec: Array.isArray(analyzed.highlight_beats_sec) ? analyzed.highlight_beats_sec : [],
+          viral_start_sec: Number(analyzed.viral_start_sec || 0),
+          viral_end_sec: Number(analyzed.viral_end_sec || 0),
+          mood_tags: ['CC0', '免版权', '本地常备'],
+          recommend_score: 92,
+          recommend_reason: '本地 CC0/免版权常备池 · 7 平台通发无版权风险',
+        });
+        added.push(saved);
+      }
+      if (added.length > 0) {
+        broadcast('vault_updated', { reason: 'clippro_cc0_folder_scanned', count: added.length });
+      }
+      sendJson(res, 200, {
+        ok: true,
+        folder: CC0_POOL_DIR,
+        added_count: added.length,
+        skipped_count: skipped,
+        added,
+      });
+      return true;
+    }
+
+    // --- Isolated Pool Direct Upload (Drag/Upload MP3 directly into CC0 Pool OR My Original Pool!) ---
+    if (method === 'POST' && pathname === '/api/clippro/music/pool-upload') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const pool = body.pool === 'my_original' ? 'my_original' : 'cc0_free';
+      const rawName = String(body.filename || 'track.mp3').trim();
+      const ext = ['.mp3', '.wav', '.m4a', '.ogg', '.flac'].includes(path.extname(rawName).toLowerCase())
+        ? path.extname(rawName).toLowerCase()
+        : '.mp3';
+      const cleanTitle = String(body.title || path.basename(rawName, path.extname(rawName)) || '未命名曲目').trim().slice(0, 100);
+      const targetDir = pool === 'my_original' ? LYRIA_ORIGINAL_DIR : CC0_POOL_DIR;
+      fs.mkdirSync(targetDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+      const dst = path.join(targetDir, `${pool === 'my_original' ? 'orig' : 'cc0'}_${safeAssetFilename(cleanTitle, 32)}_${stamp}${ext}`);
+
+      if (body.data_base64) {
+        const cleanB64 = String(body.data_base64).replace(/^data:[^;]+;base64,/, '');
+        const buf = Buffer.from(cleanB64, 'base64');
+        if (buf.length < 2048 || buf.length > 50 * 1024 * 1024) {
+          sendJson(res, 400, { ok: false, error: '音频文件大小异常（需在 2KB – 50MB 之间）' });
+          return true;
+        }
+        fs.writeFileSync(dst, buf);
+      } else if (body.source_path && fs.existsSync(String(body.source_path))) {
+        fs.copyFileSync(String(body.source_path), dst);
+      } else {
+        sendJson(res, 400, { ok: false, error: '请拖入或选择一个 MP3/WAV/M4A 音频文件' });
+        return true;
+      }
+
+      const analyzed = await analyzeLocalMusicFile(dst);
+      const slug = `${pool === 'my_original' ? 'orig' : 'cc0'}_up_${crypto.randomBytes(5).toString('hex')}`;
+      const isOrig = pool === 'my_original';
+      const saved = store.upsertClipProMusicAsset({
+        slug,
+        title: cleanTitle,
+        author: String(body.author || (isOrig ? '我的原创' : 'CC0 免版权池')).trim().slice(0, 64),
+        platform: isOrig ? 'original' : 'cc0',
+        audio_path: dst,
+        ai_original_path: isOrig ? dst : '',
+        ai_original_model: isOrig ? String(body.model || 'manual_original') : '',
+        ai_original_prompt: String(body.prompt || '').trim(),
+        ai_original_created_at: isOrig ? new Date().toISOString() : '',
+        scene_board: pool,
+        copyright_tier: 'green',
+        curation_status: 'keep',
+        chart_source: String(body.source_label || (isOrig ? '手动导入原创曲' : '手动导入 CC0 免版权')).trim(),
+        viral_period: isOrig ? '个人原创 / 7平台通发绿灯' : 'CC0 / 免版税可商用 · 7平台通发',
+        published_at: getBeijingDateString(),
+        duration_sec: Number(analyzed.duration_sec || 0),
+        bpm: Number(analyzed.bpm || 0),
+        beat_confidence: Number(analyzed.beat_confidence || 0),
+        energy_profile: Array.isArray(analyzed.energy_profile) ? analyzed.energy_profile : [],
+        beat_markers_sec: Array.isArray(analyzed.beat_markers_sec) ? analyzed.beat_markers_sec : [],
+        highlight_beats_sec: Array.isArray(analyzed.highlight_beats_sec) ? analyzed.highlight_beats_sec : [],
+        viral_start_sec: Number(analyzed.viral_start_sec || 0),
+        viral_end_sec: Number(analyzed.viral_end_sec || 0),
+        mood_tags: isOrig ? ['我的原创', '免版权', '7平台通发'] : ['CC0', '免版权', '7平台通发'],
+        recommend_score: 94,
+        recommend_reason: isOrig ? '个人原创独立曲目 · 7 平台通发零侵权风险' : 'CC0 免版权常备池 · 7 平台通发零侵权风险',
+      });
+      broadcast('vault_updated', { reason: 'clippro_pool_music_uploaded', pool, id: saved?.id });
+      sendJson(res, 200, { ok: true, music_asset: saved, audio_url: toClipProFileUrl(dst) || '' });
+      return true;
+    }
+
+    // --- Isolated My Original Pool: Generate a BRAND-NEW standalone original track (never pollutes hot song cards!) ---
+    if (method === 'POST' && pathname === '/api/clippro/music/original/create') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const prefs = store.getClipProPrefs()?.lyria_original || {};
+      const ledger = store.getLyriaLedgerSummary({
+        dailyCapUsd: prefs.daily_cap_usd ?? 0.4,
+        monthlyCapUsd: prefs.monthly_cap_usd ?? 5.0,
+      });
+      if (ledger.daily_cap_reached) {
+        sendJson(res, 429, { ok: false, blocked: true, error: `已达今日硬熔断上限 ($${ledger.daily_cap_usd.toFixed(2)})，已暂停调用防止超支`, lyria_status: await buildLyriaStatusPayload(false) });
+        return true;
+      }
+      if (ledger.monthly_cap_reached) {
+        sendJson(res, 429, { ok: false, blocked: true, error: `已达本月硬熔断上限 ($${ledger.monthly_cap_usd.toFixed(2)})，已暂停调用防止超支`, lyria_status: await buildLyriaStatusPayload(false) });
+        return true;
+      }
+
+      const refId = Number(body.reference_music_id || 0);
+      const refAsset = refId > 0 ? store.getClipProMusicAssetById(refId) : null;
+      const refAudioAbs = refAsset
+        ? (resolveMediaAbs(MEDIA_DIR, refAsset.audio_path) || (refAsset.audio_path && fs.existsSync(refAsset.audio_path) ? refAsset.audio_path : ''))
+        : '';
+
+      const customPrompt = String(body.prompt || '').trim();
+      const presetTitle = String(body.title || '').trim();
+      const title = presetTitle || (refAsset ? `${refAsset.title.slice(0, 18)} · 同风格原创` : 'AI 定制原创纯音乐');
+      const fallbackPrompt = customPrompt || (refAsset
+        ? buildLyriaInstrumentalPrompt(refAsset)
+        : 'Create a 100% original, royalty-safe 90-second modern instrumental track at 118 BPM. Clean sleek synth pulse, warm acoustic textures, crisp drums, balanced studio mix leaving clear midrange space for narration. Strictly PURE INSTRUMENTAL ONLY — NO vocals, NO singing, NO spoken words.');
+
+      fs.mkdirSync(LYRIA_ORIGINAL_DIR, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+      const outPath = path.join(LYRIA_ORIGINAL_DIR, `orig_lyria_${safeAssetFilename(title, 28)}_${stamp}.mp3`);
+      const model = String(body.model || 'lyria-3.5').trim() || 'lyria-3.5';
+      const pyArgs = [
+        '--generate',
+        '--key-file', LYRIA_KEY_FILE,
+        '--model', model,
+        '--prompt', fallbackPrompt,
+        '--out', outPath,
+        '--bpm', String(Math.round(Number(body.bpm || refAsset?.bpm || 0))),
+      ];
+      if (!customPrompt && refAudioAbs && fs.existsSync(refAudioAbs)) {
+        pyArgs.push('--reference-audio', refAudioAbs);
+        if (Number(refAsset?.viral_start_sec || 0) > 0) pyArgs.push('--clip-start', String(Number(refAsset.viral_start_sec)));
+        if (Number(refAsset?.viral_end_sec || 0) > Number(refAsset?.viral_start_sec || 0)) pyArgs.push('--clip-end', String(Number(refAsset.viral_end_sec)));
+      }
+
+      let pyRes;
+      try {
+        pyRes = await runAppToolPython({
+          appRoot: APP_ROOT,
+          scriptName: 'clippro_lyria_original.py',
+          args: pyArgs,
+          timeoutMs: 210_000,
+        });
+      } catch (err) {
+        store.recordLyriaUsage({
+          music_asset_id: refId,
+          music_title: title,
+          model,
+          cost_usd: 0,
+          status: 'error',
+          trigger_source: 'standalone_original',
+          prompt_preview: fallbackPrompt.slice(0, 260),
+          error_message: String(err.message || err),
+        });
+        sendJson(res, 502, { ok: false, error: String(err.message || err), lyria_status: await buildLyriaStatusPayload(false) });
+        return true;
+      }
+
+      const analyzed = await analyzeLocalMusicFile(outPath);
+      const dur = Number(analyzed.duration_sec || pyRes.duration_sec || 0);
+      const bpm = Number(analyzed.bpm || body.bpm || refAsset?.bpm || 0);
+      const finalPrompt = String(pyRes.prompt_used || fallbackPrompt);
+      const nowIso = new Date().toISOString();
+      const slug = `orig_lyria_${crypto.randomBytes(5).toString('hex')}`;
+      const saved = store.upsertClipProMusicAsset({
+        slug,
+        title,
+        author: 'Lyria 3.5 定制原创',
+        platform: 'original',
+        audio_path: outPath,
+        ai_original_path: outPath,
+        ai_original_model: model,
+        ai_original_prompt: finalPrompt,
+        ai_original_bpm: bpm,
+        ai_original_duration_sec: dur,
+        ai_original_created_at: nowIso,
+        scene_board: 'my_original',
+        copyright_tier: 'green',
+        curation_status: 'keep',
+        chart_source: refAsset ? `参考「${refAsset.title.slice(0, 14)}」氛围原创` : 'Lyria 3.5 场景定制',
+        viral_period: '独立原创 · 音频指纹空白 · 7平台通发',
+        published_at: getBeijingDateString(),
+        duration_sec: dur,
+        bpm,
+        beat_confidence: Number(analyzed.beat_confidence || 0),
+        energy_profile: Array.isArray(analyzed.energy_profile) ? analyzed.energy_profile : [],
+        beat_markers_sec: Array.isArray(analyzed.beat_markers_sec) ? analyzed.beat_markers_sec : [],
+        highlight_beats_sec: Array.isArray(analyzed.highlight_beats_sec) ? analyzed.highlight_beats_sec : [],
+        viral_start_sec: Number(analyzed.viral_start_sec || 0),
+        viral_end_sec: Number(analyzed.viral_end_sec || 0),
+        mood_tags: ['我的原创', 'Lyria 3.5', '7平台通发'],
+        recommend_score: 95,
+        recommend_reason: refAsset
+          ? `借鉴「${refAsset.title.slice(0, 14)}」配器与氛围独立原创 · 7 平台通发`
+          : 'Lyria 3.5 独立原创纯音乐 · 7 平台通发无版权风险',
+      });
+      const costUsd = Number(pyRes.cost_usd ?? 0.08);
+      store.recordLyriaUsage({
+        music_asset_id: saved?.id || 0,
+        music_title: title,
+        model,
+        cost_usd: costUsd,
+        status: 'ok',
+        trigger_source: 'standalone_original',
+        key_source: String(pyRes.key_source || ''),
+        prompt_preview: finalPrompt.slice(0, 260),
+        output_path: outPath,
+      });
+      broadcast('vault_updated', { reason: 'clippro_standalone_original_created', id: saved?.id });
+      sendJson(res, 200, {
+        ok: true,
+        music_asset: saved,
+        audio_url: toClipProFileUrl(outPath) || '',
+        cost_usd: costUsd,
+        duration_sec: dur,
+        lyria_status: await buildLyriaStatusPayload(false),
+      });
       return true;
     }
 
@@ -1894,12 +2922,12 @@ export function createClipProAssetsRoutes(opts = {}) {
         });
       }
 
-      // 2) Process Audio Clips (M1, M2, ... with real physical ffmpeg trimming + version selection!)
+      // 2) Process Audio Clips (M1, M2, ... with real physical ffmpeg trimming + 4-track version selection!)
       for (let i = 0; i < audioClips.length; i++) {
         const ac = audioClips[i] || {};
         const slot = String(ac.slot || `M${i + 1}`).toUpperCase();
-        const version = ['original', 'instrumental', 'vocals'].includes(ac.version) ? ac.version : 'original';
-        const verZh = version === 'instrumental' ? '纯音乐' : version === 'vocals' ? '人声' : '原曲';
+        const version = ['original', 'instrumental', 'vocals', 'ai_original'].includes(ac.version) ? ac.version : 'original';
+        const verZh = version === 'ai_original' ? '绿灯原创' : version === 'instrumental' ? '纯音乐' : version === 'vocals' ? '人声' : '原曲';
         const ma = Number(ac.music_id || 0) > 0 ? store.getClipProMusicAssetById(Number(ac.music_id)) : null;
         const title = String(ac.title || ma?.title || `音乐${i + 1}`).trim();
         const artist = String(ac.artist || ma?.artist || '').trim();
@@ -1910,10 +2938,13 @@ export function createClipProAssetsRoutes(opts = {}) {
           const origAbs = resolveMediaAbs(MEDIA_DIR, ma.audio_path || '');
           const instAbs = resolveMediaAbs(MEDIA_DIR, ma.instrumental_path || '');
           const vocAbs = resolveMediaAbs(MEDIA_DIR, ma.vocals_path || '');
-          if (version === 'instrumental' && instAbs) srcAudio = instAbs;
+          const aiOrigAbs = ma.ai_original_path && fs.existsSync(ma.ai_original_path) ? ma.ai_original_path : '';
+          if (version === 'ai_original' && aiOrigAbs) srcAudio = aiOrigAbs;
+          else if (version === 'instrumental' && instAbs) srcAudio = instAbs;
           else if (version === 'vocals' && vocAbs) srcAudio = vocAbs;
-          else srcAudio = origAbs || instAbs || vocAbs;
+          else srcAudio = origAbs || aiOrigAbs || instAbs || vocAbs;
         }
+        const isGreenCopyright = version === 'ai_original' || ma?.copyright_tier === 'green';
         if (!srcAudio && ac.abs_path && fs.existsSync(String(ac.abs_path))) {
           srcAudio = String(ac.abs_path);
         }
@@ -1959,6 +2990,7 @@ export function createClipProAssetsRoutes(opts = {}) {
           artist,
           version,
           version_zh: verZh,
+          copyright_tier: isGreenCopyright ? 'green' : 'yellow',
           bpm: Math.round(bpm),
           trim_start: Number(trimStart.toFixed(2)),
           trim_end: Number((trimEnd || finalDur).toFixed(2)),
@@ -2044,10 +3076,12 @@ export function createClipProAssetsRoutes(opts = {}) {
       }
 
       if (packagedAudios.length > 0) {
-        mdLines.push('## 三、音乐轨道（已按时间轴对齐并裁好保留区间 + 版本，直接铺轨）');
+        mdLines.push('## 三、音乐轨道（已按时间轴对齐并裁好保留区间 + 版本 + 版权灯，直接铺轨）');
         packagedAudios.forEach((a) => {
+          const cpLabel = a.copyright_tier === 'green' ? '🟢 绿灯原创（音频指纹空白，全平台可安全分发）' : '🟡 黄灯热曲（商业曲库，仅限非商单且视频号/西瓜慎勾原创）';
           mdLines.push(
-            `- **${a.slot}**｜成片落点 \`${fmtClockShort(a.timeline_start)}–${fmtClockShort(a.timeline_end)}\`（共 ${a.duration_sec}s）｜${a.title}${a.artist ? `（${a.artist}）` : ''} · **${a.version_zh}版** · 取自原曲 \`${fmtClockShort(a.trim_start)}–${fmtClockShort(a.trim_end)}\`${a.bpm ? ` · ${a.bpm} BPM` : ''}`,
+            `- **${a.slot}**｜成片落点 \`${fmtClockShort(a.timeline_start)}–${fmtClockShort(a.timeline_end)}\`（共 ${a.duration_sec}s）｜${a.title}${a.artist ? `（${a.artist}）` : ''} · **${a.version_zh}版** · 取自 \`${fmtClockShort(a.trim_start)}–${fmtClockShort(a.trim_end)}\`${a.bpm ? ` · ${a.bpm} BPM` : ''}`,
+            `  - 版权状态：${cpLabel}`,
             `  - 混音参数：音量 ${a.volume_pct}% · 淡入 ${a.fade_in}s · 淡出 ${a.fade_out}s${a.attach_to ? ` · 对齐段落 **${a.attach_to}**` : ''}`,
             a.file_path ? `  - 真实裁切音频文件：\`${a.file_path}\`` : '  - （尚未下载本地音频）',
             a.note ? `  - 音乐备注：${a.note}` : ''
@@ -2918,9 +3952,29 @@ export function createClipProAssetsRoutes(opts = {}) {
             return true;
           }
           if (method === 'DELETE') {
+            const prevItem = r.kind === 'music' ? r.get(id) : null;
             const ok = r.del(id);
             if (!ok) sendJson(res, 404, { ok: false, error: '资产记录不存在' });
             else {
+              if (r.kind === 'music') {
+                // Clean up board_pins references and local personal copy if in cc0_pool/original
+                try {
+                  const cp = store.getClipProPrefs() || {};
+                  const pins = { ...(cp.music_board_pins || {}) };
+                  let changed = false;
+                  for (const [bk, arr] of Object.entries(pins)) {
+                    if (Array.isArray(arr) && arr.includes(id)) {
+                      pins[bk] = arr.filter((x) => Number(x) !== id);
+                      changed = true;
+                    }
+                  }
+                  if (changed) store.saveClipProPrefs({ ...cp, music_board_pins: pins });
+                  const p = String(prevItem?.audio_path || '');
+                  if (p && (p.includes('cc0_pool') || p.includes(path.join('music', 'original'))) && fs.existsSync(p)) {
+                    fs.unlinkSync(p);
+                  }
+                } catch {}
+              }
               broadcast('vault_updated', { reason: 'clippro_assets_updated', kind: r.kind, id, deleted: true });
               sendJson(res, 200, { ok: true, deleted: true, stats: store.getClipProAssetsStats() });
             }

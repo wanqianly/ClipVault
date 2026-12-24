@@ -208,6 +208,27 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
     assert.equal(deepDive.creators.length, 1);
     assert.equal(deepDive.creators[0].metrics.video_count, 1);
     store.removeFollowedCreator(benchCreator.id, { restoreVideosToVault: true });
+
+    // Verify trend item starring permanently survives subsequent board refreshes
+    store.replaceClipProTrendItems(
+      [
+        { uid: 'github_ai:keep/repo', board: 'github_ai', board_label: 'GitHub', item_kind: 'repo', rank: 1, title: 'keep/repo', viral_score: 95 },
+        { uid: 'github_ai:drop/repo', board: 'github_ai', board_label: 'GitHub', item_kind: 'repo', rank: 2, title: 'drop/repo', viral_score: 80 },
+      ],
+      ['github_ai']
+    );
+    const starredTrend = store.toggleClipProTrendStar('github_ai:keep/repo', true);
+    assert.equal(starredTrend.starred, true);
+    store.replaceClipProTrendItems(
+      [
+        { uid: 'github_ai:fresh/repo', board: 'github_ai', board_label: 'GitHub', item_kind: 'repo', rank: 1, title: 'fresh/repo', viral_score: 92 },
+      ],
+      ['github_ai']
+    );
+    const afterRefresh = store.listClipProTrendItems({ board: 'github_ai' });
+    assert.ok(afterRefresh.some((x) => x.uid === 'github_ai:keep/repo' && x.starred), 'starred trend must survive refresh');
+    assert.ok(!afterRefresh.some((x) => x.uid === 'github_ai:drop/repo'), 'unstarred trend must be replaced on refresh');
+    assert.ok(afterRefresh.some((x) => x.uid === 'github_ai:fresh/repo'), 'fresh trend must be inserted');
   });
 
   it('serves HTTP API routes and blocks /api/clippro-files path traversal', async () => {
@@ -260,6 +281,83 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
 
       const del = await fetch(`${BASE_URL}/api/clippro/templates/${tplId}`, { method: 'DELETE' }).then((r) => r.json());
       assert.equal(del.ok, true);
+
+      // Verify Lyria 3.5 original BGM guardrails, honest ledger, config persistence & 0-cost manual import
+      const cfgRes = await fetch(`${BASE_URL}/api/clippro/music/lyria-config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          auto_generate_enabled: false,
+          target_scope: 'favorites',
+          daily_cap_usd: 0.16,
+          monthly_cap_usd: 5.0,
+          credit_expires_at: '2027-03-24',
+        }),
+      }).then((r) => r.json());
+      assert.equal(cfgRes.ok, true);
+      assert.equal(cfgRes.config.target_scope, 'favorites');
+      assert.equal(cfgRes.config.daily_cap_usd, 0.16);
+      assert.equal(cfgRes.config.credit_expires_at, '2027-03-24');
+
+      const createdMusic = await fetch(`${BASE_URL}/api/clippro/music`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '测试热门曲目',
+          author: '测试歌手',
+          bpm: 128,
+          curation_status: 'keep',
+          starred: true,
+        }),
+      }).then((r) => r.json());
+      assert.equal(createdMusic.ok, true);
+      const mid = createdMusic.music_asset.id;
+      assert.equal(createdMusic.music_asset.copyright_tier, 'yellow');
+
+      // 0-cost Scheme B import flips track to green copyright tier with $0.00 spend
+      const fakeMp3B64 = Buffer.alloc(4096, 0x49).toString('base64');
+      const impRes = await fetch(`${BASE_URL}/api/clippro/music/${mid}/import-original`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'gemini_web_128bpm.mp3', data_base64: fakeMp3B64 }),
+      }).then((r) => r.json());
+      assert.equal(impRes.ok, true);
+      assert.equal(impRes.music_asset.copyright_tier, 'green');
+      assert.ok(impRes.ai_original_url.startsWith('/clippro-files/'));
+      const origStream = await fetch(`${BASE_URL}${impRes.ai_original_url}`);
+      assert.equal(origStream.status, 200);
+      assert.equal(impRes.lyria_status.ledger.manual_import_count, 1);
+      assert.equal(impRes.lyria_status.ledger.total_spend_usd, 0);
+
+      // Verify isolated CC0 pool upload, per-board independent pinning, ecosystem classification & delete cleanup
+      const cc0Up = await fetch(`${BASE_URL}/api/clippro/music/pool-upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pool: 'cc0_free', filename: 'ambient_cc0.mp3', data_base64: fakeMp3B64 }),
+      }).then((r) => r.json());
+      assert.equal(cc0Up.ok, true);
+      const cc0Id = cc0Up.music_asset.id;
+      assert.equal(cc0Up.music_asset.scene_board, 'cc0_free');
+      assert.equal(cc0Up.music_asset.copyright_tier, 'green');
+
+      const pinRes = await fetch(`${BASE_URL}/api/clippro/music/board-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board: 'cc0_free', music_id: cc0Id, pinned: true }),
+      }).then((r) => r.json());
+      assert.equal(pinRes.ok, true);
+      assert.ok(pinRes.board_pins.cc0_free.includes(cc0Id));
+
+      const hub = await fetch(`${BASE_URL}/api/clippro/music-hub`).then((r) => r.json());
+      assert.equal(hub.ok, true);
+      assert.equal(hub.scene_counts.cc0_free, 1);
+      assert.equal(hub.scene_counts.all, 1); // Hot-all must exclude isolated CC0 pool!
+      const cc0Entry = hub.items.find((x) => x.id === cc0Id);
+      assert.equal(cc0Entry.ecosystem.id, 'cc0');
+      assert.ok(cc0Entry.pinned_boards.includes('cc0_free'));
+
+      const delCc0 = await fetch(`${BASE_URL}/api/clippro/music/${cc0Id}`, { method: 'DELETE' }).then((r) => r.json());
+      assert.equal(delCc0.ok, true);
     } finally {
       if (!proc.killed) {
         const exited = new Promise((resolve) => proc.once('exit', resolve));

@@ -1851,9 +1851,12 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     updateClipProMusicAsset,
     deleteClipProMusicAsset,
     purgeUncuratedRadarMusic,
+    recordLyriaUsage,
+    getLyriaLedgerSummary,
     listClipProTrendItems,
     replaceClipProTrendItems,
     updateClipProTrendDetail,
+    toggleClipProTrendStar,
     listClipProProjects,
     getClipProProjectById,
     upsertClipProProject,
@@ -1941,6 +1944,18 @@ export function createDatabase(dbPath, configMirrorPath = '') {
       pinned_nav_ids: normalizeStrArr(saved.pinned_nav_ids, 12),
       pinned_motion_ids: normalizeStrArr(saved.pinned_motion_ids, 200),
       pinned_popost_ids: normalizeStrArr(saved.pinned_popost_ids, 200),
+      music_board_pins: (() => {
+        const raw = saved.music_board_pins && typeof saved.music_board_pins === 'object' ? saved.music_board_pins : {};
+        const out = {};
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof k !== 'string' || !Array.isArray(v)) continue;
+          out[k.slice(0, 32)] = [...new Set(v.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 200);
+        }
+        return out;
+      })(),
+      hidden_template_video_ids: Array.isArray(saved.hidden_template_video_ids)
+        ? [...new Set(saved.hidden_template_video_ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500)
+        : [],
       show_basic_motions: Boolean(saved.show_basic_motions),
       enable_rift_transition: saved.enable_rift_transition !== undefined ? Boolean(saved.enable_rift_transition) : true,
       music_radar: saved.music_radar && typeof saved.music_radar === 'object' ? saved.music_radar : {},
@@ -1949,6 +1964,20 @@ export function createDatabase(dbPath, configMirrorPath = '') {
         interval_days: Math.max(1, Math.min(30, Number(saved.trends_radar?.interval_days || 7) || 7)),
         last_sync_at: String(saved.trends_radar?.last_sync_at || ''),
         board_status: saved.trends_radar?.board_status && typeof saved.trends_radar.board_status === 'object' ? saved.trends_radar.board_status : {},
+      },
+      lyria_original: {
+        auto_generate_enabled: Boolean(saved.lyria_original?.auto_generate_enabled),
+        target_scope: ['favorites', 'starred', 'keep'].includes(saved.lyria_original?.target_scope)
+          ? saved.lyria_original.target_scope
+          : 'favorites',
+        interval_hours: Math.max(1, Math.min(168, Number(saved.lyria_original?.interval_hours || 24) || 24)),
+        max_per_run: Math.max(1, Math.min(5, Number(saved.lyria_original?.max_per_run || 2) || 2)),
+        daily_cap_usd: Math.max(0.08, Math.min(20, Number(saved.lyria_original?.daily_cap_usd || 0.4) || 0.4)),
+        monthly_cap_usd: Math.max(0.16, Math.min(100, Number(saved.lyria_original?.monthly_cap_usd || 5.0) || 5.0)),
+        credit_total_usd: Math.max(0, Math.min(10000, Number(saved.lyria_original?.credit_total_usd ?? 300) || 0)),
+        credit_expires_at: String(saved.lyria_original?.credit_expires_at || ''),
+        last_run_at: String(saved.lyria_original?.last_run_at || ''),
+        last_run_summary: String(saved.lyria_original?.last_run_summary || ''),
       },
     };
   }
@@ -2275,9 +2304,12 @@ export function createDatabase(dbPath, configMirrorPath = '') {
     updateClipProMusicAsset,
     deleteClipProMusicAsset,
     purgeUncuratedRadarMusic,
+    recordLyriaUsage,
+    getLyriaLedgerSummary,
     listClipProTrendItems,
     replaceClipProTrendItems,
     updateClipProTrendDetail,
+    toggleClipProTrendStar,
     listClipProProjects,
     getClipProProjectById,
     upsertClipProProject,

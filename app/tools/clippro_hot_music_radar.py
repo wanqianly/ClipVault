@@ -601,6 +601,62 @@ def analyze_wav_pure_python(wav_path: Path) -> dict:
         return empty
 
 
+def analyze_local_audio_file(audio_path: Path, ffmpeg_bin: str) -> dict:
+    rhythm = {
+        "duration_sec": 0.0,
+        "bpm": 0,
+        "beat_confidence": 0.0,
+        "beat_markers_sec": [],
+        "highlight_beats_sec": [],
+        "energy_profile": [],
+        "viral_start_sec": 0.0,
+        "viral_end_sec": 0.0,
+    }
+    if not audio_path.exists():
+        return {"ok": False, "error": f"音频文件不存在：{audio_path}"}
+    if ffmpeg_bin:
+        try:
+            with tempfile.TemporaryDirectory(prefix="clippro_rhy_") as td:
+                wav_tmp = Path(td) / "song.wav"
+                subprocess.run(
+                    [ffmpeg_bin, "-y", "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "8000", "-c:a", "pcm_s16le", str(wav_tmp)],
+                    capture_output=True,
+                    timeout=60,
+                )
+                if wav_tmp.exists():
+                    np_res = None
+                    if analyze_audio_rhythm_np:
+                        try:
+                            np_res = analyze_audio_rhythm_np(wav_tmp)
+                        except Exception:
+                            np_res = None
+                    if np_res and (np_res.get("bpm") or 0) > 0 and len(np_res.get("energy_profile") or []) >= 12:
+                        rhythm = np_res
+                    else:
+                        rhythm = analyze_wav_pure_python(wav_tmp) or rhythm
+        except Exception:
+            pass
+    dur = float(rhythm.get("duration_sec") or 0.0)
+    v_start = float(rhythm.get("viral_start_sec") or 0.0)
+    v_end = float(rhythm.get("viral_end_sec") or 0.0)
+    if v_end <= v_start and dur >= 16:
+        v_start = round(dur * 0.25, 1)
+        v_end = round(min(dur, v_start + 20.0), 1)
+    return {
+        "ok": True,
+        "audio_abs_path": str(audio_path),
+        "audio_bytes": int(audio_path.stat().st_size),
+        "duration_sec": round(dur, 1),
+        "bpm": int(round(float(rhythm.get("bpm") or 0))),
+        "beat_confidence": float(rhythm.get("beat_confidence") or 0.0),
+        "beat_markers_sec": rhythm.get("beat_markers_sec") or [],
+        "highlight_beats_sec": rhythm.get("highlight_beats_sec") or [],
+        "energy_profile": rhythm.get("energy_profile") or [],
+        "viral_start_sec": round(v_start, 1),
+        "viral_end_sec": round(v_end, 1),
+    }
+
+
 def download_and_analyze_track(track: dict, out_dir: Path, ffmpeg_bin: str) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     clean_base = safe_filename(f"{track.get('title', '热门音乐')}_{track.get('author', '')}", 42)
@@ -709,11 +765,12 @@ def main():
     parser = argparse.ArgumentParser(description="ClipPro Video-Making BGM Scene Radar")
     parser.add_argument("--sync-charts", action="store_true", help="Sync live video-making BGM scene charts")
     parser.add_argument("--download-single", action="store_true", help="Download & analyze one track")
+    parser.add_argument("--analyze-file", default="", help="Analyze a local audio file for BPM, waveform and climax")
     parser.add_argument("--scene", default="all", choices=["all", "douyin_cut", "tech_edm", "vlog_mood", "instrumental"])
     parser.add_argument("--sources", default=",".join(DEFAULT_SOURCES))
     parser.add_argument("--top-n", type=int, default=28)
     parser.add_argument("--auto-download", type=int, default=8)
-    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--out-dir", default="")
     parser.add_argument("--title", default="")
     parser.add_argument("--author", default="")
     parser.add_argument("--bvid", default="")
@@ -722,6 +779,16 @@ def main():
 
     t0 = time.time()
     ffmpeg_bin, _ = resolve_bins()
+
+    if args.analyze_file:
+        res = analyze_local_audio_file(Path(args.analyze_file), ffmpeg_bin)
+        res["elapsed_sec"] = round(time.time() - t0, 2)
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get("ok") else 1)
+
+    if not args.out_dir:
+        print(json.dumps({"ok": False, "error": "缺少 --out-dir 参数"}, ensure_ascii=False))
+        sys.exit(1)
     out_dir = Path(args.out_dir)
 
     if args.download_single:
