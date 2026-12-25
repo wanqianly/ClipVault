@@ -17,6 +17,15 @@ import { buildBaselineDeconstruct, buildRemixAssetPack } from '../server/compoun
 import { computeVideoKey, detectPlatform, getBeijingDateString, mergeMusicMeta } from '../server/parser.mjs';
 import { getMotionSpecByCode, loadCuratedMotionCatalog } from '../server/clippro/clippro-motion-catalog.mjs';
 import { loadAduDynamicPacks } from '../server/clippro/clippro-template-engine.mjs';
+import {
+  listClipProSkills,
+  getExpressionDnaSkill,
+  analyzeScriptMetrics,
+  saveClipProSkill,
+  syncVoiceBankIntoExpressionDna,
+} from '../server/clippro/clippro-skills-engine.mjs';
+import { readProductionDispatchPack, saveDispatchPlatformEdit } from '../server/clippro/clippro-dispatch-engine.mjs';
+import { applyAgentJobResult } from '../server/clippro/clippro-agent-bridge.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -85,6 +94,12 @@ function buildAgentReminder(store) {
     const nextCnt = pendingCompound.length - nowCnt;
     reminders.push(
       `「复利视频工作站」有 ${pendingCompound.length} 条待拆解任务（立即拆解 ${nowCnt} / 下次顺便拆 ${nextCnt}），请调用 clipvault_compound_list 查看并用 clipvault_compound_commit 提交结构化爆款拆解（严格保持 workspace_scope='benchmark'，绝不混入主库或重点博主区）。`
+    );
+  }
+  const queuedAgentJobs = store.listAgentJobs({ status: 'queued', limit: 20 });
+  if (queuedAgentJobs.length > 0) {
+    reminders.push(
+      `ClipPro 工作台有 ${queuedAgentJobs.length} 条主人刚点下的一键待办任务（${queuedAgentJobs.slice(0, 3).map((j) => `${j.code} ${j.title}`).join('、')}），请调用 clippro_list_agent_jobs 领取执行，完成后调用 clippro_complete_agent_job 自动写回界面！`
     );
   }
   return reminders;
@@ -623,6 +638,193 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'clippro_list_skills',
+    description: '【ClipPro 本地 Skill 策略仓与个人表达 DNA（单一源文件）】读取主人在 ClipPro 中维护的拆解 Skill、改写 Skill 和去 AI 味表达 DNA 红线，写脚本或拆爆款前务必先读。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['all', 'dna', 'deconstruct', 'rewrite'], description: '按类型过滤 Skill' },
+      },
+    },
+  },
+  {
+    name: 'clippro_list_productions',
+    description: '【ClipPro 作品流水线】查看当前 5 态流水线（选题/脚本/视觉制作/分发包就绪/已发布）中的视频作品、参考原稿、我的改写稿、字数红线核对与关联分发包路径。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: { type: 'string', enum: ['all', 'idea', 'scripting', 'producing', 'packaged', 'published'] },
+        q: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'clippro_commit_production',
+    description: '【写入/更新 ClipPro 作品流水线】创建新作品，或将 Agent 完成的五维商业拆解（deconstruct_5d）、去 AI 味改写定稿（draft_script）、阶段流转（stage）或分发包路径直接写回 ClipPro（自动生成本地 Markdown 镜像与撤销历史）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: '更新已有作品时传 id；新建留空' },
+        title: { type: 'string' },
+        stage: { type: 'string', enum: ['idea', 'scripting', 'producing', 'packaged', 'published'] },
+        source_title: { type: 'string' },
+        source_url: { type: 'string' },
+        source_transcript: { type: 'string' },
+        deconstruct_5d: { type: 'object' },
+        draft_script: { type: 'string' },
+        rewrite_skill_id: { type: 'string' },
+        dispatch_pack_dir: { type: 'string' },
+        dispatch_pack_name: { type: 'string' },
+        notes: { type: 'string' },
+        review_notes: { type: 'string', description: '单条视频的深度复盘解读与跨平台数据归因结论（显示在数据复盘中心）' },
+      },
+    },
+  },
+  {
+    name: 'clippro_get_dispatch_pack',
+    description: '【读取 7 平台分发包】读取指定流水线作品绑定的本地 dispatch_manifest.json 与 7 平台标题/正文/标签/置顶评论/合规规则。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        production_id: { type: 'number', description: '作品流水线 ID' },
+      },
+      required: ['production_id'],
+    },
+  },
+  {
+    name: 'clippro_update_dispatch_platform',
+    description: '【直改 7 平台分发包文案（原子双写 JSON + .md）】修改指定作品在某个平台的标题/备选标题/正文/标签/置顶评论/发布链接/发布状态，自动留备份并同步重写 dispatch_manifest.json 与 platforms/0X_平台.md。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        production_id: { type: 'number' },
+        platform: { type: 'string', enum: ['douyin', 'bilibili', 'xiaohongshu', 'weixin_channels', 'kuaishou', 'zhihu', 'xigua'] },
+        title: { type: 'string' },
+        alt_titles: { type: 'array', items: { type: 'string' } },
+        body: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        category: { type: 'string' },
+        pinned_comment: { type: 'string' },
+        post_url: { type: 'string' },
+        published: { type: 'boolean' },
+        published_at: { type: 'string' },
+      },
+      required: ['production_id', 'platform'],
+    },
+  },
+  {
+    name: 'clippro_list_pending_metrics_tasks',
+    description: '【1天/7天数据自动回采闹钟】列出所有已满 24 小时（1d 爆发期）或满 7 天（7d 长尾期）待回采真实数据的已发作品与各平台发布链接，供接入的 Agent 自动回采分析。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'clippro_commit_publish_metrics',
+    description: '【批量回写分平台 1d/7d 视频数据与复盘诊断】由接入的 Agent 将回采到的抖音/B站/小红书/视频号/快手/知乎/西瓜真实数据（播放/点赞/收藏/评论/转发/完播率/涨粉）及归因诊断写回 ClipPro 04 数据复盘中心（同作品同平台同期次自动去重更新）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_agent: { type: 'string', description: '回采 Agent 名称（如 codex / doubao / antigravity）' },
+        entries: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              production_id: { type: 'number' },
+              platform: { type: 'string' },
+              snapshot_stage: { type: 'string', enum: ['1d', '7d', 'latest'] },
+              post_url: { type: 'string' },
+              views: { type: 'number' },
+              likes: { type: 'number' },
+              saves: { type: 'number' },
+              comments: { type: 'number' },
+              shares: { type: 'number' },
+              watch_rate: { type: 'number', description: '完播率百分比 0-100' },
+              followers_gained: { type: 'number' },
+              avg_watch_sec: { type: 'number' },
+              diagnosis: { type: 'string', description: 'Agent 对该条视频在该平台表现的归因诊断与改法建议' },
+            },
+            required: ['production_id', 'platform'],
+          },
+        },
+      },
+      required: ['entries'],
+    },
+  },
+  {
+    name: 'clippro_list_ideas_and_voice',
+    description: '【读取主人的碎片灵感池与原声语言库】获取主人随手记的视频灵感点子（kind="idea"）以及招牌狠话/高频比喻/真实口癖（kind="voice"），便于写稿时贴近主人真实语感。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['all', 'idea', 'voice'] },
+        q: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'clippro_capture_idea_or_voice',
+    description: '【捕获主人的灵感或原声语言金句】在日常对话或复盘中发现主人脱口而出的神转折、爆款灵感（kind="idea"）或极具个人特色的原声狠话/口癖（kind="voice"）时，直接沉淀入库；当 auto_sync_dna=true 时自动编译进全局 expression_dna.md。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['idea', 'voice'], description: 'idea=视频灵感/钩子/反转；voice=我的原声语言/狠话/比喻' },
+        title: { type: 'string', description: '一句话灵感标题或原声金句主体' },
+        content: { type: 'string', description: '展开说明、使用场景或原话上下文' },
+        tags: { type: 'array', items: { type: 'string' } },
+        pinned: { type: 'boolean' },
+        auto_sync_dna: { type: 'boolean', description: 'kind=voice 时是否同步编译进全局 expression_dna.md（默认 true）' },
+      },
+      required: ['kind', 'title'],
+    },
+  },
+  {
+    name: 'clippro_save_skill',
+    description: '【保存/智能融合本地 Markdown Skill】将 Agent 根据真实数据复盘优化后的 Skill 规则，或将「主人本地魔改版 + 上游高星新版」智能融合后的最终版本安全写回本地 skills/*.md。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        kind: { type: 'string', enum: ['dna', 'deconstruct', 'rewrite'] },
+        category: { type: 'string', enum: ['dna', 'deconstruct', 'script', 'tech_review', 'motion_storyboard', 'de_ai', 'analytics', 'prompt_eng'] },
+        target_scene: { type: 'string' },
+        description: { type: 'string' },
+        body: { type: 'string' },
+        banned_phrases: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['name', 'body'],
+    },
+  },
+  {
+    name: 'clippro_list_agent_jobs',
+    description: '【一键任务接单口】列出主人在 ClipPro 界面上点下的一键 Agent 任务队列（五维拆解、写稿精修、前3秒钩子爆改、单视频数据深度解读、1d/7d数据回采、按PPT模板站制作、定制中文Skill），支持直接领取并执行。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['queued', 'running', 'completed', 'all'], description: '默认 queued（优先领取待办任务）' },
+        limit: { type: 'number', description: '最多返回条数，默认 20' },
+      },
+    },
+  },
+  {
+    name: 'clippro_complete_agent_job',
+    description: '【一键任务自动写回】提交已完成任务的结果，系统将按 job_type 自动写回对应作品的五维拆解(deconstruct_5d)、定稿区(draft_script)、视频深度复盘(review_notes)、分平台数据快照或本地中文 Skill，并实时刷新 ClipPro 界面！',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'number', description: '任务 ID（来自 clippro_list_agent_jobs）' },
+        executor: { type: 'string', description: '执行该任务的 Agent 名称（如 doubao / antigravity / codex / claude）' },
+        result_text: { type: 'string', description: '生成的文本结果（如终稿、钩子方案、视频深度解读或 JSON 字符串）' },
+        result_json: { type: 'object', description: '可选：结构化 JSON 结果（如五维拆解对象、entries 指标数组或新 Skill 对象）' },
+        result_summary: { type: 'string', description: '一句话结果摘要（给主人看）' },
+      },
+      required: ['job_id'],
     },
   },
 ];
@@ -1282,7 +1484,7 @@ async function handleToolCall(name, args = {}) {
 
     if (name === 'clippro_get_fx_spec') {
       const popostSkillDir = path.join(RUNTIME.clipproDir, 'plugins', 'popost', 'skills', 'popost');
-      const spec = getMotionSpecByCode(args.code || '', popostSkillDir);
+      const spec = getMotionSpecByCode(args.code || '', popostSkillDir, RUNTIME.clipproDir, APP_ROOT);
       if (!spec) return { error: `未找到编号为 ${args.code || ''} 的动效，请先调用 clippro_list_fx 查看全部编号` };
       return spec;
     }
@@ -1609,6 +1811,187 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    if (name === 'clippro_list_skills') {
+      const { skills_dir, skills } = listClipProSkills(RUNTIME.clipproDir);
+      const kind = String(args.kind || 'all').toLowerCase();
+      const filtered = kind === 'all' ? skills : skills.filter((s) => s.kind === kind);
+      return {
+        ok: true,
+        skills_dir,
+        count: filtered.length,
+        expression_dna: getExpressionDnaSkill(RUNTIME.clipproDir),
+        skills: filtered,
+      };
+    }
+
+    if (name === 'clippro_list_productions') {
+      const dna = getExpressionDnaSkill(RUNTIME.clipproDir);
+      const items = store.listClipProProductions({ stage: args.stage || 'all', q: args.q || '' }).map((p) => ({
+        ...p,
+        metrics: analyzeScriptMetrics(p.source_transcript || '', p.draft_script || '', dna.banned_phrases),
+      }));
+      return {
+        ok: true,
+        count: items.length,
+        stats: store.getProductionPipelineStats(),
+        items,
+      };
+    }
+
+    if (name === 'clippro_commit_production') {
+      const dna = getExpressionDnaSkill(RUNTIME.clipproDir);
+      const saved = Number(args.id || 0) > 0
+        ? store.updateClipProProduction(Number(args.id), args)
+        : store.upsertClipProProduction(args);
+      if (!saved) return { ok: false, error: '未找到目标作品记录' };
+      return {
+        ok: true,
+        production: {
+          ...saved,
+          metrics: analyzeScriptMetrics(saved.source_transcript || '', saved.draft_script || '', dna.banned_phrases),
+        },
+      };
+    }
+
+    if (name === 'clippro_get_dispatch_pack') {
+      const prod = store.getClipProProductionById(Number(args.production_id || 0));
+      if (!prod) return { ok: false, error: '未找到目标作品记录' };
+      if (!prod.dispatch_pack_dir) return { ok: false, error: '该作品尚未绑定本地分发包目录' };
+      try {
+        return { ok: true, production_id: prod.id, code: prod.code, pack: readProductionDispatchPack(prod.dispatch_pack_dir, prod.id) };
+      } catch (err) {
+        return { ok: false, error: String(err.message || err) };
+      }
+    }
+
+    if (name === 'clippro_update_dispatch_platform') {
+      const prod = store.getClipProProductionById(Number(args.production_id || 0));
+      if (!prod || !prod.dispatch_pack_dir) return { ok: false, error: '目标作品或其本地分发包目录不存在' };
+      try {
+        const saved = saveDispatchPlatformEdit({
+          packDir: prod.dispatch_pack_dir,
+          platformId: String(args.platform || ''),
+          patch: args,
+          backupDir: path.join(RUNTIME.clipproDir, 'dispatch_backups'),
+          productionId: prod.id,
+        });
+        const anyPub = Object.values(saved.platforms_map || {}).some((p) => Boolean(p?.published));
+        const prodPatch = { dispatch_platforms: saved.platforms_map, record_history: false };
+        if (anyPub && prod.stage === 'packaged') {
+          prodPatch.stage = 'published';
+          if (!prod.published_at) prodPatch.published_at = new Date().toISOString();
+        }
+        store.updateClipProProduction(prod.id, prodPatch);
+        return {
+          ok: true,
+          production_id: prod.id,
+          platform: args.platform,
+          md_written: saved.md_written,
+          updated_platform: saved.updated_platform,
+        };
+      } catch (err) {
+        return { ok: false, error: String(err.message || err) };
+      }
+    }
+
+    if (name === 'clippro_list_pending_metrics_tasks') {
+      return {
+        ok: true,
+        ...store.getPendingMetricsTasks(),
+        analytics_summary: store.getPublishAnalyticsDashboard().summary,
+      };
+    }
+
+    if (name === 'clippro_commit_publish_metrics') {
+      try {
+        const entries = Array.isArray(args.entries) ? args.entries : [];
+        const saved = store.commitPublishMetricsBatch(entries, { source_agent: args.source_agent || 'mcp_agent' });
+        return {
+          ok: true,
+          committed_count: saved.length,
+          items: saved,
+          summary: store.getPublishAnalyticsDashboard().summary,
+        };
+      } catch (err) {
+        return { ok: false, error: String(err.message || err) };
+      }
+    }
+
+    if (name === 'clippro_list_ideas_and_voice') {
+      const k = String(args.kind || 'all').trim().toLowerCase();
+      const q = String(args.q || '').trim().toLowerCase();
+      const all = store.listClipProIdeas().filter((it) => {
+        if (k !== 'all' && String(it.kind || 'idea') !== k) return false;
+        if (q && !`${it.title} ${it.content} ${(it.tags || []).join(' ')}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return {
+        ok: true,
+        total: all.length,
+        ideas: all.filter((x) => x.kind !== 'voice'),
+        voices: all.filter((x) => x.kind === 'voice'),
+      };
+    }
+
+    if (name === 'clippro_capture_idea_or_voice') {
+      const kind = args.kind === 'voice' ? 'voice' : 'idea';
+      const created = store.upsertClipProIdea({
+        kind,
+        title: String(args.title || '').trim(),
+        content: String(args.content || '').trim(),
+        tags: Array.isArray(args.tags) ? args.tags : [],
+        pinned: Boolean(args.pinned),
+        status: 'inbox',
+      });
+      let dnaSynced = null;
+      if (kind === 'voice' && args.auto_sync_dna !== false) {
+        const voiceItems = store.listClipProIdeas().filter((x) => x.kind === 'voice');
+        dnaSynced = syncVoiceBankIntoExpressionDna(RUNTIME.clipproDir, voiceItems);
+      }
+      return { ok: true, item: created, dna_synced_count: dnaSynced?.synced_count ?? null };
+    }
+
+    if (name === 'clippro_save_skill') {
+      const saved = saveClipProSkill(RUNTIME.clipproDir, args);
+      return { ok: true, skill: saved };
+    }
+
+    if (name === 'clippro_list_agent_jobs') {
+      const st = String(args.status || 'queued');
+      const jobs = store.listAgentJobs({ status: st, limit: Number(args.limit || 20) });
+      return {
+        ok: true,
+        status: st,
+        count: jobs.length,
+        jobs,
+      };
+    }
+
+    if (name === 'clippro_complete_agent_job') {
+      const jobId = Number(args.job_id || 0);
+      const job = store.getAgentJobById(jobId);
+      if (!job) return { ok: false, error: `未找到任务 #${jobId}` };
+      const executor = String(args.executor || 'mcp_agent');
+      const applied = applyAgentJobResult({
+        store,
+        clipproDir: RUNTIME.clipproDir,
+        job,
+        resultText: String(args.result_text || ''),
+        resultJson: args.result_json && typeof args.result_json === 'object' ? args.result_json : null,
+        executor,
+      });
+      const updated = store.updateAgentJob(jobId, {
+        status: 'completed',
+        executor,
+        result_text: String(args.result_text || ''),
+        result_json: args.result_json && typeof args.result_json === 'object' ? args.result_json : {},
+        result_summary: String(args.result_summary || applied.summary),
+        error_message: '',
+        completed_at: new Date().toISOString(),
+      });
+      return { ok: true, job: updated, applied };
+    }
+
     if (name === 'clip_ecosystem_manifest') {
       const stats = store.getStats();
       const personalDir = path.join(RUNTIME.clipproDir, 'personal_assets');
@@ -1622,8 +2005,17 @@ async function handleToolCall(name, args = {}) {
       const cfg = store.getConfig();
       const styleMem = store.getStyleMemory();
       return {
-        ecosystem: 'ClipVault + ClipPro Dual-Warehouse (Zero-Copy Shared SQLite WAL)',
+        ecosystem: 'ClipVault + ClipPro Dual-Warehouse (Zero-Copy Shared SQLite WAL · 52 MCP Tools)',
         version: APP_VERSION,
+        permanent_clippro_structure: {
+          flow: ['选题与灵感 (ideas/benchmark/trends)', '我的作品 (单作品工作区+7平台分发包直编)', 'AI 拼装剪辑台 (S1/M1/D1)', '数据复盘 (视频详细解读+7平台1d/7d宽表)'],
+          assets: ['实时动效 (40套60fps源码)', '原版音乐 (纯净原版+CC0+原创)', '片段与模板 (#S/蓝图/阿杜包 + PPT模板网站/母版/图文)'],
+          brain: ['AI 技能与人设 (我的表达DNA + 13套中文视频实战Skill + 中文精选技能市场)'],
+        },
+        agent_job_queue: {
+          queued_count: store.listAgentJobs({ status: 'queued', limit: 20 }).length,
+          how_to_handle: '当主人说「把 ClipPro 里的待办任务做了」或日常巡检时，先调 clippro_list_agent_jobs 领取 queued 任务，完成后调 clippro_complete_agent_job 自动写回对应作品/复盘/Skill 面板！',
+        },
         silent_standby_rule:
           '连上 ClipVault 即已同步联通 ClipPro 全部能力。如果主人当前没有使用 ClipPro 或只是日常看片整理，请把 ClipPro 相关工具和提示静默放着、绝不主动推销或打扰；一旦主人要求拆解对标博主、复刻视频、穿透音乐/纯音乐分离、调取高阶动效源码或打开 ClipPro，你已掌握一切，直接无缝上手。',
         background_agent_division:
@@ -1746,7 +2138,7 @@ rl.on('line', (line) => {
         capabilities: { tools: {} },
         serverInfo: { name: 'clipvault-mcp', version: APP_VERSION },
         instructions:
-          '你已同时接入主人的 ClipVault（短视频知识库）与 ClipPro（创作弹药库与 AI 拼装剪辑台）统一本地生态（39 个全生态工具）。首次交互请调用 clip_ecosystem_manifest 掌握全部路径、编号规则（S1/M1/D1 与 #V/#S/#B/#FX/#M）与人机后台分工铁律：音乐穿透、纯音乐/人声双轨分离（clippro_separate_audio）、对标博主深度剖析归纳、爆款精华自动拆封、热榜刷新与人设建档全部由你在后台自动完成；主人在 AI 拼装剪辑台打包好切片配方后，可调用 clippro_get_studio_recipe 零歧义直接取走真实切片文件与配方单出片。静默守则：若主人当前未用 ClipPro，Pro 能力先静默放着不打扰；一旦用到立即无缝调用。',
+          '你已同时接入主人的 ClipVault（短视频知识库）与 ClipPro（创作弹药库与 AI 拼装剪辑台）统一本地生态（52 个全生态工具）。首次交互请调用 clip_ecosystem_manifest 掌握全部路径、编号规则（S1/M1/D1 与 #V/#S/#B/#FX/#M/#J）与人机后台分工铁律：当主人在 ClipPro 界面点下任意「一键拆解 / 一键写稿 / 爆改钩子 / 视频深度解读 / 1天7天数据回采 / PPT制作 / 定制Skill」时，会实时进入任务队列，请调用 clippro_list_agent_jobs 领取并用 clippro_complete_agent_job 自动写回界面！其余后台重活（音乐穿透与双轨分离、对标拆解、精华拆封、7平台分发包直编、人设建档）也全部由你直接操作完成。静默守则：若主人当前未用 ClipPro，Pro 能力先静默放着不打扰；一旦用到立即无缝调用。',
       },
     });
   }

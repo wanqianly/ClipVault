@@ -1060,8 +1060,8 @@ test('v3.6.0 deep_insights normalization, reader_profile persistence, white-scre
   assert.match(prefsSrc, /return false;/, 'portrait adapt must default OFF');
   const metaSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'renderer', 'lib', 'buildMeta.ts'), 'utf8');
   assert.match(metaSrc, /version:\s*'4\.3\.0'/);
-  assert.match(metaSrc, /gitUpdates:\s*19/);
-  assert.match(metaSrc, /localIterations:\s*35/);
+  assert.match(metaSrc, /gitUpdates:\s*20/);
+  assert.match(metaSrc, /localIterations:\s*36/);
 });
 
 test('v3.6.1 hardening, crash guard, keyframe safety, and bundle slimming invariants', () => {

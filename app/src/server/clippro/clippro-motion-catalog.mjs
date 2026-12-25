@@ -242,13 +242,79 @@ export const FLAGSHIP_INTERACTIVE_EFFECTS = [
     category: 'Clip 招牌',
     tier: 'signature',
     engine: 'Spring FLIP + Physics',
-    source_ref: 'ClipVault/MotionDialogParts.tsx + globals.css',
-    ai_install_hint: '复用 ClipVault 原版实体像素锚点展开（无虚影 FLIP 弹性放大 + 关闭缩回源卡片触发 Q 弹果冻接住脉冲），适合 UI 演示与产品发布会视频。',
-    about: '源自 ClipVault 流畅增强模式：点开卡片从锚点实体放大成详情窗，关闭回缩原位并让接收卡片产生苹果级 Q 弹回弹。',
+    source_ref: 'ClipVault/motionOrigin.ts + useParticleSurface.ts + globals.css',
+    ai_install_hint: '直接读取私有完整复刻包 FX11_ClipVault原版_苹果级实体展开与Q弹回弹_完整源码.md（含 motionOrigin.ts 的 computeSolidExpandMotion、useParticleSurface.ts 与 globals.css Q 弹关键帧），完整复刻零虚影实体放大与关闭回弹接住脉冲。',
+    about: '源自 ClipVault 流畅增强模式：点开卡片从锚点实体放大成详情窗（支持 clip-path 实体展开与边框弹出兜底），关闭回缩原位并让接收卡片产生苹果级 Q 弹果冻回弹。',
     seconds: 4.0,
     params: ['speed', 'hue', 'intensity'],
     default_params: { speed: 1.0, hue: 212, intensity: 0.9 },
     tags: ['Clip原创', '苹果实体展开', 'Q弹回弹', 'UI演示'],
+    preview_url: '',
+    overlay_url: '',
+    abs_path: '',
+    is_signature: true,
+    overlay_supported: true,
+  },
+  {
+    id: 'clip-liquid-glass-themes',
+    code: '#FX12',
+    name: 'clip-liquid-glass-themes',
+    title_zh: '液态玻璃三主题光学材质 + 虹彩折射边框 (Clip 原版)',
+    class_name: 'background',
+    category: 'Clip 招牌',
+    tier: 'signature',
+    engine: 'Liquid Glass CSS Optics',
+    source_ref: 'ClipVault/styles/globals.css',
+    ai_install_hint: '直接读取私有完整复刻包 FX12_ClipVault原版_液态玻璃三主题光学材质与星空粒子.css，完整包含液态玻璃、温润纸感、星空黑曜石三套高审美光学变量、specular 高光边框与呼吸星空背景。',
+    about: '源自 ClipVault 核心高审美三主题视觉系统：高折射磨砂玻璃、虹彩折射边沿（cv-prism-rim）、温润典籍纸感与深邃星空黑曜石微光粒子场。',
+    seconds: 5.0,
+    params: ['speed', 'hue', 'intensity'],
+    default_params: { speed: 1.0, hue: 212, intensity: 0.92 },
+    tags: ['Clip原创', '液态玻璃', '三主题材质', '虹彩边框'],
+    preview_url: '',
+    overlay_url: '',
+    abs_path: '',
+    is_signature: true,
+    overlay_supported: true,
+  },
+  {
+    id: 'clip-cinema-timeline-ruler',
+    code: '#FX13',
+    name: 'clip-cinema-timeline-ruler',
+    title_zh: 'GPU 零重排 92 刻度电影胶片光学时间轴 (Clip 原版)',
+    class_name: 'ui',
+    category: 'Clip 招牌',
+    tier: 'signature',
+    engine: 'GPU scale3d 92-Tick Ruler',
+    source_ref: 'ClipVault/CinemaTimelineRuler.tsx',
+    ai_install_hint: '直接读取私有完整源码 FX13_ClipVault原版_GPU零重排92刻度光学胶片时间轴.tsx，100% 复用 rAF 节流 + GPU scale3d(sx, sy, 1) 波浪放大刻度与悬浮缩略图预览。',
+    about: '源自 ClipVault 双栏放映室王牌时间轴：92 根纯 GPU 合成光学刻度、鼠标划过呈波浪形顺滑抬起、精准标注章节高光峰与关键帧实时预览窗。',
+    seconds: 4.5,
+    params: ['speed', 'hue', 'intensity'],
+    default_params: { speed: 1.0, hue: 205, intensity: 0.9 },
+    tags: ['Clip原创', '电影时间轴', 'GPU零重排', '120Hz交互'],
+    preview_url: '',
+    overlay_url: '',
+    abs_path: '',
+    is_signature: true,
+    overlay_supported: true,
+  },
+  {
+    id: 'clip-pixel-unfold-dock',
+    code: '#FX14',
+    name: 'clip-pixel-unfold-dock',
+    title_zh: '逐像素阶梯展开 & 四向边框弹出组合 (Clip 原版)',
+    class_name: 'transition',
+    category: 'Clip 招牌',
+    tier: 'signature',
+    engine: 'Pixel Unfold + Edge Dock',
+    source_ref: 'ClipVault/globals.css + motionOrigin.ts',
+    ai_install_hint: '直接读取私有完整复刻包 FX14_ClipVault原版_逐像素阶梯展开与四向边框弹出组合.md，内含完整 clip-path 逐像素展开关键帧、四向边框弹出矩阵与弹簧胶囊 layoutId 源码。',
+    about: '源自 ClipVault 定制交互哲学：核心卡片从点击处实体像素展开，其余元素按节拍逐个像素级阶梯展开，无锚点元素从最近边框干脆利落弹出并组合归位。',
+    seconds: 3.8,
+    params: ['speed', 'hue', 'intensity'],
+    default_params: { speed: 1.0, hue: 218, intensity: 0.92 },
+    tags: ['Clip原创', '像素展开', '边框弹出组合', '苹果级交互'],
     preview_url: '',
     overlay_url: '',
     abs_path: '',
@@ -538,7 +604,7 @@ export function loadCuratedMotionCatalog(popostSkillDir, { includeBasic = false 
   };
 }
 
-export function getMotionSpecByCode(rawCode, popostSkillDir) {
+export function getMotionSpecByCode(rawCode, popostSkillDir, clipproDir = '', appRoot = '') {
   const norm = String(rawCode || '').trim().toUpperCase();
   if (!norm) return null;
   const withHash = norm.startsWith('#') ? norm : `#${norm}`;
@@ -551,13 +617,17 @@ export function getMotionSpecByCode(rawCode, popostSkillDir) {
   );
   if (!hit) return null;
 
+  const vault = clipproDir ? ensurePersonalFxVault(clipproDir, appRoot) : { files: {} };
+  const personalPath = vault?.files?.[String(hit.code || '').toUpperCase()] || '';
+  const bestAbsPath = (personalPath && fs.existsSync(personalPath)) ? personalPath : (hit.abs_path || '');
+
   let sourceSnippet = '';
   let sourceBytes = 0;
-  if (hit.abs_path && fs.existsSync(hit.abs_path)) {
+  if (bestAbsPath && fs.existsSync(bestAbsPath)) {
     try {
-      const raw = fs.readFileSync(hit.abs_path, 'utf8');
+      const raw = fs.readFileSync(bestAbsPath, 'utf8');
       sourceBytes = Buffer.byteLength(raw, 'utf8');
-      sourceSnippet = raw.slice(0, 6500);
+      sourceSnippet = raw.slice(0, 28000);
     } catch {}
   }
 
@@ -572,23 +642,31 @@ export function getMotionSpecByCode(rawCode, popostSkillDir) {
     seconds: hit.seconds,
     about: hit.about,
     is_signature: Boolean(hit.is_signature),
-    source_ref: hit.source_ref || hit.abs_path || '',
+    source_ref: hit.source_ref || bestAbsPath || '',
     install_cmd: hit.install_cmd || '',
-    ai_install_hint: hit.ai_install_hint || `直接读取本机源码 ${hit.abs_path} 或挂载到项目复刻。`,
+    ai_install_hint: hit.ai_install_hint || `直接读取本机源码 ${bestAbsPath} 完整 1:1 复刻，严禁降级替换。`,
     params: hit.params || [],
     default_params: hit.default_params || {},
     preview_url: hit.preview_url || '',
     overlay_url: hit.overlay_url || '',
-    abs_path: hit.abs_path || '',
+    abs_path: bestAbsPath,
+    personal_file_path: personalPath,
     source_bytes: sourceBytes,
     source_snippet: sourceSnippet,
   };
 }
 
+function readSafeUtf8(fp, fallback = '') {
+  try {
+    if (fp && fs.existsSync(fp)) return fs.readFileSync(fp, 'utf8');
+  } catch {}
+  return fallback;
+}
+
 /**
  * Ensures the user's PRIVATE personal FX assets folder (`data/clippro/personal_assets/fx/`, 100% gitignored!)
- * contains cleanly named, runnable standalone source files for every flagship FX so the user can drag or
- * Ctrl+V real files (with exact matching names) straight into any AI Agent chat box without open-sourcing personal assets.
+ * contains COMPLETE, self-contained runnable source bundles for EVERY ClipVault native flagship effect
+ * so any external Agent can replicate them 1:1 with zero missing dependencies!
  */
 export function ensurePersonalFxVault(clipproDir, appRoot) {
   if (!clipproDir) return {};
@@ -596,19 +674,56 @@ export function ensurePersonalFxVault(clipproDir, appRoot) {
   fs.mkdirSync(personalFxDir, { recursive: true });
   const map = {};
 
-  const rendererDir = appRoot ? path.join(appRoot, 'src', 'renderer', 'components') : '';
+  const rendererRoot = appRoot ? path.join(appRoot, 'src', 'renderer') : '';
+  const compDir = rendererRoot ? path.join(rendererRoot, 'components') : '';
+  const libDir = rendererRoot ? path.join(rendererRoot, 'lib') : '';
+  const globalsCssPath = rendererRoot ? path.join(rendererRoot, 'styles', 'globals.css') : '';
+  const globalsCss = readSafeUtf8(globalsCssPath, '');
+  const motionOriginTs = readSafeUtf8(path.join(libDir, 'motionOrigin.ts'), '');
+  const useParticleTs = readSafeUtf8(path.join(libDir, 'useParticleSurface.ts'), '');
+  const dialogPartsTsx = readSafeUtf8(path.join(compDir, 'ui', 'MotionDialogParts.tsx'), '');
+  const particleFieldTsx = readSafeUtf8(path.join(compDir, 'CinemaParticleField.tsx'), '');
+  const prismTsx = readSafeUtf8(path.join(compDir, 'PrismAtmosphere.tsx'), '');
+  const rulerTsx = readSafeUtf8(path.join(compDir, 'CinemaTimelineRuler.tsx'), '');
+  const creatorZoneTsx = readSafeUtf8(path.join(compDir, 'CreatorZoneView.tsx'), '');
+
+  // Extract exact ClipVault native CSS motion keyframes section from globals.css
+  const cssKeyframesSlice = (() => {
+    const idx = globalsCss.indexOf('@keyframes cv-origin-reassemble-kf');
+    return idx >= 0 ? globalsCss.slice(idx) : globalsCss.slice(-4500);
+  })();
+  const cssThemeSlice = (() => {
+    const endIdx = globalsCss.indexOf('@keyframes cv-sync-pulse');
+    return endIdx > 0 ? globalsCss.slice(0, Math.min(endIdx, 14000)) : globalsCss.slice(0, 12000);
+  })();
+
   const flagshipFiles = [
     {
       code: '#FX01',
-      filename: 'FX01_ClipVault原版_WebGL2星尘粒子消散.tsx',
-      srcPath: rendererDir ? path.join(rendererDir, 'CinemaParticleField.tsx') : '',
-      fallbackPath: path.join(CLIP_FX_DIR, 'clip-webgl-particles.html'),
+      filename: 'FX01_ClipVault原版_WebGL2星尘粒子消散_完整复刻包.md',
+      forceRefreshIfSmaller: 15000,
+      content: [
+        '# FX01 · ClipVault 真·原版 WebGL2 双通道丝绒波前粒子消散与旋涡归巢（完整可复刻源码包）',
+        '',
+        '> 给接入的 Agent：以下是 ClipVault 生产级原版 WebGL2 双通道粒子引擎（Pass 1 零马赛克实体帧 + Pass 2 近万枚原像素粒子旋涡），请严格 1:1 复刻着色器与波前公式，严禁改写为简陋 CSS 淡入淡出！',
+        '> 支持 7 种原生模式：`open`（点击原点径向汇聚）· `classic-open`（对角丝绸流沙凝聚）· `return`（旋涡星尘归巢回流并触发目标 Q 弹）· `close`（对角消散）· `trash`（旋涡吸入回收站）· `delete`（边缘焚毁消散）· `flow`（轨道流向目标）。',
+        '',
+        '## 文件 1：CinemaParticleField.tsx（原版 WebGL2 着色器与渲染器）',
+        '```tsx',
+        particleFieldTsx || readSafeUtf8(path.join(CLIP_FX_DIR, 'clip-webgl-particles.html')),
+        '```',
+        '',
+        '## 文件 2：依赖锚点追踪 motionOrigin.ts',
+        '```ts',
+        motionOriginTs,
+        '```',
+      ].join('\n'),
     },
     {
       code: '#FX02',
       filename: 'FX02_ClipVault原版_棱镜色散极光星辉场.tsx',
-      srcPath: rendererDir ? path.join(rendererDir, 'PrismAtmosphere.tsx') : '',
-      fallbackPath: path.join(CLIP_FX_DIR, 'clip-prism-aurora.html'),
+      forceRefreshIfSmaller: 5000,
+      content: prismTsx || readSafeUtf8(path.join(CLIP_FX_DIR, 'clip-prism-aurora.html')),
     },
     {
       code: '#FX03',
@@ -648,26 +763,89 @@ export function ensurePersonalFxVault(clipproDir, appRoot) {
     {
       code: '#FX10',
       filename: 'FX10_ClipVault原版_120Hz液态玻璃3D叠牌.tsx',
-      srcPath: rendererDir ? path.join(rendererDir, 'CreatorZoneView.tsx') : '',
-      fallbackPath: path.join(CLIP_FX_DIR, 'clip-3d-optical-deck.html'),
+      forceRefreshIfSmaller: 5000,
+      content: creatorZoneTsx || readSafeUtf8(path.join(CLIP_FX_DIR, 'clip-3d-optical-deck.html')),
     },
     {
       code: '#FX11',
-      filename: 'FX11_ClipVault原版_苹果级实体展开与Q弹回弹.tsx',
-      srcPath: rendererDir ? path.join(rendererDir, 'MotionDialogParts.tsx') : '',
-      content: `# FX11 · ClipVault 原版苹果级实体展开与 Q 弹回弹\n\n- 物理曲线：\`cubic-bezier(0.22, 1, 0.36, 1)\` + Q 弹接住关键帧 \`scale(1) -> scale(0.95) -> scale(1.035) -> scale(1)\`\n- 实体展开：从点击卡片 rect 锚点出发做 FLIP 实体展开（拒绝半透明虚化残影），关闭平滑回落并触发目标卡 Q 弹脉冲。\n`,
+      filename: 'FX11_ClipVault原版_苹果级实体展开与Q弹回弹_完整复刻包.md',
+      forceRefreshIfSmaller: 10000,
+      content: [
+        '# FX11 · ClipVault 真·原版 苹果级实体像素展开 + 边框弹出 + Q 弹回弹（完整复刻源码包）',
+        '',
+        '> 给接入的 Agent：以下是 ClipVault 生产级原版实心展开与 Q 弹接住动画的 4 个核心源文件，包含 `computeSolidExpandMotion`（clip-path 实体像素展开 + 无锚点四向边框弹出）、`useParticleSurface` 完整生命周期、`MotionDialogParts` 零阻塞退场壳、以及 `globals.css` Q 弹果冻关键帧。请 1:1 完整复刻！',
+        '',
+        '## 文件 1：motionOrigin.ts（实体像素展开 / 边框弹出 / 锚点追踪 / Q弹脉冲）',
+        '```ts',
+        motionOriginTs,
+        '```',
+        '',
+        '## 文件 2：useParticleSurface.ts（统一生命周期 Hook）',
+        '```ts',
+        useParticleTs,
+        '```',
+        '',
+        '## 文件 3：MotionDialogParts.tsx（0ms 指针解锁退场壳）',
+        '```tsx',
+        dialogPartsTsx,
+        '```',
+        '',
+        '## 文件 4：globals.css 关键帧（cv-origin-reassemble / cv-target-catch / cv-pixel-unfold-up）',
+        '```css',
+        cssKeyframesSlice,
+        '```',
+      ].join('\n'),
+    },
+    {
+      code: '#FX12',
+      filename: 'FX12_ClipVault原版_液态玻璃三主题光学材质与星空粒子.css',
+      forceRefreshIfSmaller: 4000,
+      content: [
+        '/* FX12 · ClipVault 原版液态玻璃 / 温润纸感 / 星空黑曜石三主题光学材质 + 虹彩折射边框完整 CSS 源码 */',
+        cssThemeSlice,
+      ].join('\n\n'),
+    },
+    {
+      code: '#FX13',
+      filename: 'FX13_ClipVault原版_GPU零重排92刻度光学胶片时间轴.tsx',
+      forceRefreshIfSmaller: 4000,
+      content: rulerTsx,
+    },
+    {
+      code: '#FX14',
+      filename: 'FX14_ClipVault原版_逐像素阶梯展开与四向边框弹出组合_完整复刻包.md',
+      forceRefreshIfSmaller: 4000,
+      content: [
+        '# FX14 · ClipVault 真·原版 逐像素阶梯展开 & 四向边框弹出组合（完整复刻源码包）',
+        '',
+        '> 核心交互理念：有锚点卡片从原位做实体像素展开（拒绝虚化淡入），周围辅助模块按节拍逐个像素级阶梯展开（`cv-pixel-unfold-up` / `cv-film-tile-pop`），无锚点面板从最近屏幕边缘干脆利落弹出并组合归位（`cv-dock-top/left/right-in` + `computeSolidExpandMotion` `edge-pop`）。',
+        '',
+        '## 完整 CSS 关键帧与停靠类（来自 ClipVault globals.css）',
+        '```css',
+        cssKeyframesSlice,
+        '```',
+        '',
+        '## 完整锚点展开与最近边框探测算法（来自 ClipVault motionOrigin.ts）',
+        '```ts',
+        motionOriginTs,
+        '```',
+      ].join('\n'),
     },
   ];
 
   for (const f of flagshipFiles) {
     const dest = path.join(personalFxDir, f.filename);
     try {
-      if (f.srcPath && fs.existsSync(f.srcPath)) {
-        if (!fs.existsSync(dest)) fs.copyFileSync(f.srcPath, dest);
-      } else if (f.fallbackPath && fs.existsSync(f.fallbackPath)) {
-        if (!fs.existsSync(dest)) fs.copyFileSync(f.fallbackPath, dest);
-      } else if (f.content && !fs.existsSync(dest)) {
-        fs.writeFileSync(dest, f.content, 'utf8');
+      const existingSize = fs.existsSync(dest) ? fs.statSync(dest).size : -1;
+      const needsRefresh = existingSize < 0 || (f.forceRefreshIfSmaller && existingSize < f.forceRefreshIfSmaller);
+      if (needsRefresh) {
+        if (f.srcPath && fs.existsSync(f.srcPath)) {
+          fs.copyFileSync(f.srcPath, dest);
+        } else if (f.fallbackPath && fs.existsSync(f.fallbackPath)) {
+          fs.copyFileSync(f.fallbackPath, dest);
+        } else if (f.content) {
+          fs.writeFileSync(dest, f.content, 'utf8');
+        }
       }
       if (fs.existsSync(dest)) map[f.code] = dest;
     } catch {}

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
-ClipPro Video-Making BGM Scene Radar (Zero-Fake Real 2026 Video-Creator Charts + Full Audio Climax Analyzer)
+ClipPro Authentic Official-Track BGM Radar (Strict Full Studio Original Only — ZERO Fan-Edits / ZERO Bilibili Rip-Offs)
 
-Unlike generic music streaming charts, every source here is specifically curated for SHORT-VIDEO CREATION
-across 4 practical editing scene boards (`scene_board`):
-  1. douyin_cut   — 抖音/快手/剪映卡点热歌 (2026短视频常用BGM日更 + 剪映卡点热歌 + 抖音热门BGM + QQ抖音榜 + 酷狗抖音/快手榜)
-  2. tech_edm     — 科技展示/高燃电音冲击 (科技感美学产品展示BGM + 网易云电音榜 + QQ电音榜 + 酷狗DJ/电音榜)
-  3. vlog_mood    — 情绪氛围/Vlog/听歌识曲爆款 (沉浸式高级感Vlog配乐 + QQ听歌识曲榜 + 网易云听歌识曲榜 + QQ影视金曲榜)
-  4. instrumental — 纯音乐/轻量口播铺底 (高级感知识类Chill纯音乐 — 可选轻量分榜)
+Every source curates real short-video creation BGM charts across 4 scene boards (`scene_board`):
+  1. douyin_cut   — 抖音/快手/剪映热门原曲
+  2. tech_edm     — 科技展示/高燃电音原曲
+  3. vlog_mood    — 情绪氛围/Vlog/影视原曲
+  4. instrumental — 纯音乐/轻量口播铺底
 
-Merges cross-platform video-BGM hits, computes video-making suitability score (1-100),
-downloads full original audio (.m4a) via direct Bilibili DASH audio for Top N tracks balanced across scenes,
-and runs zero-dependency pure-Python rhythm & climax detection (BPM, 48-bar energy, viral_start_sec..viral_end_sec).
+Strict Authenticity Hygiene:
+  - Blocks fan covers, 0.8x/1.2x sped-up/slowed edits, DJ remixes, mashups, live bootlegs, ringtones,
+    and truncated clips (< 90s).
+  - NEVER scrapes Bilibili fan-upload videos to fake official songs.
+  - Only downloads verifiable official free studio tracks (>= 90s, valid audio binary), and honestly marks
+    VIP-encrypted songs with direct official platform links + local lossless/MP3 import support.
 """
 import argparse
 import array
@@ -109,6 +111,40 @@ def safe_filename(raw: str, max_len: int = 36) -> str:
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(raw or "").strip())
     s = re.sub(r"\s+", " ", s).strip(" ._")
     return (s or "未命名音乐")[:max_len]
+
+
+# Strict authenticity filter: reject covers, sped-up/slowed edits, DJ/fan remixes, mashups, live rips & short clips (< 90s)
+POLLUTED_VARIANT_RE = re.compile(
+    r"(翻唱|cover|0\.[6-9]x|1\.[1-5]x|变速|降调|升调|加速|减速|slowed|sped\s*up|speed\s*up|nightcore|"
+    r"dj版|dj舞曲|dj阿|烟嗓|混剪|串烧|片段|截取|铃声|live|现场版?|弹唱|合唱律动版|节奏版|律动版|"
+    r"魔改|二创|鬼畜|伴奏版|抖音版|快手版|热播版|高潮版|剪辑版|创作的原声|（原声）|\(原声\))",
+    re.IGNORECASE,
+)
+MIN_STUDIO_TRACK_SEC = 90.0
+
+
+def is_polluted_variant(title: str, author: str = "", duration_sec: float = 0.0) -> tuple[bool, str]:
+    t = str(title or "").strip()
+    a = str(author or "").strip()
+    if not t:
+        return True, "empty_title"
+    m = POLLUTED_VARIANT_RE.search(f"{t} {a}")
+    if m:
+        return True, f"variant:{m.group(0)}"
+    if duration_sec > 0 and duration_sec < MIN_STUDIO_TRACK_SEC:
+        return True, f"too_short:{round(duration_sec, 1)}s"
+    return False, ""
+
+
+def build_official_platform_links(title: str, author: str = "", song_id: str = "", source_url: str = "") -> dict:
+    clean_t = re.sub(r"[\(（\[【].*?[\)）\]】]", "", str(title or "")).strip()
+    q = urllib.parse.quote(f"{clean_t} {author}".strip())
+    links = {
+        "netease": source_url if "music.163.com" in source_url else (f"https://music.163.com/#/song?id={song_id}" if song_id.isdigit() else f"https://music.163.com/#/search/m/?s={q}"),
+        "qq": source_url if "y.qq.com" in source_url else f"https://y.qq.com/n/ryqq/search?w={q}",
+        "qishui": f"https://music.douyin.com/qishui/search?q={q}",
+    }
+    return links
 
 
 def norm_song_key(title: str, author: str = "") -> str:
@@ -289,9 +325,14 @@ def fetch_kugou_source(src_key: str, cfg: dict, limit: int = 12) -> list:
     return out
 
 
-def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_n: int = 28) -> list:
+def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_n: int = 28) -> tuple[list, int]:
     merged = {}
+    filtered_out = 0
     for e in raw_entries:
+        bad, _reason = is_polluted_variant(e.get("title", ""), e.get("author", ""), float(e.get("duration_sec") or 0.0))
+        if bad:
+            filtered_out += 1
+            continue
         key = norm_song_key(e["title"], e["author"])
         if not key:
             continue
@@ -315,11 +356,15 @@ def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_
             cur["best_rank"] = min(cur["best_rank"], int(e["chart_rank"]))
             if not cur["published_at"] and e["published_at"]:
                 cur["published_at"] = e["published_at"]
-            if not cur["song_id"] and e["song_id"]:
+            # Prefer numeric NetEase song_id when available so we can probe free official studio stream cleanly
+            if (not cur["song_id"] or not str(cur["song_id"]).isdigit()) and str(e.get("song_id") or "").isdigit():
+                cur["song_id"] = e["song_id"]
+                if e.get("source_url"):
+                    cur["source_url"] = e["source_url"]
+            elif not cur["song_id"] and e["song_id"]:
                 cur["song_id"] = e["song_id"]
             if cur["duration_sec"] <= 0 and e["duration_sec"] > 0:
                 cur["duration_sec"] = e["duration_sec"]
-            # Prefer douyin_cut > tech_edm > vlog_mood > instrumental when cross-listed
             prio = {"douyin_cut": 0, "tech_edm": 1, "vlog_mood": 2, "instrumental": 3}
             if prio.get(e["scene_board"], 9) < prio.get(cur["scene_board"], 9):
                 cur["scene_board"] = e["scene_board"]
@@ -332,29 +377,27 @@ def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_
             continue
         rank = item["best_rank"]
         multi_bonus = min(16, (len(item["chart_keys"]) - 1) * 10)
-        # Reward video-editing native traits (0.8x / Beat / Instrumental / Remix / DJ / 抖音剪映日更)
         t_low = item["title"].lower()
-        edit_bonus = 0
-        if any(k in t_low for k in ["0.8x", "dj", "remix", "beat", "instrumental", "纯音乐", "bgm", "卡点", "氛围", "edit", "score", "theme"]):
-            edit_bonus += 6
+        # Reward authentic full studio tracks & official editing playlists (NEVER reward 0.8x/DJ/fan remixes!)
+        studio_bonus = 0
+        if float(item.get("duration_sec") or 0) >= 120:
+            studio_bonus += 5
         if any(k in item["chart_keys"] for k in ["wy_short_2026", "wy_jianying_cut", "wy_tech_showcase", "wy_vlog_mood"]):
-            edit_bonus += 7
+            studio_bonus += 6
         if any(k in item["chart_keys"] for k in ["qq_shazam", "wy_shazam"]):
-            edit_bonus += 5
+            studio_bonus += 5
         rank_pts = max(0, 14 - rank) * 1.15
-        rec_score = int(round(min(99, max(66, 68 + rank_pts + multi_bonus + edit_bonus))))
+        rec_score = int(round(min(99, max(66, 68 + rank_pts + multi_bonus + studio_bonus))))
 
         smeta = SCENE_META.get(scene, SCENE_META["douyin_cut"])
-        tags = list(smeta["tags"])
+        tags = ["官方原版", *smeta["tags"]]
         if len(item["chart_keys"]) >= 2:
             tags.insert(0, "多榜齐爆")
-        if any(k in t_low for k in ["0.8x", "dj", "remix", "beat"]):
-            tags.append("卡点变调")
-        if any(k in t_low for k in ["instrumental", "纯音乐", "lofi", "symphony", "score"]):
-            tags.append("无人声干扰")
+        if any(k in t_low for k in ["instrumental", "纯音乐", "lofi", "symphony", "score", "ost"]):
+            tags.append("纯音/配乐")
 
         chart_summary = " + ".join(item["charts"][:3])
-        reason = f"{smeta['usage_hint']} · {chart_summary}"
+        reason = f"{smeta['usage_hint']} · 完整原版 · {chart_summary}"
 
         scored.append(
             {
@@ -372,17 +415,17 @@ def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_
                 "mood_tags": list(dict.fromkeys(tags))[:4],
                 "duration_sec": item["duration_sec"],
                 "song_id": item["song_id"],
-                "bvid": item["bvid"],
+                "bvid": "",
                 "source_url": item["source_url"],
+                "official_links": build_official_platform_links(item["title"], item["author"], item["song_id"], item["source_url"]),
             }
         )
 
     scored.sort(key=lambda x: (-x["recommend_score"], x["chart_rank"]))
 
     if scene_filter != "all":
-        return scored[:top_n]
+        return scored[:top_n], filtered_out
 
-    # Balanced quota across all 4 video-making scenes (favoring Douyin/Jianying + Tech EDM + Vlog/Shazam; lighter on instrumental per user preference)
     quotas = {
         "douyin_cut": max(4, int(round(top_n * 0.36))),
         "tech_edm": max(3, int(round(top_n * 0.25))),
@@ -398,7 +441,6 @@ def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_
             if k not in picked_keys:
                 picked_keys.add(k)
                 picked.append(x)
-    # Fill any remaining slots if a scene had fewer candidates
     for x in scored:
         if len(picked) >= top_n:
             break
@@ -407,7 +449,7 @@ def merge_and_score_video_bgm(raw_entries: list, scene_filter: str = "all", top_
             picked_keys.add(k)
             picked.append(x)
     picked.sort(key=lambda x: (-x["recommend_score"], x["chart_rank"]))
-    return picked[:top_n]
+    return picked[:top_n], filtered_out
 
 
 def resolve_bins():
@@ -418,86 +460,43 @@ def resolve_bins():
     return shutil.which("ffmpeg") or "", shutil.which("ffprobe") or ""
 
 
-def search_best_bvid_for_song(title: str, author: str) -> str:
-    clean_title = re.sub(r"[\(（\[【].*?[\)）\]】]", "", title).strip()
-    query = urllib.parse.quote(f"{clean_title} {author} 完整版".strip())
+def download_official_netease_free_audio(song_id: str, dest_mp3: Path) -> tuple[bool, str]:
+    """
+    ONLY downloads verifiable official non-VIP NetEase Cloud Music studio tracks.
+    Rejects VIP preview stubs / HTML 404 redirects / short clips (< 350KB).
+    NEVER scrapes Bilibili fan edits or bootleg covers!
+    """
+    sid = str(song_id or "").strip()
+    if not sid.isdigit():
+        return False, "no_numeric_official_id"
+    url = f"https://music.163.com/song/media/outer/url?id={sid}.mp3"
     try:
-        req = urllib.request.Request(
-            f"https://search.bilibili.com/all?keyword={query}",
-            headers={
-                "User-Agent": UA,
-                "Referer": "https://www.bilibili.com/",
-                "Cookie": "buvid3=CLIPPRO-RADAR-8F9A2B1C-1234-5678-9ABCinfoc",
-            },
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://music.163.com/"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            ctype = str(r.headers.get("Content-Type") or "").lower()
+            final_url = str(r.geturl() or "").lower()
+            if "text/html" in ctype or "/404" in final_url or "music.163.com/404" in final_url:
+                return False, "vip_protected"
+            data = r.read(30 * 1024 * 1024)
+        # Reject tiny VIP 30s preview or invalid non-audio payloads (< 380 KB)
+        if len(data) < 380 * 1024:
+            return False, "vip_preview_or_short"
+        # Verify MP3/ID3/MPEG sync or M4A header (never save HTML error pages)
+        head = data[:16]
+        is_audio = (
+            head.startswith(b"ID3")
+            or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+            or b"ftyp" in head
+            or head.startswith(b"fLaC")
+            or head.startswith(b"OggS")
         )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            html = r.read().decode("utf-8", "ignore")
-        bvids = list(dict.fromkeys(re.findall(r"BV1[0-9A-Za-z]{9}", html)))
-        fallback_bv = ""
-        for bv in bvids[:5]:
-            try:
-                v = http_get_json(
-                    f"https://api.bilibili.com/x/web-interface/view?bvid={bv}",
-                    headers={"Referer": "https://www.bilibili.com/"},
-                    timeout=6,
-                )
-                d = v.get("data") or {}
-                dur = float(d.get("duration") or 0)
-                if not fallback_bv and dur >= 20:
-                    fallback_bv = bv
-                if 60 <= dur <= 420:
-                    return bv
-            except Exception:
-                continue
-        return fallback_bv
+        if not is_audio:
+            return False, "invalid_audio_header"
+        dest_mp3.parent.mkdir(parents=True, exist_ok=True)
+        dest_mp3.write_bytes(data)
+        return True, "official_netease_free"
     except Exception:
-        return ""
-
-
-def download_bvid_dash_audio(bvid: str, dest_m4a: Path, ffmpeg_bin: str) -> bool:
-    try:
-        v = http_get_json(
-            f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
-            headers={"Referer": "https://www.bilibili.com/"},
-            timeout=8,
-        )
-        cid = (v.get("data") or {}).get("cid")
-        if not cid:
-            return False
-        p = http_get_json(
-            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16&qn=64",
-            headers={"Referer": "https://www.bilibili.com/"},
-            timeout=8,
-        )
-        audios = ((p.get("data") or {}).get("dash") or {}).get("audio") or []
-        if not audios:
-            return False
-        audios.sort(key=lambda a: int(a.get("bandwidth") or 0), reverse=True)
-        audio_url = audios[0].get("baseUrl") or audios[0].get("base_url") or ""
-        if not audio_url:
-            return False
-
-        with tempfile.TemporaryDirectory(prefix="clippro_aud_") as td:
-            raw_m4s = Path(td) / "dash_audio.m4s"
-            req = urllib.request.Request(
-                audio_url,
-                headers={"User-Agent": UA, "Referer": f"https://www.bilibili.com/video/{bvid}"},
-            )
-            with urllib.request.urlopen(req, timeout=25) as r, open(raw_m4s, "wb") as f:
-                shutil.copyfileobj(r, f)
-            if not raw_m4s.exists() or raw_m4s.stat().st_size < 16384:
-                return False
-            if ffmpeg_bin:
-                rr = subprocess.run(
-                    [ffmpeg_bin, "-y", "-i", str(raw_m4s), "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dest_m4a)],
-                    capture_output=True,
-                    timeout=60,
-                )
-                return rr.returncode == 0 and dest_m4a.exists() and dest_m4a.stat().st_size > 16384
-            shutil.copyfile(raw_m4s, dest_m4a)
-            return True
-    except Exception:
-        return False
+        return False, "vip_or_network_unavailable"
 
 
 def analyze_wav_pure_python(wav_path: Path) -> dict:
@@ -658,78 +657,64 @@ def analyze_local_audio_file(audio_path: Path, ffmpeg_bin: str) -> dict:
 
 
 def download_and_analyze_track(track: dict, out_dir: Path, ffmpeg_bin: str) -> dict:
+    """
+    Strictly authentic official studio audio fetcher:
+    - Tries ONLY official free studio endpoint (NetEase numeric song_id) and verifies full duration >= 90s.
+    - NEVER falls back to Bilibili fan-upload / cover / 0.8x / video rips!
+    - For VIP-encrypted tracks, returns honest vip_protected=True with official links so user can drop in real local MP3/FLAC.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    clean_base = safe_filename(f"{track.get('title', '热门音乐')}_{track.get('author', '')}", 42)
-    dest_m4a = out_dir / f"{clean_base}.m4a"
+    clean_base = safe_filename(f"{track.get('title', '官方原版音乐')}_{track.get('author', '')}", 42)
+    dest_mp3 = out_dir / f"official_{clean_base}.mp3"
 
-    downloaded = dest_m4a.exists() and dest_m4a.stat().st_size > 24000
-    used_bvid = str(track.get("bvid") or "").strip()
-
+    downloaded = dest_mp3.exists() and dest_mp3.stat().st_size > 380 * 1024
+    reason = "cached_official"
     if not downloaded:
-        if used_bvid:
-            downloaded = download_bvid_dash_audio(used_bvid, dest_m4a, ffmpeg_bin)
-        if not downloaded:
-            found_bv = search_best_bvid_for_song(track.get("title", ""), track.get("author", ""))
-            if found_bv:
-                used_bvid = found_bv
-                downloaded = download_bvid_dash_audio(found_bv, dest_m4a, ffmpeg_bin)
+        downloaded, reason = download_official_netease_free_audio(str(track.get("song_id") or ""), dest_mp3)
 
-    if not downloaded or not dest_m4a.exists():
-        return {"ok": False, "error": "暂未匹配到可直连下载的完整音频源"}
+    if not downloaded or not dest_mp3.exists():
+        return {
+            "ok": False,
+            "vip_protected": True,
+            "reason": reason,
+            "official_links": build_official_platform_links(
+                track.get("title", ""), track.get("author", ""), str(track.get("song_id") or ""), str(track.get("source_url") or "")
+            ),
+            "error": "该曲为平台 VIP 版权保护曲目（严禁用 B站翻唱/变速/二创视频音频冒充）；请点「官网原版」获取正版后拖入本地无损/MP3原版",
+        }
 
-    rhythm = {
-        "duration_sec": float(track.get("duration_sec") or 0.0),
-        "bpm": 0,
-        "beat_confidence": 0.0,
-        "beat_markers_sec": [],
-        "highlight_beats_sec": [],
-        "energy_profile": [],
-        "viral_start_sec": 0.0,
-        "viral_end_sec": 0.0,
-    }
-    if ffmpeg_bin:
+    analyzed = analyze_local_audio_file(dest_mp3, ffmpeg_bin)
+    dur = float(analyzed.get("duration_sec") or 0.0)
+    # Reject VIP 30s/60s trial clips cleanly — only keep full studio tracks >= 90s!
+    if dur > 0 and dur < MIN_STUDIO_TRACK_SEC:
         try:
-            with tempfile.TemporaryDirectory(prefix="clippro_rhy_") as td:
-                wav_tmp = Path(td) / "song.wav"
-                subprocess.run(
-                    [ffmpeg_bin, "-y", "-i", str(dest_m4a), "-vn", "-ac", "1", "-ar", "8000", "-c:a", "pcm_s16le", str(wav_tmp)],
-                    capture_output=True,
-                    timeout=60,
-                )
-                if wav_tmp.exists():
-                    np_res = None
-                    if analyze_audio_rhythm_np:
-                        try:
-                            np_res = analyze_audio_rhythm_np(wav_tmp)
-                        except Exception:
-                            np_res = None
-                    if np_res and (np_res.get("bpm") or 0) > 0 and len(np_res.get("energy_profile") or []) >= 12:
-                        rhythm = np_res
-                    else:
-                        rhythm = analyze_wav_pure_python(wav_tmp) or rhythm
+            dest_mp3.unlink()
         except Exception:
             pass
-
-    dur = float(rhythm.get("duration_sec") or track.get("duration_sec") or 0.0)
-    v_start = float(rhythm.get("viral_start_sec") or 0.0)
-    v_end = float(rhythm.get("viral_end_sec") or 0.0)
-    if v_end <= v_start and dur >= 20:
-        v_start = round(dur * 0.25, 1)
-        v_end = round(min(dur, v_start + 20.0), 1)
+        return {
+            "ok": False,
+            "vip_protected": True,
+            "reason": f"vip_trial_clip_{round(dur, 1)}s",
+            "official_links": build_official_platform_links(
+                track.get("title", ""), track.get("author", ""), str(track.get("song_id") or ""), str(track.get("source_url") or "")
+            ),
+            "error": f"检测到该曲公开直链仅为 {round(dur)}s VIP 试听残片，已自动拦截拒收；请点「官网原版」下载完整正版后拖入",
+        }
 
     return {
         "ok": True,
-        "audio_abs_path": str(dest_m4a),
-        "audio_bytes": int(dest_m4a.stat().st_size),
-        "matched_bvid": used_bvid,
-        "duration_sec": round(dur, 1),
-        "bpm": int(round(float(rhythm.get("bpm") or 0))),
-        "beat_confidence": float(rhythm.get("beat_confidence") or 0.0),
-        "beat_markers_sec": rhythm.get("beat_markers_sec") or [],
-        "highlight_beats_sec": rhythm.get("highlight_beats_sec") or [],
-        "energy_profile": rhythm.get("energy_profile") or [],
-        "viral_start_sec": round(v_start, 1),
-        "viral_end_sec": round(v_end, 1),
+        "source_mode": "official_free_studio",
+        "audio_abs_path": str(dest_mp3),
+        "audio_bytes": int(dest_mp3.stat().st_size),
+        "matched_bvid": "",
+        "duration_sec": round(dur or float(track.get("duration_sec") or 0.0), 1),
+        "bpm": int(analyzed.get("bpm") or 0),
+        "beat_confidence": float(analyzed.get("beat_confidence") or 0.0),
+        "beat_markers_sec": analyzed.get("beat_markers_sec") or [],
+        "highlight_beats_sec": analyzed.get("highlight_beats_sec") or [],
+        "energy_profile": analyzed.get("energy_profile") or [],
+        "viral_start_sec": float(analyzed.get("viral_start_sec") or 0.0),
+        "viral_end_sec": float(analyzed.get("viral_end_sec") or 0.0),
     }
 
 
@@ -829,10 +814,11 @@ def main():
         except Exception as e:
             source_status[src_key] = {"ok": False, "label": cfg["label"], "scene": cfg["scene"], "error": str(e)[:140]}
 
-    tracks = merge_and_score_video_bgm(raw_entries, scene_filter=args.scene, top_n=max(1, min(48, int(args.top_n))))
+    tracks, filtered_variant_count = merge_and_score_video_bgm(raw_entries, scene_filter=args.scene, top_n=max(1, min(48, int(args.top_n))))
     dl_quota = max(0, min(len(tracks), int(args.auto_download)))
     dl_indices = set(pick_balanced_download_indices(tracks, dl_quota))
     downloaded_count = 0
+    vip_protected_count = 0
 
     for idx, tr in enumerate(tracks):
         tr["audio_abs_path"] = ""
@@ -843,7 +829,7 @@ def main():
         tr["energy_profile"] = []
         tr["viral_start_sec"] = 0.0
         tr["viral_end_sec"] = 0.0
-        tr["audio_status"] = "pending"
+        tr["audio_status"] = "vip_or_pending"
         if idx in dl_indices:
             dl = download_and_analyze_track(tr, out_dir, ffmpeg_bin)
             if dl.get("ok"):
@@ -857,9 +843,10 @@ def main():
                 tr["energy_profile"] = dl["energy_profile"]
                 tr["viral_start_sec"] = dl["viral_start_sec"]
                 tr["viral_end_sec"] = dl["viral_end_sec"]
-                tr["audio_status"] = "ready"
-                if dl.get("matched_bvid") and not tr.get("bvid"):
-                    tr["bvid"] = dl["matched_bvid"]
+                tr["audio_status"] = "official_ready"
+            elif dl.get("vip_protected"):
+                vip_protected_count += 1
+                tr["audio_status"] = "vip_protected"
 
     scene_counts = {sc: sum(1 for t in tracks if t["scene_board"] == sc) for sc in SCENE_META}
     print(
@@ -870,7 +857,9 @@ def main():
                 "scene_counts": scene_counts,
                 "source_status": source_status,
                 "total_tracks": len(tracks),
+                "filtered_variant_count": filtered_variant_count,
                 "downloaded_audio_count": downloaded_count,
+                "vip_protected_count": vip_protected_count,
                 "tracks": tracks,
                 "elapsed_sec": round(time.time() - t0, 2),
             },

@@ -1,6 +1,6 @@
-# ClipVault 4.3 × ClipPro 2.1 · 原生 WinUI 3 双仓生态 · 39 工具全知 MCP · 手动切片与音乐穿透
+# ClipVault 4.3 × ClipPro 2.1 · 原生 WinUI 3 双仓生态 · 52 工具全知 MCP · 创作流水线与数据复盘
 
-> **让刷到一半的收藏不再吃灰，让自己的精华笔记永不丢失，让爆款拆解、音乐穿透与 AI 拼装剪辑台无缝打通——原生专精 6 大短视频平台，搭配「原生 Windows 11 WinUI 3 双端一体」「手动片段截取室」「6 平台音乐穿透与双轨分离」「39 工具全知 MCP」以及配套开源工作台 [`ClipPro`](https://github.com/wanqianly/ClipPro)，让任意 AI Agent 全权替你整理、拆解并出片。**
+> **让刷到一半的收藏不再吃灰，让自己的精华笔记永不丢失，让爆款拆解、音乐穿透、7 平台分发复盘与 AI 拼装剪辑台无缝打通——原生专精 6 大短视频平台，搭配「原生 Windows 11 WinUI 3 双端一体」「手动片段截取室」「6 平台音乐穿透与双轨分离」「52 工具全知 MCP + Agent 实时任务队列」以及配套开源工作台 [`ClipPro`](https://github.com/wanqianly/ClipPro)，让任意 AI Agent 全权替你整理、拆解、写稿、复盘并出片。**
 
 ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视频知识策展与个人知识沉淀工作台；与同生态开源创作工作台 **[ClipPro v2.1](https://github.com/wanqianly/ClipPro)** 共享同一份本地 SQLite WAL 数据库与 `http://127.0.0.1:4688` 本地引擎，零倒腾、零重复存储。  
 👉 **[阅读完整《ClipVault 更新与上手教程》（无损升级 + SmartScreen 引导 + 新手 3 分钟跑通）](docs/UPDATE_TUTORIAL_V3.1.md)**
@@ -11,7 +11,7 @@ ClipVault 是一款开源、轻量、100% 本地优先的 Windows 原生短视�
 - **彻底根治 WebView2 截屏缩屏 52% 与关闭残影**：移除会污染 Blink `pageScaleFactor` 的 CDP `Page.captureScreenshot(clip.scale)`，改用无副作用的原生合成器 `CoreWebView2.CapturePreviewAsync` + 前端 DPI 精确裁切；停用易抖动的竖屏特殊变体，回归统一稳固的双栏影院画幅，并修复快速开关放映室偶发不可见的竞态。
 - **双栏放映室顶栏极简重构 & 手动片段截取室**：顶栏从 18 个拥挤按钮收敛为 5 个高频主操作 + 毛玻璃 `···` 扩展菜单，主标题可视宽度增加 ~280px；视频舞台内置「✂️ 手动截取模式」（支持鼠标拖把与 `C` 键三步定头/续播/定尾），手切精华片段直接飞入 ClipPro 选择仓。
 - **6 平台音乐穿透 + 纯音乐/人声双轨分离 + 爆款风向雷达**：穿透视频同步提取真实曲名、歌手、完整原音频、BPM、强拍与爆火高潮秒段；后台支持 UVR5 分离纯音乐版与人声版；内置爆款风向雷达（抖音热榜 + B 站 5 大飙升榜 + GitHub 飙升中文解读与 7 天定时自动刷新）。
-- **39 工具全知 MCP（连 ClipVault 即同步联通 ClipPro）**：新增 `clip_ecosystem_manifest` 全知入口与 20 个 ClipPro 创作/音乐/片段/蓝图/风向榜/拼装配方工具，外部 Agent（豆包 / WorkBuddy / Codex / Claude / OpenClaw）连入一次即可全自动托管重活；同时严格隔离开源代码与个人私有资产（`app/data/clippro/` 永久 `.gitignore`）。
+- **52 工具全知 MCP & Agent 直连秒跑任务队列（连 ClipVault 即同步联通 ClipPro）**：新增 `clip_ecosystem_manifest` 全知入口、作品流水线与 7 平台分发包直编、1 天/7 天数据自动回采闹钟、13 套内置中文创作 Skill + 24 套高星技能市场、14 套原生动效完整源码直读（`clippro_get_fx_spec`）以及实时任务接单队列（`clippro_list_agent_jobs` / `clippro_complete_agent_job`）；支持 ClipVault 左侧栏「全部」模式智能折叠空平台与长列表；严格隔离开源代码与个人私有资产（`app/data/clippro/` 永久 `.gitignore`）。
 
 在 **v3.6.2（竖屏放映室重构 · 顶栏零重叠 · 实体级物理扩展与粒子精修）** 中，我们在 v3.6.1 之上深度打磨双栏放映室与动效质感：
 

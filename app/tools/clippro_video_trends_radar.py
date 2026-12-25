@@ -493,6 +493,44 @@ def enrich_github_repo_zh(repo: str, desc: str, lang: str, today_stars: int, tot
     }
 
 
+def _extract_readme_points(md_text: str) -> tuple[str, list[str]]:
+    """Extract clean human-readable intro paragraph + up to 5 real feature/usage highlights from a GitHub README."""
+    cleaned = re.sub(r"```.*?```", "\n", md_text or "", flags=re.S)
+    cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.S)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+
+    intro_lines: list[str] = []
+    bullet_lines: list[str] = []
+    skip_re = re.compile(
+        r"^(license|mit|apache|contributing|acknowledg|star history|table of contents|sponsors?|badges?|"
+        r"http|www\.|npm install|pip install|git clone|docker )",
+        re.I,
+    )
+    for raw_ln in cleaned.splitlines():
+        s = raw_ln.strip()
+        if not s or len(s) < 16:
+            continue
+        if s.startswith("|") or s.startswith("---"):
+            continue
+        is_bullet = bool(re.match(r"^[-*+•]\s+", s)) or bool(re.match(r"^\d+\.\s+", s))
+        text = re.sub(r"^[#>*\-+•\d.\s]+", "", s).strip()
+        text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+        text = re.sub(r"`([^`]+)`", r"\1", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) < 18 or skip_re.search(text) or "shields.io" in text.lower():
+            continue
+        if is_bullet:
+            if len(bullet_lines) < 5:
+                bullet_lines.append(text[:170])
+        else:
+            if len(intro_lines) < 3 and not raw_ln.lstrip().startswith("#"):
+                intro_lines.append(text[:220])
+    intro = " ".join(intro_lines)[:440]
+    return intro, bullet_lines
+
+
 def fetch_github_repo_deep_detail(repo: str) -> dict:
     clean_repo = re.sub(r"^https?://github\.com/", "", str(repo or "").strip()).strip("/")
     if "/" not in clean_repo:
@@ -513,27 +551,29 @@ def fetch_github_repo_deep_detail(repo: str) -> dict:
     license_name = str(((meta.get("license") or {}).get("spdx_id")) or "").strip()
 
     readme_excerpt = ""
+    raw_bullets: list[str] = []
     try:
         rm = http_get_json(f"https://api.github.com/repos/{clean_repo}/readme", headers=headers, timeout=10)
         raw_b64 = str(rm.get("content") or "")
         if raw_b64:
             md_text = base64.b64decode(raw_b64).decode("utf-8", "ignore")
-            # Strip HTML tags, badges, code blocks, keep meaningful intro lines
-            md_text = re.sub(r"```.*?```", " ", md_text, flags=re.S)
-            md_text = re.sub(r"<[^>]+>", " ", md_text)
-            md_text = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", md_text)
-            md_text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", md_text)
-            lines = [
-                re.sub(r"^[#>*\-\s]+", "", ln).strip()
-                for ln in md_text.splitlines()
-            ]
-            meaningful = [ln for ln in lines if len(ln) >= 24 and not ln.startswith("http") and "badge" not in ln.lower()]
-            readme_excerpt = " ".join(meaningful[:4])[:460]
+            readme_excerpt, raw_bullets = _extract_readme_points(md_text)
     except Exception:
         pass
 
     base_detail = enrich_github_repo_zh(clean_repo, desc, lang, 0, stars, forks)
-    zh_readme = _translate_en_to_zh_fast(readme_excerpt, timeout=3.5) if readme_excerpt else ""
+    zh_readme = _translate_en_to_zh_fast(readme_excerpt, timeout=4.0) if readme_excerpt else ""
+    zh_highlights: list[str] = []
+    for b in raw_bullets[:5]:
+        zb = _translate_en_to_zh_fast(b, timeout=3.0) if not _has_cjk(b) else b
+        zh_highlights.append(zb or b)
+
+    # Upgrade zh_what with REAL translated README intro when GitHub description was missing or too cryptic!
+    if zh_readme and (not desc or len(desc) < 42 or len(str(base_detail.get("zh_what") or "")) < 26):
+        first_sentence = re.split(r"[。！？\n]", zh_readme)[0].strip()
+        if len(first_sentence) >= 12:
+            base_detail["zh_what"] = f"{first_sentence}。"
+
     base_detail.update(
         {
             "topics": topics,
@@ -541,6 +581,7 @@ def fetch_github_repo_deep_detail(repo: str) -> dict:
             "license": license_name,
             "readme_excerpt": zh_readme or readme_excerpt,
             "readme_excerpt_raw": readme_excerpt,
+            "zh_highlights": zh_highlights,
             "deep_fetched": True,
         }
     )

@@ -121,6 +121,7 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
       music_assets_count: 1,
       projects_count: 1,
       ideas_count: 0,
+      productions_count: 0,
     });
 
     const idea = store.upsertClipProIdea({
@@ -358,6 +359,400 @@ describe('v4.0 Shared ClipPro Assets Backend (Zero-Copy SQLite WAL + HTTP + Trav
 
       const delCc0 = await fetch(`${BASE_URL}/api/clippro/music/${cc0Id}`, { method: 'DELETE' }).then((r) => r.json());
       assert.equal(delCc0.ok, true);
+
+      // Verify Compound Productions Pipeline + Local .md Skills Warehouse + Word/De-AI Metrics + Undo History + Dispatch Scan
+      const skillsRes = await fetch(`${BASE_URL}/api/clippro/skills`).then((r) => r.json());
+      assert.equal(skillsRes.ok, true);
+      assert.ok(skillsRes.skills.length >= 5, 'should auto-seed 5 starter markdown skills');
+      assert.ok(skillsRes.expression_dna.banned_phrases.includes('赋能'));
+
+      const saveSkillRes = await fetch(`${BASE_URL}/api/clippro/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'custom_test_skill',
+          name: '测试自定义改写 Skill',
+          kind: 'rewrite',
+          target_scene: '测试场景',
+          body: '# 测试策略\n只讲干货不说废话。',
+        }),
+      }).then((r) => r.json());
+      assert.equal(saveSkillRes.ok, true);
+      assert.equal(saveSkillRes.skill.id, 'custom_test_skill');
+
+      const prodRes = await fetch(`${BASE_URL}/api/clippro/productions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '实测开源神器 NOCA',
+          stage: 'scripting',
+          source_kind: 'trend_repo',
+          source_title: 'NVIDIA/NOCA',
+          source_transcript: '这是一段正好五十个字左右的爆款原稿测试文本用来核对改写后的字数偏差比例以及预计口播时长计算是否精准无误',
+          draft_script: '这是一段包含赋能和综上所述两个禁用词的测试初稿文本用来验证自动扫描和字数核对功能是否全部正常生效',
+        }),
+      }).then((r) => r.json());
+      assert.equal(prodRes.ok, true);
+      const pid = prodRes.production.id;
+      assert.ok(prodRes.production.code.match(/^\d{2}-\d{2}-\d{2}-\d{2}$/));
+      assert.equal(prodRes.production.metrics.ai_cliche_count, 2);
+      assert.ok(fs.existsSync(prodRes.production.markdown_path), 'should write local Markdown mirror');
+
+      // Updating draft records undo history and cleans banned phrases
+      const prodPatch = await fetch(`${BASE_URL}/api/clippro/productions/${pid}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          draft_script: '三秒直出实录：一句话让电脑自己把活干完，直接省掉半小时机械点击，这才是真提效。',
+          stage: 'producing',
+        }),
+      }).then((r) => r.json());
+      assert.equal(prodPatch.ok, true);
+      assert.equal(prodPatch.production.stage, 'producing');
+      assert.equal(prodPatch.production.metrics.ai_cliche_count, 0);
+      assert.equal(prodPatch.production.script_history.length, 1);
+
+      // Dispatch packages scan links manifest directories cleanly into packaged stage
+      const fakeDispatchRoot = path.join(srvTmp, 'fake_dispatch');
+      const fakePack = path.join(fakeDispatchRoot, 'DemoPack_2026');
+      fs.mkdirSync(fakePack, { recursive: true });
+      fs.writeFileSync(
+        path.join(fakePack, 'dispatch_manifest.json'),
+        JSON.stringify({
+          package_name: 'DemoPack_2026',
+          project: { name: '测试 7 平台分发大片' },
+          assets: { video: { path: 'demo.mp4', duration_sec: 95 } },
+          platforms: [{ id: 'douyin', name: '抖音', title: '抖音标题' }, { id: 'bilibili', name: 'B站', title: 'B站标题' }],
+        }),
+        'utf8'
+      );
+      const scanRes = await fetch(`${BASE_URL}/api/clippro/productions/scan-dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dispatch_packages_dir: fakeDispatchRoot }),
+      }).then((r) => r.json());
+      assert.equal(scanRes.ok, true);
+      assert.equal(scanRes.synced_count, 1);
+      assert.equal(scanRes.items[0].stage, 'packaged');
+
+      // Live 7-platform dispatch pack editor: read + atomic dual-write JSON & .md + traversal guard
+      const packProdId = scanRes.items[0].id;
+      const packRead = await fetch(`${BASE_URL}/api/clippro/productions/${packProdId}/dispatch-pack`).then((r) => r.json());
+      assert.equal(packRead.ok, true);
+      assert.equal(packRead.pack.platforms.length, 2);
+
+      const thirtyHoursAgo = new Date(Date.now() - 30 * 3600 * 1000).toISOString();
+      const packEdit = await fetch(`${BASE_URL}/api/clippro/productions/${packProdId}/dispatch-pack/douyin`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '精修后的抖音 26 字爆款标题',
+          body: '三秒直出实录：直接改本地分发包并同步写回 JSON 和 Markdown。',
+          tags: ['#AI工具', '#ClipPro'],
+          pinned_comment: '你们平时发几个平台？',
+          published: true,
+          published_at: thirtyHoursAgo,
+          post_url: 'https://www.douyin.com/video/7999999999999',
+        }),
+      }).then((r) => r.json());
+      assert.equal(packEdit.ok, true);
+      assert.ok(fs.existsSync(path.join(fakePack, 'platforms', '01_抖音.md')), 'must dual-write platforms/01_抖音.md');
+      const mdWrittenText = fs.readFileSync(path.join(fakePack, 'platforms', '01_抖音.md'), 'utf8');
+      assert.ok(mdWrittenText.includes('精修后的抖音 26 字爆款标题'));
+      const manifestDisk = JSON.parse(fs.readFileSync(path.join(fakePack, 'dispatch_manifest.json'), 'utf8'));
+      assert.equal(manifestDisk.platforms[0].title, '精修后的抖音 26 字爆款标题');
+
+      const badPackAsset = await fetch(`${BASE_URL}/api/clippro/productions/${packProdId}/dispatch-asset?rel=../../secret.txt`);
+      assert.equal(badPackAsset.status, 404, 'dispatch-asset must strictly reject traversal');
+
+      // 1d / 7d pending alarm & orthogonal analytics dashboard (dedup upsert + by_video + by_platform + by_skill)
+      const pendBefore = await fetch(`${BASE_URL}/api/clippro/analytics/pending`).then((r) => r.json());
+      assert.equal(pendBefore.ok, true);
+      assert.ok(pendBefore.due_1d.some((t) => t.production_id === packProdId && t.platform === 'douyin'), '30h post must enter due_1d alarm');
+
+      const mCommit = await fetch(`${BASE_URL}/api/clippro/analytics/metrics`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_agent: 'test_agent',
+          entries: [
+            { production_id: packProdId, platform: 'douyin', snapshot_stage: '1d', views: 10000, likes: 620, saves: 410, watch_rate: 42.5, diagnosis: '前3秒留存高' },
+            { production_id: packProdId, platform: 'douyin', snapshot_stage: '7d', views: 32000, likes: 1900, saves: 1440, watch_rate: 44.0, followers_gained: 210, diagnosis: '7天长尾突破3倍' },
+            { production_id: packProdId, platform: 'bilibili', snapshot_stage: '1d', views: 5000, likes: 380, saves: 450, watch_rate: 51.0 },
+          ],
+        }),
+      }).then((r) => r.json());
+      assert.equal(mCommit.ok, true);
+      assert.equal(mCommit.count, 3);
+
+      // Re-committing same (production_id, platform, 1d) must upsert in place rather than duplicating rows
+      await fetch(`${BASE_URL}/api/clippro/analytics/metrics`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ production_id: packProdId, platform: 'douyin', snapshot_stage: '1d', views: 10500, likes: 640, saves: 420 }),
+      });
+
+      const dash = await fetch(`${BASE_URL}/api/clippro/analytics/dashboard`).then((r) => r.json());
+      assert.equal(dash.ok, true);
+      assert.equal(dash.summary.total_snapshots, 3, 'upsert must keep snapshot count at 3 with zero duplicates');
+      const vRow = dash.by_video.find((v) => v.production_id === packProdId);
+      assert.ok(vRow, 'by_video must contain measured production');
+      const dyCell = vRow.platforms.find((p) => p.platform === 'douyin');
+      assert.equal(dyCell.best.views, 32000);
+      assert.equal(dyCell.tail_ratio, 3.05, 'tail_ratio = 32000 / 10500 = 3.05');
+      const dyBoard = dash.by_platform.find((p) => p.platform === 'douyin');
+      assert.equal(dyBoard.total_views, 32000);
+      assert.equal(dyBoard.videos.length, 1);
+
+      const pendAfter = await fetch(`${BASE_URL}/api/clippro/analytics/pending`).then((r) => r.json());
+      assert.equal(pendAfter.due_1d.some((t) => t.production_id === packProdId && t.platform === 'douyin'), false, 'committed 1d must clear due_1d alarm');
+
+      const delSkill = await fetch(`${BASE_URL}/api/clippro/skills/custom_test_skill`, { method: 'DELETE' }).then((r) => r.json());
+      assert.equal(delSkill.ok, true);
+      const delProd = await fetch(`${BASE_URL}/api/clippro/productions/${pid}`, { method: 'DELETE' }).then((r) => r.json());
+      assert.equal(delProd.ok, true);
+
+      // Module B: Idea -> Production promotion, Authentic Voice -> expression_dna.md sync, & Smart Non-Overwriting Auto-Upgrade
+      const ideaRes = await fetch(`${BASE_URL}/api/clippro/ideas`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'idea', title: '140BPM 三体水滴纯代码动效', content: '开场直接 0.5 秒静音反差', tags: ['视觉动效'] }),
+      }).then((r) => r.json());
+      assert.equal(ideaRes.ok, true);
+      const promoIdea = await fetch(`${BASE_URL}/api/clippro/ideas/${ideaRes.idea.id}/promote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(promoIdea.ok, true);
+      assert.equal(promoIdea.idea.status, 'promoted');
+      assert.equal(promoIdea.production.stage, 'scripting');
+
+      const voiceRes = await fetch(`${BASE_URL}/api/clippro/ideas`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'voice', title: '别画大饼，实测跑不通直接砍掉', content: '测评打假口吻', tags: ['招牌狠话'] }),
+      }).then((r) => r.json());
+      assert.equal(voiceRes.ok, true);
+      const syncDna = await fetch(`${BASE_URL}/api/clippro/skills/sync-voice-dna`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(syncDna.ok, true);
+      assert.equal(syncDna.synced_count, 1);
+      assert.ok(syncDna.dna.body.includes('别画大饼，实测跑不通直接砍掉'), 'voice item must compile into expression_dna.md');
+      assert.ok(syncDna.dna.body.includes('## 1. 口吻与人设底色'), 'voice sync must preserve existing DNA rules');
+
+      // Install community skill -> auto-upgrade when unmodified -> protect when locally modified -> backup_and_apply
+      const instHub = await fetch(`${BASE_URL}/api/clippro/skills/install-hub`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'demo_hub_skill',
+          repo: 'demo/high-star-skill',
+          name: '高星演示 Skill',
+          category: 'tech_review',
+          stars: 12800,
+          source_url: 'https://raw.githubusercontent.com/demo/high-star-skill/main/SKILL.md',
+          body: '# Upstream v1\nOriginal clean skill.',
+          auto_upgrade: true,
+        }),
+      }).then((r) => r.json());
+      assert.equal(instHub.ok, true);
+      const hubId = instHub.skill.id;
+      assert.equal(instHub.skill.is_local_modified, false);
+
+      // 1) Unmodified -> automatic silent upgrade!
+      const chkAuto = await fetch(`${BASE_URL}/api/clippro/skills/check-upgrades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: hubId, _test_upstream_body: '# Upstream v2\nAuto upgraded cleanly.' }),
+      }).then((r) => r.json());
+      assert.equal(chkAuto.ok, true);
+      assert.equal(chkAuto.auto_upgraded, 1);
+      const skAfterAuto = chkAuto.skills.find((s) => s.id === hubId);
+      assert.ok(skAfterAuto.body.includes('Upstream v2'), 'unmodified skill must auto-upgrade');
+
+      // 2) User locally customizes -> NEVER overwrite! Stage pending_upgrade instead
+      await fetch(`${BASE_URL}/api/clippro/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: hubId, name: '高星演示 Skill', body: '# My Custom Rule\nDo NOT overwrite me!' }),
+      });
+      const chkProtected = await fetch(`${BASE_URL}/api/clippro/skills/check-upgrades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: hubId, _test_upstream_body: '# Upstream v3\nNew upstream features.' }),
+      }).then((r) => r.json());
+      assert.equal(chkProtected.ok, true);
+      assert.equal(chkProtected.conflict_protected, 1);
+      const skProtected = chkProtected.skills.find((s) => s.id === hubId);
+      assert.ok(skProtected.body.includes('Do NOT overwrite me!'), 'locally modified skill MUST NOT be overwritten');
+      assert.ok(skProtected.pending_upgrade && skProtected.pending_upgrade.upstream_body.includes('Upstream v3'));
+
+      // 3) Resolve conflict with backup_and_apply -> creates backup file & applies v3
+      const resUp = await fetch(`${BASE_URL}/api/clippro/skills/${hubId}/resolve-upgrade`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'backup_and_apply' }),
+      }).then((r) => r.json());
+      assert.equal(resUp.ok, true);
+      assert.ok(resUp.backup_path && fs.existsSync(resUp.backup_path), 'local customized version must be backed up');
+      assert.ok(resUp.skill.body.includes('Upstream v3'));
+
+      // Module C: Authentic Music Purity — purify removes 0.8x/cover/short & strips legacy Bilibili rips while preserving CC0/original/starred metadata; official audio import works
+      const dirty1 = await fetch(`${BASE_URL}/api/clippro/music`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '某网红歌（0.8x变速DJ版）', author: '翻唱号', duration_sec: 160, curation_status: 'inbox' }),
+      }).then((r) => r.json());
+      const dirtyBvid = await fetch(`${BASE_URL}/api/clippro/music`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '正规专辑单曲', author: '原唱歌手', duration_sec: 215, bvid: 'BV1TestLegacyRip', audio_path: 'legacy.m4a', curation_status: 'keep', starred: true }),
+      }).then((r) => r.json());
+      assert.equal(dirty1.ok, true);
+      assert.equal(dirtyBvid.ok, true);
+
+      const purifyRes = await fetch(`${BASE_URL}/api/clippro/music/purify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }).then((r) => r.json());
+      assert.equal(purifyRes.ok, true);
+      assert.ok(purifyRes.deleted_variants >= 1, '0.8x/DJ uncurated variant must be purged');
+      assert.ok(purifyRes.stripped_bvid_rips >= 1, 'legacy Bilibili rip must be stripped from kept track');
+
+      const hubAfterPurify = await fetch(`${BASE_URL}/api/clippro/music-hub`).then((r) => r.json());
+      assert.equal(hubAfterPurify.items.some((x) => x.id === dirty1.music_asset.id), false, 'dirty 0.8x track must be gone');
+      const keptClean = hubAfterPurify.items.find((x) => x.id === dirtyBvid.music_asset.id);
+      assert.ok(keptClean, 'starred official song metadata must survive purification');
+      assert.equal(keptClean.bvid, '', 'legacy bvid must be cleared');
+      assert.equal(keptClean.audio_url, '', 'legacy Bilibili ripped audio_url must be cleared');
+      assert.ok(keptClean.official_links?.netease && keptClean.official_links?.qq, 'must provide direct official platform links');
+
+      // Import local official studio audio into keptClean -> restores playable official audio with zero bvid
+      const impOff = await fetch(`${BASE_URL}/api/clippro/music/${dirtyBvid.music_asset.id}/import-official-audio`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'studio_master.mp3', data_base64: fakeMp3B64 }),
+      }).then((r) => r.json());
+      assert.equal(impOff.ok, true);
+      assert.ok(impOff.audio_abs_path.includes('official_'), 'official audio must be stored in dedicated official folder');
+
+      // Verify benchmark creator safe repatriation (follow vs vault_only) + single video Pro removal leave ZERO ghost items
+      const impBench = await fetch(`${BASE_URL}/api/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            {
+              platform: 'douyin',
+              video_id: '7990011223344556601',
+              url: 'https://www.douyin.com/video/7990011223344556601',
+              title: '对标遣返实测视频A',
+              author: 'RepatriateTestCreator',
+              author_sec_uid: 'sec_repat_001',
+            },
+            {
+              platform: 'douyin',
+              video_id: '7990011223344556602',
+              url: 'https://www.douyin.com/video/7990011223344556602',
+              title: '单条入Pro遣返实测视频B',
+              author: 'SoloCreator',
+            },
+          ],
+        }),
+      }).then((r) => r.json());
+      assert.equal(impBench.ok, true);
+
+      // Push video B into Pro via real /api/clippro/ingest so pro_linked=1
+      const allImported = await fetch(`${BASE_URL}/api/items?workspace_scope=vault&status=all`).then((r) => r.json());
+      const vidA = allImported.items.find((v) => v.author === 'RepatriateTestCreator');
+      const vidB = allImported.items.find((v) => v.author === 'SoloCreator');
+      assert.ok(vidA && vidB, 'both imported test videos must exist');
+      await fetch(`${BASE_URL}/api/clippro/ingest-video`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video_id: vidA.id, note: '测试入Pro' }),
+      });
+      await fetch(`${BASE_URL}/api/clippro/ingest-video`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video_id: vidB.id, note: '单条入Pro测试' }),
+      });
+
+      const addBench = await fetch(`${BASE_URL}/api/compound/creators`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platform: 'douyin',
+          nickname: 'RepatriateTestCreator',
+          sec_uid: 'sec_repat_001',
+          niche: 'AI测试',
+          benchmark_schedule: 'next',
+        }),
+      }).then((r) => r.json());
+      assert.equal(addBench.ok, true);
+      const benchCid = addBench.creator.id;
+
+      // 1) Repatriate benchmark creator to ClipVault follow (downgrade, zero data loss, zero ghost pro_linked)
+      const repatFollow = await fetch(`${BASE_URL}/api/clippro/benchmark/creators/${benchCid}/repatriate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'follow' }),
+      }).then((r) => r.json());
+      assert.equal(repatFollow.ok, true);
+      assert.equal(repatFollow.target, 'follow');
+      assert.equal(repatFollow.restored_videos_count, 1);
+
+      const deepAfterFollow = await fetch(`${BASE_URL}/api/clippro/benchmark/creators`).then((r) => r.json());
+      assert.equal(deepAfterFollow.creators.some((c) => c.id === benchCid), false, 'creator must leave benchmark list');
+      assert.equal(deepAfterFollow.follow_creators.some((c) => c.id === benchCid), true, 'creator must appear in ClipVault follow list');
+      assert.equal(
+        deepAfterFollow.standalone_pro_videos.some((v) => v.author === 'RepatriateTestCreator'),
+        false,
+        'repatriated creator videos must NOT linger as ghost standalone pro videos'
+      );
+
+      // 2) Repatriate single standalone pro_linked video back to ClipVault vault cleanly
+      const soloVid = deepAfterFollow.standalone_pro_videos.find((v) => v.author === 'SoloCreator');
+      assert.ok(soloVid, 'solo pro_linked video should be present before repatriation');
+      const moveBack = await fetch(`${BASE_URL}/api/compound/videos/move`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [soloVid.id], scope: 'vault' }),
+      }).then((r) => r.json());
+      assert.equal(moveBack.ok, true);
+      const deepAfterSolo = await fetch(`${BASE_URL}/api/clippro/benchmark/creators`).then((r) => r.json());
+      assert.equal(
+        deepAfterSolo.standalone_pro_videos.some((v) => v.id === soloVid.id),
+        false,
+        'single video moved to vault must clear pro_linked and exit standalone_pro_videos'
+      );
+
+      // 3) Re-promote creator to benchmark then repatriate with vault_only (completely remove creator, preserve video in main vault)
+      await fetch(`${BASE_URL}/api/compound/creators`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform: 'douyin', nickname: 'RepatriateTestCreator', sec_uid: 'sec_repat_001' }),
+      });
+      const repatVaultOnly = await fetch(`${BASE_URL}/api/clippro/benchmark/creators/${benchCid}/repatriate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'vault_only' }),
+      }).then((r) => r.json());
+      assert.equal(repatVaultOnly.ok, true);
+      const deepFinal = await fetch(`${BASE_URL}/api/clippro/benchmark/creators`).then((r) => r.json());
+      assert.equal(deepFinal.creators.some((c) => c.id === benchCid), false);
+      assert.equal(deepFinal.follow_creators.some((c) => c.id === benchCid), false);
+      const vaultList = await fetch(`${BASE_URL}/api/items?workspace_scope=vault&status=all`).then((r) => r.json());
+      assert.equal(
+        vaultList.items.some((v) => v.author === 'RepatriateTestCreator'),
+        true,
+        'repatriated creator video must remain safely preserved in ClipVault main vault'
+      );
     } finally {
       if (!proc.killed) {
         const exited = new Promise((resolve) => proc.once('exit', resolve));

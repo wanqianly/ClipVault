@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import crypto from 'node:crypto';
@@ -8,6 +9,30 @@ import { computeVideoKey, detectPlatform, getBeijingDateString } from '../parser
 import { buildBaselineDeconstruct } from '../compound-engine.mjs';
 import { ensurePersonalFxVault, getMotionSpecByCode, handleMotionRuntimeRequest, loadCuratedMotionCatalog } from '../clippro/clippro-motion-catalog.mjs';
 import { extractVideoTemplateBlueprint, handleAduPackRuntimeRequest, loadAduDynamicPacks } from '../clippro/clippro-template-engine.mjs';
+import {
+  SKILL_CATEGORIES,
+  analyzeScriptMetrics,
+  applySkillUpstreamUpdate,
+  deleteClipProSkill,
+  getClipProSkillById,
+  getExpressionDnaSkill,
+  installCommunitySkill,
+  listClipProSkills,
+  resolveSkillUpgradeConflict,
+  saveClipProSkill,
+  scanDispatchPackagesDir,
+  syncVoiceBankIntoExpressionDna,
+} from '../clippro/clippro-skills-engine.mjs';
+import {
+  readProductionDispatchPack,
+  resolveSafeAssetInsidePack,
+  saveDispatchPlatformEdit,
+} from '../clippro/clippro-dispatch-engine.mjs';
+import {
+  applyAgentJobResult,
+  executeDirectAgentJob,
+  probeLocalAgentExecutors,
+} from '../clippro/clippro-agent-bridge.mjs';
 
 function safeAssetFilename(raw, limit = 38) {
   const cleaned = String(raw || '')
@@ -426,7 +451,7 @@ export function createClipProAssetsRoutes(opts = {}) {
     if (method === 'GET' && fxSpecMatch) {
       const code = decodeURIComponent(fxSpecMatch[1] || '');
       const popostSkillDir = path.join(CLIPPRO_PLUGINS_DIR, 'popost', 'skills', 'popost');
-      const spec = getMotionSpecByCode(code, popostSkillDir);
+      const spec = getMotionSpecByCode(code, popostSkillDir, CLIPPRO_DIR, APP_ROOT);
       if (!spec) {
         sendJson(res, 404, { ok: false, error: `未找到动效编号 ${code}` });
         return true;
@@ -585,13 +610,51 @@ export function createClipProAssetsRoutes(opts = {}) {
       sendJson(res, 200, { ok: true, creator: updated });
       return true;
     }
+    const benchRepatriateMatch = pathname.match(/^\/api\/clippro\/benchmark\/creators\/(\d+)\/repatriate$/);
+    if (method === 'POST' && benchRepatriateMatch) {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const target = body.target === 'vault_only' ? 'vault_only' : 'follow';
+      const result = store.repatriateBenchmarkCreator(Number(benchRepatriateMatch[1]), { target });
+      if (!result) {
+        sendJson(res, 404, { ok: false, error: '对标博主不存在' });
+        return true;
+      }
+      broadcast('vault_updated', { reason: 'benchmark_creator_repatriated', id: result.creator_id, target });
+      sendJson(res, 200, result);
+      return true;
+    }
 
     // Unified Video-Making BGM Listening Deck API (4 video-creation scene boards + video-penetrated + isolated CC0 & My Original pools!)
     // --- Lyria 3.5 Original BGM & CC0 Pool Helpers ---
     const LYRIA_KEY_FILE = path.join(CLIPPRO_DIR, 'lyria_api_key.local');
     const LYRIA_ORIGINAL_DIR = path.join(CLIPPRO_DIR, 'personal_assets', 'music', 'original');
     const CC0_POOL_DIR = path.join(CLIPPRO_DIR, 'personal_assets', 'music', 'cc0_pool');
+    const OFFICIAL_POOL_DIR = path.join(CLIPPRO_DIR, 'personal_assets', 'music', 'official');
     let lyriaKeyProbeCache = { at: 0, data: null };
+
+    const POLLUTED_MUSIC_RE = /(翻唱|cover|0\.[6-9]x|1\.[1-5]x|变速|降调|升调|加速|减速|slowed|sped\s*up|speed\s*up|nightcore|dj版|dj舞曲|dj阿|烟嗓|混剪|串烧|片段|截取|铃声|live|现场版?|弹唱|合唱律动版|节奏版|律动版|魔改|二创|鬼畜|伴奏版|抖音版|快手版|热播版|高潮版|剪辑版|创作的原声|（原声）|\(原声\))/i;
+    const CC0_SFX_BLOCK_RE = /\b(sfx|sound\s*effect|click|beep|whoosh|swoosh|foley|footsteps|door|chime|alert|notification|alarm|glitch\s*hit|impact|explosion|gun|shot|laser|ui\s*sound|button)\b/i;
+
+    function isPollutedMusicEntry(title = '', author = '', durationSec = 0) {
+      const t = String(title || '').trim();
+      const a = String(author || '').trim();
+      if (!t) return true;
+      if (POLLUTED_MUSIC_RE.test(`${t} ${a}`)) return true;
+      if (Number(durationSec || 0) > 0 && Number(durationSec || 0) < 90) return true;
+      return false;
+    }
+
+    function buildOfficialMusicLinks(title = '', author = '', songId = '', sourceUrl = '') {
+      const cleanT = String(title || '').replace(/[\(（\[【].*?[\)）\]】]/g, '').trim();
+      const q = encodeURIComponent(`${cleanT} ${author || ''}`.trim());
+      const sid = String(songId || '').trim();
+      const src = String(sourceUrl || '').trim();
+      return {
+        netease: src.includes('music.163.com') ? src : /^\d+$/.test(sid) ? `https://music.163.com/#/song?id=${sid}` : `https://music.163.com/#/search/m/?s=${q}`,
+        qq: src.includes('y.qq.com') ? src : `https://y.qq.com/n/ryqq/search?w=${q}`,
+        qishui: `https://music.douyin.com/qishui/search?q=${q}`,
+      };
+    }
 
     function classifyMusicEcosystem(item = {}) {
       const scene = String(item.scene_board || '').trim().toLowerCase();
@@ -992,34 +1055,50 @@ export function createClipProAssetsRoutes(opts = {}) {
           copyright_tier: effectiveTier,
           ecosystem: eco,
           pinned_boards: pBoards,
+          official_links: buildOfficialMusicLinks(a.title, a.author, a.song_id, a.source_url),
+          audio_authenticity:
+            inferredScene === 'cc0_free'
+              ? 'cc0_full'
+              : inferredScene === 'my_original'
+                ? 'my_original'
+                : a.bvid
+                  ? 'legacy_bvid_rip'
+                  : audioAbs
+                    ? 'official_studio'
+                    : 'vip_needs_official',
           suggested_lyria_prompt: a.ai_original_prompt || buildLyriaInstrumentalPrompt({ ...a, scene_board: inferredScene }),
         });
       }
 
+      // Strictly filter ClipVault video-penetrated entries: NEVER pollute Official Music Deck with talking/voiceover clips, "@某人创作的原声", or <90s fragments!
       const vaultItems = store.listItems({ workspace_scope: 'all', status: 'all', compact: true }).filter((v) => !v.is_demo);
       for (const v of vaultItems) {
         const m = v.music_meta;
-        if (!m || (!m.local_audio_path && !m.title && !m.bpm)) continue;
+        if (!m || !m.title) continue;
         if (savedByVideoId.has(v.id) || savedByKey.has(v.video_key)) continue;
+        const mDur = Number(m.duration_sec || 0);
+        if (isPollutedMusicEntry(m.title, m.author || '', mDur)) continue;
+        // Require a real identified commercial song title (not video title fallback or uploader self-voice)
+        if (String(m.title).includes('@') || String(m.title).includes('原声')) continue;
         mIdx += 1;
         const bpmNum = Number(m.bpm || 0);
         const beatConf = Number(m.beat_confidence || 0);
         const vStart = Number(m.viral_start_sec || 0);
         const vEnd = Number(m.viral_end_sec || 0);
         const autoRec = Math.min(96, Math.max(58, Math.round(62 + (bpmNum >= 85 && bpmNum <= 155 ? 14 : 6) + Math.min(14, beatConf * 20) + (Number(v.digg_count || 0) >= 5000 ? 8 : 0))));
-        const audioAbs = resolveMediaAbs(MEDIA_DIR, m.local_audio_path || '');
         const draftObj = {
           id: 0,
           source_video_id: v.id,
           source_video_key: v.video_key,
           code: `#M${String(mIdx).padStart(2, '0')}`,
           origin: 'vault_penetrated',
-          title: m.title || `${v.title.slice(0, 26)}（原声）`,
-          author: m.author || v.author || '',
+          title: m.title,
+          author: m.author || '',
           platform: v.platform || '',
-          audio_path: m.local_audio_path || '',
-          audio_abs_path: audioAbs,
-          audio_url: m.local_audio_path || '',
+          // Do NOT feed talking video audio track as an official studio song; provide metadata + official platform links + local import slot!
+          audio_path: '',
+          audio_abs_path: '',
+          audio_url: '',
           instrumental_path: '',
           instrumental_abs_path: '',
           instrumental_url: '',
@@ -1036,15 +1115,15 @@ export function createClipProAssetsRoutes(opts = {}) {
           ai_original_created_at: '',
           copyright_tier: 'yellow',
           published_at: v.published_at || v.collected_at || '',
-          viral_period: v.collected_at ? `${String(v.collected_at).slice(0, 7)} 热门期` : '',
+          viral_period: v.collected_at ? `${String(v.collected_at).slice(0, 7)} 视频识曲线索` : '',
           viral_start_sec: vStart,
           viral_end_sec: vEnd,
           recommend_score: autoRec,
-          recommend_reason: bpmNum > 0 ? `节奏清晰（${Math.round(bpmNum)} BPM）` : '已穿透原声，可由 Agent 补全曲名与热度评估',
+          recommend_reason: bpmNum > 0 ? `已纯净识别歌名与高潮（${Math.round(bpmNum)} BPM · 未混入视频带人声原音）` : '已纯净识别歌名线索 · 请直达官方平台或导入官方原版',
           curation_status: 'inbox',
           scene_board: 'penetrated',
           source_url: v.url || '',
-          duration_sec: Number(m.duration_sec || 0),
+          duration_sec: mDur,
           bpm: bpmNum,
           beat_confidence: beatConf,
           energy_profile: Array.isArray(m.energy_profile) ? m.energy_profile : [],
@@ -1053,6 +1132,8 @@ export function createClipProAssetsRoutes(opts = {}) {
           mood_tags: Array.isArray(v.tags) ? v.tags.slice(0, 5) : [],
           digg_count: Number(v.digg_count || 0),
           starred: false,
+          official_links: buildOfficialMusicLinks(m.title, m.author || '', '', ''),
+          audio_authenticity: 'vip_needs_official',
         };
         draftObj.ecosystem = classifyMusicEcosystem(draftObj);
         draftObj.pinned_boards = [];
@@ -1161,17 +1242,23 @@ export function createClipProAssetsRoutes(opts = {}) {
         return true;
       }
       const m = pyRes.music;
+      // Video penetration extracts clean title/artist/BPM/climax ONLY — NEVER stores noisy talking video track as an official studio song!
+      const isMusicPlatformUrl = /music\.163\.com|y\.qq\.com|kugou\.com|music\.douyin\.com|openverse|freesound/i.test(rawUrl);
+      const keepAudio = isMusicPlatformUrl && Number(m.duration_sec || 0) >= 90;
       const saved = store.upsertClipProMusicAsset({
         slug: `qmus_${crypto.createHash('sha1').update(rawUrl).digest('hex').slice(0, 12)}`,
-        title: String(body.title || m.title || '急穿透曲目').trim(),
+        title: String(body.title || m.title || '识别曲目线索').trim(),
         author: String(body.author || m.author || '').trim(),
         platform: detectPlatform('', rawUrl) || 'douyin',
-        audio_path: m.audio_abs_path || '',
+        scene_board: 'penetrated',
+        audio_path: keepAudio ? (m.audio_abs_path || '') : '',
         published_at: m.published_at || '',
-        viral_period: m.viral_period || '',
+        viral_period: m.viral_period || '视频识曲线索（未混入视频口播音轨）',
         viral_start_sec: Number(m.viral_start_sec || 0),
         viral_end_sec: Number(m.viral_end_sec || 0),
-        recommend_reason: m.bpm > 0 ? `急穿透原音频 · ${Math.round(m.bpm)} BPM · 黄金高潮 ${Math.round(m.viral_start_sec || 0)}s–${Math.round(m.viral_end_sec || 0)}s` : '急穿透完整原音频',
+        recommend_reason: keepAudio
+          ? `官方音频就绪 · ${Math.round(m.bpm || 0)} BPM · 高潮 ${Math.round(m.viral_start_sec || 0)}s–${Math.round(m.viral_end_sec || 0)}s`
+          : `已纯净识别曲名/BPM(${Math.round(m.bpm || 0)})/高潮 ${Math.round(m.viral_start_sec || 0)}s–${Math.round(m.viral_end_sec || 0)}s · 请点官网找官方原版或拖入本地 MP3/FLAC`,
         curation_status: 'inbox',
         source_url: rawUrl,
         duration_sec: Number(m.duration_sec || 0),
@@ -1181,8 +1268,118 @@ export function createClipProAssetsRoutes(opts = {}) {
         beat_markers_sec: m.beat_markers_sec || [],
         highlight_beats_sec: m.highlight_beats_sec || [],
       });
+      // Clean up temporary video-ripped audio file when it was only used to detect BPM/climax
+      if (!keepAudio && m.audio_abs_path && fs.existsSync(m.audio_abs_path)) {
+        try { fs.unlinkSync(m.audio_abs_path); } catch {}
+      }
       broadcast('vault_updated', { reason: 'clippro_music_quick_penetrated', id: saved?.id });
-      sendJson(res, 200, { ok: true, music_asset: saved, audio_abs_path: m.audio_abs_path || '', elapsed_sec: pyRes.elapsed_sec || 0 });
+      sendJson(res, 200, {
+        ok: true,
+        music_asset: saved,
+        metadata_only: !keepAudio,
+        official_links: buildOfficialMusicLinks(saved.title, saved.author, '', rawUrl),
+        elapsed_sec: pyRes.elapsed_sec || 0,
+      });
+      return true;
+    }
+
+    // One-Click Purify Music Deck: remove legacy Bilibili fan-edit rips, covers, 0.8x/DJ variants & <90s fragments (NEVER touches cc0_free or my_original!)
+    if (method === 'POST' && pathname === '/api/clippro/music/purify') {
+      const allSaved = store.listClipProMusicAssets();
+      let deletedVariants = 0;
+      let strippedBvidRips = 0;
+      let keptProtected = 0;
+      const details = [];
+      for (const a of allSaved) {
+        const sb = String(a.scene_board || '');
+        if (sb === 'cc0_free' || sb === 'my_original') continue;
+        const protectedByUser = Boolean(a.starred) || a.curation_status === 'keep';
+        const polluted = isPollutedMusicEntry(a.title, a.author, a.duration_sec);
+        const hasBvidRip = Boolean(a.bvid);
+
+        if (polluted && !protectedByUser) {
+          store.deleteClipProMusicAsset(a.id);
+          deletedVariants += 1;
+          details.push(`移除非原版/残缺曲：${a.title}`);
+          continue;
+        }
+        if (hasBvidRip) {
+          // Strip legacy Bilibili fan-upload audio rip cleanly while keeping the song's metadata & official links
+          store.updateClipProMusicAsset(a.id, {
+            audio_path: '',
+            bvid: '',
+            recommend_reason: `${a.recommend_reason || '官方正版榜单曲'}（已清除旧版 B站搬运音轨，请直达官网或导入本地官方原版）`,
+          });
+          strippedBvidRips += 1;
+          if (protectedByUser) keptProtected += 1;
+          details.push(`净化旧 B站音轨（保留曲目）：${a.title}`);
+        }
+      }
+      broadcast('vault_updated', { reason: 'clippro_music_purified', deletedVariants, strippedBvidRips });
+      sendJson(res, 200, {
+        ok: true,
+        deleted_variants: deletedVariants,
+        stripped_bvid_rips: strippedBvidRips,
+        kept_protected: keptProtected,
+        details: details.slice(0, 30),
+      });
+      return true;
+    }
+
+    // Import User's Own Official Full Studio Audio File (.mp3/.flac/.wav/.m4a) for Any Music Card + Run Real BPM/Climax Analysis
+    const musicImpOfficialMatch = pathname.match(/^\/api\/clippro\/music\/(\d+)\/import-official-audio$/);
+    if (method === 'POST' && musicImpOfficialMatch) {
+      const id = Number(musicImpOfficialMatch[1]);
+      const item = store.getClipProMusicAssetById(id);
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: '未找到指定曲目' });
+        return true;
+      }
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const b64 = String(body.data_base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+        if (!b64) {
+          sendJson(res, 400, { ok: false, error: '未收到音频文件数据' });
+          return true;
+        }
+        const buf = Buffer.from(b64, 'base64');
+        if (buf.length < 1024 || buf.length > 120 * 1024 * 1024) {
+          sendJson(res, 400, { ok: false, error: '音频文件大小异常（需 1KB–120MB）' });
+          return true;
+        }
+        const rawExt = path.extname(String(body.filename || 'official.mp3')).toLowerCase();
+        const ext = ['.mp3', '.flac', '.wav', '.m4a', '.ogg', '.aac'].includes(rawExt) ? rawExt : '.mp3';
+        fs.mkdirSync(OFFICIAL_POOL_DIR, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+        const dst = path.join(OFFICIAL_POOL_DIR, `official_${id}_${safeAssetFilename(item.title, 30)}_${stamp}${ext}`);
+        fs.writeFileSync(dst, buf);
+
+        let analyzed = {};
+        try {
+          analyzed = await runAppToolPython({
+            appRoot: APP_ROOT,
+            scriptName: 'clippro_hot_music_radar.py',
+            args: ['--analyze-file', dst],
+            timeoutMs: 60_000,
+          });
+        } catch {}
+
+        const updated = store.updateClipProMusicAsset(id, {
+          audio_path: dst,
+          bvid: '',
+          duration_sec: Number(analyzed.duration_sec || item.duration_sec || 0),
+          bpm: Number(analyzed.bpm || item.bpm || 0),
+          beat_confidence: Number(analyzed.beat_confidence || item.beat_confidence || 0),
+          energy_profile: Array.isArray(analyzed.energy_profile) && analyzed.energy_profile.length ? analyzed.energy_profile : item.energy_profile,
+          highlight_beats_sec: Array.isArray(analyzed.highlight_beats_sec) && analyzed.highlight_beats_sec.length ? analyzed.highlight_beats_sec : item.highlight_beats_sec,
+          viral_start_sec: Number(analyzed.viral_end_sec || 0) > Number(analyzed.viral_start_sec || 0) ? Number(analyzed.viral_start_sec) : item.viral_start_sec,
+          viral_end_sec: Number(analyzed.viral_end_sec || 0) > Number(analyzed.viral_start_sec || 0) ? Number(analyzed.viral_end_sec) : item.viral_end_sec,
+        });
+        broadcast('vault_updated', { reason: 'clippro_music_official_imported', id });
+        sendJson(res, 200, { ok: true, music_asset: updated, audio_abs_path: dst });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err.message || err) });
+      }
       return true;
     }
 
@@ -1341,6 +1538,663 @@ export function createClipProAssetsRoutes(opts = {}) {
       return true;
     }
 
+    // --- Compound Productions Pipeline & Real Local .md Skills Warehouse ---
+    const enrichProductionMetrics = (prod) => {
+      if (!prod) return null;
+      const dna = getExpressionDnaSkill(CLIPPRO_DIR);
+      const isDispatchOnly = Boolean(
+        (prod.source_kind === 'dispatch_pack' || prod.dispatch_pack_dir) && !String(prod.source_transcript || '').trim()
+      );
+      const productionMode = isDispatchOnly
+        ? 'dispatch_pack'
+        : String(prod.source_transcript || '').trim()
+          ? 'remix'
+          : 'original';
+      const rawMetrics = analyzeScriptMetrics(
+        productionMode === 'remix' ? prod.source_transcript || '' : '',
+        prod.draft_script || '',
+        dna.banned_phrases
+      );
+      return {
+        ...prod,
+        production_mode: productionMode,
+        metrics: {
+          ...rawMetrics,
+          mode: productionMode,
+        },
+      };
+    };
+
+    if (method === 'GET' && pathname === '/api/clippro/skills') {
+      const { skills_dir, skills } = listClipProSkills(CLIPPRO_DIR);
+      const dna = getExpressionDnaSkill(CLIPPRO_DIR);
+      const pendingUpgrades = skills.filter((s) => Boolean(s.pending_upgrade)).length;
+      sendJson(res, 200, {
+        ok: true,
+        skills_dir,
+        skills,
+        categories: SKILL_CATEGORIES,
+        pending_upgrades_count: pendingUpgrades,
+        expression_dna: dna,
+      });
+      return true;
+    }
+
+    // High-Star Community Skill Hub Discovery (Real GitHub Stars + Category Filter + Disk Cache)
+    if (method === 'GET' && pathname === '/api/clippro/skills/hub') {
+      const category = String(urlObj.searchParams.get('category') || 'all').trim().toLowerCase();
+      const q = String(urlObj.searchParams.get('q') || '').trim();
+      const refresh = urlObj.searchParams.get('refresh') === '1';
+      const cacheFile = path.join(CLIPPRO_DIR, 'skill_hub_cache.json');
+      let cacheMap = {};
+      try {
+        if (fs.existsSync(cacheFile)) cacheMap = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) || {};
+      } catch {}
+      const cacheKey = `v4_zh::${category}::${q.toLowerCase()}`;
+      const cached = cacheMap[cacheKey];
+      const freshEnough = cached && !refresh && cached.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 24 * 3600 * 1000;
+
+      const { skills } = listClipProSkills(CLIPPRO_DIR);
+      const installedByRepo = new Map(skills.filter((s) => s.source_repo).map((s) => [s.source_repo.toLowerCase(), s.id]));
+      const decorate = (arr) =>
+        (Array.isArray(arr) ? arr : []).map((it) => ({
+          ...it,
+          installed_skill_id: installedByRepo.get(String(it.repo || '').toLowerCase()) || '',
+          installed: installedByRepo.has(String(it.repo || '').toLowerCase()),
+        }));
+
+      if (freshEnough && Array.isArray(cached.items) && cached.items.length > 0) {
+        sendJson(res, 200, {
+          ok: true,
+          cached: true,
+          category,
+          query: q,
+          fetched_at: cached.fetched_at,
+          warnings: cached.warnings || [],
+          categories: SKILL_CATEGORIES,
+          items: decorate(cached.items),
+        });
+        return true;
+      }
+
+      try {
+        const pyRes = await runAppToolPython({
+          appRoot: APP_ROOT,
+          scriptName: 'clippro_skill_hub.py',
+          args: ['--mode', 'discover', '--category', category, '--query', q, '--limit', '30'],
+          timeoutMs: 30_000,
+        });
+        if (Array.isArray(pyRes.items) && pyRes.items.length > 0) {
+          cacheMap[cacheKey] = {
+            fetched_at: pyRes.fetched_at || new Date().toISOString(),
+            items: pyRes.items,
+            warnings: pyRes.warnings || [],
+          };
+          try {
+            fs.mkdirSync(CLIPPRO_DIR, { recursive: true });
+            fs.writeFileSync(cacheFile, JSON.stringify(cacheMap, null, 2), 'utf8');
+          } catch {}
+        }
+        sendJson(res, 200, {
+          ok: true,
+          cached: false,
+          category,
+          query: q,
+          fetched_at: pyRes.fetched_at || new Date().toISOString(),
+          warnings: pyRes.warnings || [],
+          categories: SKILL_CATEGORIES,
+          items: decorate(pyRes.items || cached?.items || []),
+        });
+      } catch (err) {
+        if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+          sendJson(res, 200, {
+            ok: true,
+            cached: true,
+            category,
+            query: q,
+            fetched_at: cached.fetched_at,
+            warnings: [`实时拉取失败（${String(err.message || err)}），已展示上次真实缓存`],
+            categories: SKILL_CATEGORIES,
+            items: decorate(cached.items),
+          });
+        } else {
+          sendJson(res, 502, { ok: false, error: String(err.message || err), categories: SKILL_CATEGORIES, items: [] });
+        }
+      }
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/skills/install-hub') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      try {
+        let finalBody = String(body.body || '').trim();
+        let fetchedMeta = {};
+        if (!finalBody) {
+          const url = String(body.source_url || body.url || body.html_url || '').trim();
+          const repo = String(body.repo || body.source_repo || '').trim();
+          if (!url && !repo) {
+            sendJson(res, 400, { ok: false, error: '请提供 GitHub 仓库或 raw .md 链接' });
+            return true;
+          }
+          const pyRes = await runAppToolPython({
+            appRoot: APP_ROOT,
+            scriptName: 'clippro_skill_hub.py',
+            args: ['--mode', 'fetch', '--url', url || `https://github.com/${repo}`, '--repo', repo],
+            timeoutMs: 30_000,
+          });
+          finalBody = String(pyRes.body || '').trim();
+          fetchedMeta = pyRes;
+        }
+        const installed = installCommunitySkill(CLIPPRO_DIR, {
+          ...body,
+          repo: body.repo || fetchedMeta.repo || '',
+          source_url: fetchedMeta.source_url || body.source_url || body.url || '',
+          html_url: fetchedMeta.html_url || body.html_url || '',
+          stars: Math.max(Number(body.stars || 0), Number(fetchedMeta.stars || 0)),
+          description: body.description || fetchedMeta.description || '',
+          body: finalBody,
+        });
+        broadcast('vault_updated', { reason: 'clippro_skill_installed', id: installed?.id });
+        const { skills_dir, skills } = listClipProSkills(CLIPPRO_DIR);
+        sendJson(res, 200, {
+          ok: true,
+          skill: installed,
+          skills_dir,
+          skills,
+          categories: SKILL_CATEGORIES,
+          expression_dna: getExpressionDnaSkill(CLIPPRO_DIR),
+        });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err.message || err) });
+      }
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/skills/check-upgrades') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const targetId = String(body.id || '').trim();
+      const { skills } = listClipProSkills(CLIPPRO_DIR);
+      const candidates = skills.filter((s) => (s.source_url || s.source_repo) && (!targetId || s.id === targetId));
+      const results = [];
+      for (const sk of candidates) {
+        try {
+          let fetched;
+          if (body._test_upstream_body && targetId === sk.id) {
+            fetched = { body: String(body._test_upstream_body), stars: sk.source_stars || 0, source_url: sk.source_url };
+          } else {
+            fetched = await runAppToolPython({
+              appRoot: APP_ROOT,
+              scriptName: 'clippro_skill_hub.py',
+              args: ['--mode', 'fetch', '--url', sk.source_url || `https://github.com/${sk.source_repo}`, '--repo', sk.source_repo || ''],
+              timeoutMs: 25_000,
+            });
+          }
+          results.push(applySkillUpstreamUpdate(CLIPPRO_DIR, sk.id, fetched));
+        } catch (err) {
+          results.push({ status: 'error', id: sk.id, error: String(err.message || err) });
+        }
+      }
+      broadcast('vault_updated', { reason: 'clippro_skills_upgrade_checked', count: results.length });
+      const latest = listClipProSkills(CLIPPRO_DIR);
+      sendJson(res, 200, {
+        ok: true,
+        checked: results.length,
+        auto_upgraded: results.filter((r) => r.status === 'auto_upgraded').length,
+        conflict_protected: results.filter((r) => r.status === 'conflict_protected').length,
+        up_to_date: results.filter((r) => r.status === 'up_to_date').length,
+        results,
+        skills_dir: latest.skills_dir,
+        skills: latest.skills,
+        categories: SKILL_CATEGORIES,
+        expression_dna: getExpressionDnaSkill(CLIPPRO_DIR),
+      });
+      return true;
+    }
+
+    const resolveSkillUpMatch = pathname.match(/^\/api\/clippro\/skills\/([^/]+)\/resolve-upgrade$/);
+    if (method === 'POST' && resolveSkillUpMatch) {
+      const sid = decodeURIComponent(resolveSkillUpMatch[1]);
+      const body = JSON.parse((await readBody(req)) || '{}');
+      try {
+        const resObj = resolveSkillUpgradeConflict(CLIPPRO_DIR, sid, body.action === 'ignore' ? 'ignore' : 'backup_and_apply');
+        broadcast('vault_updated', { reason: 'clippro_skill_upgrade_resolved', id: sid, action: resObj.action });
+        const latest = listClipProSkills(CLIPPRO_DIR);
+        sendJson(res, 200, {
+          ...resObj,
+          skills_dir: latest.skills_dir,
+          skills: latest.skills,
+          categories: SKILL_CATEGORIES,
+          expression_dna: getExpressionDnaSkill(CLIPPRO_DIR),
+        });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err.message || err) });
+      }
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/skills/sync-voice-dna') {
+      const allIdeas = store.listClipProIdeas();
+      const voiceItems = allIdeas.filter((it) => String(it.kind || '') === 'voice');
+      const synced = syncVoiceBankIntoExpressionDna(CLIPPRO_DIR, voiceItems);
+      broadcast('vault_updated', { reason: 'clippro_voice_dna_synced', count: synced.synced_count });
+      const latest = listClipProSkills(CLIPPRO_DIR);
+      sendJson(res, 200, {
+        ok: true,
+        ...synced,
+        skills_dir: latest.skills_dir,
+        skills: latest.skills,
+        categories: SKILL_CATEGORIES,
+        expression_dna: getExpressionDnaSkill(CLIPPRO_DIR),
+      });
+      return true;
+    }
+
+    const promoteIdeaMatch = pathname.match(/^\/api\/clippro\/ideas\/(\d+)\/promote$/);
+    if (method === 'POST' && promoteIdeaMatch) {
+      const ideaId = Number(promoteIdeaMatch[1]);
+      const idea = store.getClipProIdeaById(ideaId);
+      if (!idea) {
+        sendJson(res, 404, { ok: false, error: '灵感条目不存在' });
+        return true;
+      }
+      const created = store.upsertClipProProduction({
+        title: idea.title,
+        stage: 'scripting',
+        source_kind: 'idea',
+        source_id: String(idea.id),
+        source_title: `我的灵感 · ${idea.title}`,
+        source_transcript: '',
+        draft_script: [
+          idea.content || idea.title,
+          Array.isArray(idea.tags) && idea.tags.length ? `标签：${idea.tags.join(' / ')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        rewrite_skill_id: 'rewrite_motion_science',
+      });
+      store.updateClipProIdea(idea.id, { status: 'promoted' });
+      broadcast('vault_updated', { reason: 'clippro_idea_promoted', idea_id: idea.id, production_id: created?.id });
+      sendJson(res, 200, {
+        ok: true,
+        idea: store.getClipProIdeaById(idea.id),
+        production: enrichProductionMetrics(created),
+        stats: store.getProductionPipelineStats(),
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/skills') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const saved = saveClipProSkill(CLIPPRO_DIR, body);
+      broadcast('vault_updated', { reason: 'clippro_skill_saved', id: saved?.id });
+      const { skills_dir, skills } = listClipProSkills(CLIPPRO_DIR);
+      sendJson(res, 200, { ok: true, skill: saved, skills_dir, skills, categories: SKILL_CATEGORIES, expression_dna: getExpressionDnaSkill(CLIPPRO_DIR) });
+      return true;
+    }
+
+    const delSkillMatch = pathname.match(/^\/api\/clippro\/skills\/([^/]+)$/);
+    if (method === 'DELETE' && delSkillMatch) {
+      const sid = decodeURIComponent(delSkillMatch[1]);
+      const r = deleteClipProSkill(CLIPPRO_DIR, sid);
+      if (!r.ok) {
+        sendJson(res, 400, r);
+        return true;
+      }
+      broadcast('vault_updated', { reason: 'clippro_skill_deleted', id: sid });
+      const { skills_dir, skills } = listClipProSkills(CLIPPRO_DIR);
+      sendJson(res, 200, { ok: true, deleted_id: sid, skills_dir, skills });
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/clippro/productions') {
+      const prefs = store.getClipProPrefs() || {};
+      const stage = String(urlObj.searchParams.get('stage') || 'all').trim().toLowerCase();
+      const q = String(urlObj.searchParams.get('q') || '').trim();
+      const items = store.listClipProProductions({ stage, q }).map(enrichProductionMetrics);
+      const stats = store.getProductionPipelineStats();
+      sendJson(res, 200, {
+        ok: true,
+        items,
+        total: items.length,
+        stats,
+        wip_limit: Number(prefs.wip_limit || 3),
+        dispatch_packages_dir: String(prefs.dispatch_packages_dir || ''),
+        ai_engine_ready: false,
+        ai_mode: 'connected_agent',
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/productions') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      // If promoted from a ClipVault video ID, auto-hydrate title, transcript, author, url
+      const payload = { ...body };
+      if (Number(body.source_video_id || 0) > 0 && !body.source_transcript) {
+        const v = store.getItemById(Number(body.source_video_id));
+        if (v) {
+          if (!payload.title) payload.title = v.title;
+          if (!payload.source_title) payload.source_title = v.title;
+          if (!payload.source_author) payload.source_author = v.author || '';
+          if (!payload.source_url) payload.source_url = v.url || '';
+          if (!payload.source_platform) payload.source_platform = v.platform || '';
+          payload.source_id = String(v.id);
+          payload.source_kind = payload.source_kind || (v.workspace_scope === 'benchmark' ? 'benchmark' : 'vault');
+          payload.source_transcript =
+            v.transcript ||
+            [v.tldr, ...(Array.isArray(v.key_points) ? v.key_points : [])].filter(Boolean).join('\n');
+        }
+      }
+      const saved = store.upsertClipProProduction(payload);
+      broadcast('vault_updated', { reason: 'clippro_production_created', id: saved?.id });
+      sendJson(res, 200, {
+        ok: true,
+        production: enrichProductionMetrics(saved),
+        stats: store.getProductionPipelineStats(),
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/productions/scan-dispatch') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const curPrefs = store.getClipProPrefs() || {};
+      const dirToScan = String(body.dispatch_packages_dir ?? curPrefs.dispatch_packages_dir ?? '').trim();
+      if (body.dispatch_packages_dir !== undefined) {
+        store.saveClipProPrefs({ ...curPrefs, dispatch_packages_dir: dirToScan });
+      }
+      if (!dirToScan || !fs.existsSync(dirToScan)) {
+        sendJson(res, 400, { ok: false, error: '请先设置本机存在的视频分发包目录路径（内含各作品子目录与 dispatch_manifest.json）' });
+        return true;
+      }
+      const scanned = scanDispatchPackagesDir(dirToScan);
+      const synced = store.syncDispatchPackagesToProductions(scanned);
+      broadcast('vault_updated', { reason: 'clippro_dispatch_packs_scanned', count: synced.length });
+      sendJson(res, 200, {
+        ok: true,
+        dispatch_packages_dir: dirToScan,
+        found_count: scanned.length,
+        synced_count: synced.length,
+        items: synced.map(enrichProductionMetrics),
+        stats: store.getProductionPipelineStats(),
+      });
+      return true;
+    }
+
+    const prodActionMatch = pathname.match(/^\/api\/clippro\/productions\/(\d+)\/(deconstruct|rewrite)$/);
+    if (method === 'POST' && prodActionMatch) {
+      const id = Number(prodActionMatch[1]);
+      const actionMode = prodActionMatch[2];
+      const prod = store.getClipProProductionById(id);
+      if (!prod) {
+        sendJson(res, 404, { ok: false, error: '未找到该流水线作品' });
+        return true;
+      }
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const skillId = String(
+        body.skill_id || (actionMode === 'deconstruct' ? prod.deconstruct_skill_id : prod.rewrite_skill_id) || ''
+      ).trim();
+      const skillObj =
+        getClipProSkillById(CLIPPRO_DIR, skillId) ||
+        listClipProSkills(CLIPPRO_DIR).skills.find((s) => s.kind === actionMode) ||
+        null;
+      const dna = getExpressionDnaSkill(CLIPPRO_DIR);
+      const sourceText = String(body.source_transcript ?? prod.source_transcript ?? '');
+      const draftScript = String(body.draft_script ?? prod.draft_script ?? '');
+      const deAi = body.de_ai_enabled !== undefined ? Boolean(body.de_ai_enabled) : prod.de_ai_enabled;
+      const feedback = String(body.feedback || '').trim();
+      const preMetrics = analyzeScriptMetrics(sourceText, draftScript, dna.banned_phrases);
+
+      const tmpPayloadPath = path.join(os.tmpdir(), `clippro_script_${id}_${Date.now()}.json`);
+      fs.writeFileSync(
+        tmpPayloadPath,
+        JSON.stringify(
+          {
+            title: String(body.title || prod.title),
+            source_transcript: sourceText,
+            skill_name: skillObj?.name || '默认策略',
+            skill_body: skillObj?.body || '',
+            dna_body: dna.body || '',
+            banned_phrases: dna.banned_phrases || [],
+            deconstruct_5d: body.deconstruct_5d || prod.deconstruct_5d || {},
+            draft_script: draftScript,
+            feedback,
+            de_ai_enabled: deAi,
+            source_words: preMetrics.source_words,
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+      // Share the same daily/monthly hard spending circuit-breaker as Lyria so text calls NEVER silently overspend!
+      const prefs = store.getClipProPrefs();
+      const ledger = store.getLyriaLedgerSummary({
+        dailyCapUsd: prefs.lyria_daily_cap_usd ?? 0.4,
+        monthlyCapUsd: prefs.lyria_monthly_cap_usd ?? 5.0,
+      });
+      if (ledger.daily_cap_reached) {
+        sendJson(res, 429, {
+          ok: false,
+          blocked: true,
+          error: `已达今日 API 硬熔断上限 ($${ledger.daily_cap_usd.toFixed(2)})，已拦截本机调用；请改点右侧「发外部 AI ($0)」免费完成`,
+        });
+        return true;
+      }
+      if (ledger.monthly_cap_reached) {
+        sendJson(res, 429, {
+          ok: false,
+          blocked: true,
+          error: `已达本月 API 硬熔断上限 ($${ledger.monthly_cap_usd.toFixed(2)})，已拦截本机调用；请改点右侧「发外部 AI ($0)」免费完成`,
+        });
+        return true;
+      }
+      try {
+        const pyRes = await runAppToolPython({
+          appRoot: APP_ROOT,
+          scriptName: 'clippro_script_engine.py',
+          args: ['--mode', actionMode, '--payload-file', tmpPayloadPath, '--key-file', LYRIA_KEY_FILE],
+          timeoutMs: 120_000,
+        });
+        // Record real text call into the unified local API spend ledger (~$0.002/call for gemini-3.5-flash)
+        try {
+          store.recordLyriaUsage({
+            music_asset_id: 0,
+            music_title: `[${actionMode === 'deconstruct' ? '五维拆解' : '脚本精修'}] ${String(body.title || prod.title).slice(0, 42)}`,
+            model: String(pyRes.model || 'gemini-3.5-flash'),
+            cost_usd: 0.002,
+            status: 'ok',
+            trigger_source: 'manual',
+            key_source: String(pyRes.key_source || 'local'),
+          });
+        } catch {}
+        let updated;
+        if (actionMode === 'deconstruct') {
+          updated = store.updateClipProProduction(id, {
+            source_transcript: sourceText,
+            deconstruct_skill_id: skillObj?.id || prod.deconstruct_skill_id,
+            deconstruct_5d: pyRes.deconstruct_5d || {},
+            stage: prod.stage === 'idea' ? 'scripting' : prod.stage,
+            record_history: false,
+          });
+        } else {
+          updated = store.updateClipProProduction(id, {
+            source_transcript: sourceText,
+            rewrite_skill_id: skillObj?.id || prod.rewrite_skill_id,
+            de_ai_enabled: deAi,
+            last_feedback: feedback,
+            draft_script: String(pyRes.draft_script || ''),
+            stage: prod.stage === 'idea' ? 'scripting' : prod.stage,
+            history_label: feedback ? `精修前 (${feedback.slice(0, 14)})` : 'AI 改写前',
+          });
+        }
+        broadcast('vault_updated', { reason: `clippro_production_${actionMode}`, id });
+        sendJson(res, 200, {
+          ok: true,
+          mode: actionMode,
+          production: enrichProductionMetrics(updated),
+          elapsed_sec: pyRes.elapsed_sec || 0,
+        });
+      } catch (err) {
+        sendJson(res, 502, { ok: false, error: String(err.message || err) });
+      } finally {
+        try { if (fs.existsSync(tmpPayloadPath)) fs.unlinkSync(tmpPayloadPath); } catch {}
+      }
+      return true;
+    }
+
+    // --- Production 7-Platform Dispatch Pack Live Editor & Safe Cover Asset Proxy ---
+    const prodDispatchMatch = pathname.match(/^\/api\/clippro\/productions\/(\d+)\/dispatch-pack$/);
+    if (prodDispatchMatch && method === 'GET') {
+      const id = Number(prodDispatchMatch[1]);
+      const prod = store.getClipProProductionById(id);
+      if (!prod) {
+        sendJson(res, 404, { ok: false, error: '作品不存在' });
+        return true;
+      }
+      if (!prod.dispatch_pack_dir) {
+        sendJson(res, 400, { ok: false, error: '该作品尚未绑定本地 7 平台分发包目录' });
+        return true;
+      }
+      try {
+        const pack = readProductionDispatchPack(prod.dispatch_pack_dir, prod.id);
+        sendJson(res, 200, { ok: true, production: enrichProductionMetrics(prod), pack });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err.message || err) });
+      }
+      return true;
+    }
+
+    const prodDispatchPlatMatch = pathname.match(/^\/api\/clippro\/productions\/(\d+)\/dispatch-pack\/([a-zA-Z0-9_-]+)$/);
+    if (prodDispatchPlatMatch && (method === 'PATCH' || method === 'PUT')) {
+      const id = Number(prodDispatchPlatMatch[1]);
+      const platformId = prodDispatchPlatMatch[2];
+      const prod = store.getClipProProductionById(id);
+      if (!prod || !prod.dispatch_pack_dir) {
+        sendJson(res, 404, { ok: false, error: '作品或其本地分发包目录不存在' });
+        return true;
+      }
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const backupDir = path.join(CLIPPRO_DIR, 'dispatch_backups');
+        const saved = saveDispatchPlatformEdit({
+          packDir: prod.dispatch_pack_dir,
+          platformId,
+          patch: body,
+          backupDir,
+          productionId: prod.id,
+        });
+        const anyPublished = Object.values(saved.platforms_map || {}).some((p) => Boolean(p?.published));
+        const prodPatch = {
+          dispatch_platforms: saved.platforms_map,
+          record_history: false,
+        };
+        if (anyPublished && prod.stage === 'packaged') {
+          prodPatch.stage = 'published';
+          if (!prod.published_at) prodPatch.published_at = new Date().toISOString();
+        }
+        const updatedProd = store.updateClipProProduction(prod.id, prodPatch);
+        broadcast('vault_updated', { reason: 'clippro_dispatch_pack_updated', id: prod.id, platform: platformId });
+        sendJson(res, 200, {
+          ok: true,
+          pack: saved.pack,
+          updated_platform: saved.updated_platform,
+          md_written: saved.md_written,
+          production: enrichProductionMetrics(updatedProd),
+        });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err.message || err) });
+      }
+      return true;
+    }
+
+    const prodDispatchAssetMatch = pathname.match(/^\/api\/clippro\/productions\/(\d+)\/dispatch-asset$/);
+    if (prodDispatchAssetMatch && method === 'GET') {
+      const id = Number(prodDispatchAssetMatch[1]);
+      const prod = store.getClipProProductionById(id);
+      const rel = String(urlObj.searchParams.get('rel') || '').trim();
+      if (!prod || !prod.dispatch_pack_dir || !rel) {
+        sendJson(res, 404, { ok: false, error: '资源不存在' });
+        return true;
+      }
+      const abs = resolveSafeAssetInsidePack(prod.dispatch_pack_dir, rel);
+      const ext = path.extname(abs).toLowerCase();
+      if (!abs || !['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext)) {
+        sendJson(res, 404, { ok: false, error: '图片资产不存在或类型不允许' });
+        return true;
+      }
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
+      res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store' });
+      fs.createReadStream(abs).pipe(res);
+      return true;
+    }
+
+    // --- 04 Publish Analytics & 1d / 7d Multi-Platform Review Routes ---
+    if (method === 'GET' && pathname === '/api/clippro/analytics/dashboard') {
+      sendJson(res, 200, { ok: true, ...store.getPublishAnalyticsDashboard() });
+      return true;
+    }
+    if (method === 'GET' && pathname === '/api/clippro/analytics/pending') {
+      sendJson(res, 200, { ok: true, ...store.getPendingMetricsTasks() });
+      return true;
+    }
+    if (method === 'POST' && pathname === '/api/clippro/analytics/metrics') {
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        if (Array.isArray(body.entries)) {
+          const items = store.commitPublishMetricsBatch(body.entries, { source_agent: body.source_agent || 'agent' });
+          broadcast('vault_updated', { reason: 'clippro_metrics_committed', count: items.length });
+          sendJson(res, 200, { ok: true, count: items.length, items, dashboard: store.getPublishAnalyticsDashboard() });
+        } else {
+          const item = store.upsertPublishMetric(body);
+          broadcast('vault_updated', { reason: 'clippro_metrics_committed', id: item.id });
+          sendJson(res, 200, { ok: true, item, dashboard: store.getPublishAnalyticsDashboard() });
+        }
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err.message || err) });
+      }
+      return true;
+    }
+    const metricDelMatch = pathname.match(/^\/api\/clippro\/analytics\/metrics\/(\d+)$/);
+    if (metricDelMatch && method === 'DELETE') {
+      const ok = store.deletePublishMetric(Number(metricDelMatch[1]));
+      if (ok) broadcast('vault_updated', { reason: 'clippro_metric_deleted', id: Number(metricDelMatch[1]) });
+      sendJson(res, ok ? 200 : 404, ok ? { ok: true, dashboard: store.getPublishAnalyticsDashboard() } : { ok: false, error: '记录不存在' });
+      return true;
+    }
+
+    const prodIdMatch = pathname.match(/^\/api\/clippro\/productions\/(\d+)$/);
+    if (prodIdMatch) {
+      const id = Number(prodIdMatch[1]);
+      if (method === 'GET') {
+        const item = store.getClipProProductionById(id);
+        if (!item) sendJson(res, 404, { ok: false, error: '作品不存在' });
+        else sendJson(res, 200, { ok: true, production: enrichProductionMetrics(item) });
+        return true;
+      }
+      if (method === 'PATCH' || method === 'PUT') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const updated = store.updateClipProProduction(id, body);
+        if (!updated) sendJson(res, 404, { ok: false, error: '作品不存在' });
+        else {
+          broadcast('vault_updated', { reason: 'clippro_production_updated', id });
+          sendJson(res, 200, {
+            ok: true,
+            production: enrichProductionMetrics(updated),
+            stats: store.getProductionPipelineStats(),
+          });
+        }
+        return true;
+      }
+      if (method === 'DELETE') {
+        const ok = store.deleteClipProProduction(id);
+        if (!ok) sendJson(res, 404, { ok: false, error: '作品不存在' });
+        else {
+          broadcast('vault_updated', { reason: 'clippro_production_deleted', id });
+          sendJson(res, 200, { ok: true, deleted: true, stats: store.getProductionPipelineStats() });
+        }
+        return true;
+      }
+    }
+
     if (method === 'PATCH' && pathname === '/api/clippro/trends/schedule') {
       const body = JSON.parse((await readBody(req)) || '{}');
       const curPrefs = store.getClipProPrefs() || {};
@@ -1465,25 +2319,34 @@ export function createClipProAssetsRoutes(opts = {}) {
       if (item.bvid) args.push('--bvid', item.bvid);
       if (item.song_id) args.push('--song-id', item.song_id);
 
-      const dl = await runAppToolPython({
-        appRoot: APP_ROOT,
-        scriptName: 'clippro_hot_music_radar.py',
-        args,
-        timeoutMs: 90_000,
-      });
-      const updated = store.updateClipProMusicAsset(id, {
-        audio_path: dl.audio_abs_path || item.audio_path,
-        bvid: dl.matched_bvid || item.bvid,
-        duration_sec: dl.duration_sec || item.duration_sec,
-        bpm: dl.bpm || item.bpm,
-        beat_confidence: dl.beat_confidence || item.beat_confidence,
-        energy_profile: dl.energy_profile?.length ? dl.energy_profile : item.energy_profile,
-        highlight_beats_sec: dl.highlight_beats_sec?.length ? dl.highlight_beats_sec : item.highlight_beats_sec,
-        viral_start_sec: dl.viral_end_sec > dl.viral_start_sec ? dl.viral_start_sec : item.viral_start_sec,
-        viral_end_sec: dl.viral_end_sec > dl.viral_start_sec ? dl.viral_end_sec : item.viral_end_sec,
-      });
-      broadcast('vault_updated', { reason: 'clippro_music_audio_ready', id });
-      sendJson(res, 200, { ok: true, music_asset: updated, audio_abs_path: dl.audio_abs_path || '', elapsed_sec: dl.elapsed_sec || 0 });
+      try {
+        const dl = await runAppToolPython({
+          appRoot: APP_ROOT,
+          scriptName: 'clippro_hot_music_radar.py',
+          args,
+          timeoutMs: 90_000,
+        });
+        const updated = store.updateClipProMusicAsset(id, {
+          audio_path: dl.audio_abs_path || item.audio_path,
+          bvid: '',
+          duration_sec: dl.duration_sec || item.duration_sec,
+          bpm: dl.bpm || item.bpm,
+          beat_confidence: dl.beat_confidence || item.beat_confidence,
+          energy_profile: dl.energy_profile?.length ? dl.energy_profile : item.energy_profile,
+          highlight_beats_sec: dl.highlight_beats_sec?.length ? dl.highlight_beats_sec : item.highlight_beats_sec,
+          viral_start_sec: dl.viral_end_sec > dl.viral_start_sec ? dl.viral_start_sec : item.viral_start_sec,
+          viral_end_sec: dl.viral_end_sec > dl.viral_start_sec ? dl.viral_end_sec : item.viral_end_sec,
+        });
+        broadcast('vault_updated', { reason: 'clippro_music_audio_ready', id });
+        sendJson(res, 200, { ok: true, music_asset: updated, audio_abs_path: dl.audio_abs_path || '', elapsed_sec: dl.elapsed_sec || 0 });
+      } catch (err) {
+        sendJson(res, 422, {
+          ok: false,
+          vip_protected: true,
+          official_links: buildOfficialMusicLinks(item.title, item.author, item.song_id, item.source_url),
+          error: String(err.message || err),
+        });
+      }
       return true;
     }
 
@@ -1733,11 +2596,14 @@ export function createClipProAssetsRoutes(opts = {}) {
       return true;
     }
 
-    // --- Isolated CC0 Royalty-Free Pool: Official Openverse CC0 Search (Zero-Key, Zero-Cost, 100% CC0) ---
+    // --- Isolated CC0 Royalty-Free Pool: Official Openverse CC0 Search (Strict >= 60s Full Tracks — ZERO 3s SFX!) ---
     if (method === 'GET' && pathname === '/api/clippro/music/cc0/search') {
       const qRaw = String(urlObj.searchParams.get('q') || 'ambient').trim() || 'ambient';
       const page = Math.max(1, Math.min(10, Number(urlObj.searchParams.get('page') || 1) || 1));
-      const apiUrl = `https://api.openverse.org/v1/audio/?license=cc0&q=${encodeURIComponent(qRaw)}&page=${page}&page_size=14`;
+      const minDurationSec = Math.max(0, Math.min(300, Number(urlObj.searchParams.get('min_duration') ?? 60)));
+      // Openverse anonymous API caps page_size at 20; length=medium,long filters out short SFX server-side!
+      const lenParam = minDurationSec >= 60 ? '&length=medium,long' : '';
+      const apiUrl = `https://api.openverse.org/v1/audio/?license=cc0&q=${encodeURIComponent(qRaw)}&page=${page}&page_size=20${lenParam}`;
       try {
         const resp = await fetch(apiUrl, {
           headers: { 'User-Agent': 'ClipPro/2.1 (CC0 Audio Library)' },
@@ -1749,8 +2615,23 @@ export function createClipProAssetsRoutes(opts = {}) {
         }
         const data = await resp.json();
         const rawList = Array.isArray(data?.results) ? data.results : [];
+        let filteredShortCount = 0;
         const results = rawList
-          .filter((x) => x && x.url && /^https?:\/\//i.test(String(x.url)))
+          .filter((x) => {
+            if (!x || !x.url || !/^https?:\/\//i.test(String(x.url))) return false;
+            const durSec = Math.round(Number(x.duration || 0) / 1000);
+            const titleStr = String(x.title || '');
+            const tagStr = Array.isArray(x.tags) ? x.tags.map((t) => String(t?.name || t || '')).join(' ') : '';
+            if (minDurationSec > 0 && durSec < minDurationSec) {
+              filteredShortCount += 1;
+              return false;
+            }
+            if (CC0_SFX_BLOCK_RE.test(`${titleStr} ${tagStr}`)) {
+              filteredShortCount += 1;
+              return false;
+            }
+            return true;
+          })
           .map((x) => ({
             id: String(x.id || ''),
             title: String(x.title || 'CC0 Audio').replace(/\.(wav|mp3|ogg|flac|m4a)$/i, '').trim().slice(0, 100),
@@ -1761,11 +2642,14 @@ export function createClipProAssetsRoutes(opts = {}) {
             url: String(x.url),
             foreign_landing_url: String(x.foreign_landing_url || ''),
             tags: Array.isArray(x.tags) ? x.tags.map((t) => String(t?.name || t || '').trim()).filter(Boolean).slice(0, 5) : [],
-          }));
+          }))
+          .slice(0, 18);
         sendJson(res, 200, {
           ok: true,
           query: qRaw,
           page,
+          min_duration_sec: minDurationSec,
+          filtered_short_count: filteredShortCount,
           total: Number(data?.result_count || results.length),
           results,
         });
@@ -3840,6 +4724,201 @@ export function createClipProAssetsRoutes(opts = {}) {
         });
       }
       sendJson(res, 200, { ok: true, qa: { ...qa, contact_sheet_url: sheetUrl } });
+      return true;
+    }
+
+    // ================= UNIFIED AGENT DIRECT BRIDGE & LIVE JOB QUEUE =================
+    if (method === 'GET' && pathname === '/api/clippro/agent-bridge/status') {
+      const prefs = store.getClipProPrefs() || {};
+      const directCfg = prefs.agent_direct && typeof prefs.agent_direct === 'object' ? prefs.agent_direct : { mode: 'mcp_queue' };
+      const probe = await probeLocalAgentExecutors(directCfg);
+      const jobs = store.listAgentJobs({ limit: 30 });
+      sendJson(res, 200, {
+        ok: true,
+        probe,
+        config: {
+          mode: String(directCfg.mode || 'mcp_queue'),
+          base_url: String(directCfg.base_url || ''),
+          model: String(directCfg.model || ''),
+          has_api_key: Boolean(String(directCfg.api_key || '').trim()),
+          ollama_url: String(directCfg.ollama_url || 'http://127.0.0.1:11434'),
+          ollama_model: String(directCfg.ollama_model || ''),
+          cli_tool: String(directCfg.cli_tool || ''),
+        },
+        counts: {
+          running: jobs.filter((j) => j.status === 'running').length,
+          queued: jobs.filter((j) => j.status === 'queued').length,
+          completed: jobs.filter((j) => j.status === 'completed').length,
+          failed: jobs.filter((j) => j.status === 'failed').length,
+        },
+        jobs,
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/agent-bridge/config') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const prefs = store.getClipProPrefs() || {};
+      const prev = prefs.agent_direct && typeof prefs.agent_direct === 'object' ? prefs.agent_direct : {};
+      const mode = ['mcp_queue', 'openai_compat', 'ollama', 'cli'].includes(String(body.mode || ''))
+        ? String(body.mode)
+        : String(prev.mode || 'mcp_queue');
+      const nextDirect = {
+        ...prev,
+        mode,
+        base_url: body.base_url !== undefined ? String(body.base_url || '').trim() : String(prev.base_url || ''),
+        model: body.model !== undefined ? String(body.model || '').trim() : String(prev.model || ''),
+        ollama_url: body.ollama_url !== undefined ? String(body.ollama_url || 'http://127.0.0.1:11434').trim() : String(prev.ollama_url || 'http://127.0.0.1:11434'),
+        ollama_model: body.ollama_model !== undefined ? String(body.ollama_model || '').trim() : String(prev.ollama_model || ''),
+        cli_tool: body.cli_tool !== undefined ? String(body.cli_tool || '').trim() : String(prev.cli_tool || ''),
+      };
+      if (body.clear_api_key) {
+        nextDirect.api_key = '';
+      } else if (body.api_key !== undefined && String(body.api_key || '').trim()) {
+        nextDirect.api_key = String(body.api_key).trim();
+      }
+      store.saveClipProPrefs({ ...prefs, agent_direct: nextDirect });
+      const probe = await probeLocalAgentExecutors(nextDirect);
+      broadcast('vault_updated', { reason: 'clippro_agent_bridge_updated' });
+      sendJson(res, 200, {
+        ok: true,
+        probe,
+        config: {
+          mode: nextDirect.mode,
+          base_url: nextDirect.base_url,
+          model: nextDirect.model,
+          has_api_key: Boolean(String(nextDirect.api_key || '').trim()),
+          ollama_url: nextDirect.ollama_url,
+          ollama_model: nextDirect.ollama_model,
+          cli_tool: nextDirect.cli_tool,
+        },
+      });
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/api/clippro/agent-jobs') {
+      const st = String(urlObj.searchParams.get('status') || 'all');
+      const limit = Number(urlObj.searchParams.get('limit') || 30);
+      const jobs = store.listAgentJobs({ status: st, limit });
+      sendJson(res, 200, { ok: true, jobs, total: jobs.length });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/clippro/agent-jobs') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const jobType = String(body.job_type || 'general').trim();
+      const title = String(body.title || 'Agent 执行任务').trim();
+      const prompt = String(body.prompt || '').trim();
+      if (!prompt) {
+        sendJson(res, 400, { ok: false, error: '任务内容为空' });
+        return true;
+      }
+      const prefs = store.getClipProPrefs() || {};
+      const directCfg = prefs.agent_direct && typeof prefs.agent_direct === 'object' ? prefs.agent_direct : { mode: 'mcp_queue' };
+      const probe = await probeLocalAgentExecutors(directCfg);
+      const directEligibleTypes = new Set([
+        'deconstruct_5d',
+        'generate_script',
+        'generate_hooks',
+        'analyze_video_metrics',
+        'evolve_skills',
+        'ppt_from_site',
+        'custom_skill',
+        'general',
+      ]);
+      const willRunDirect = Boolean(body.prefer_direct !== false && probe.direct_ready && directEligibleTypes.has(jobType));
+
+      const job = store.createAgentJob({
+        job_type: jobType,
+        title,
+        target_type: String(body.target_type || ''),
+        target_id: Number(body.target_id || 0),
+        prompt,
+        payload: body.payload && typeof body.payload === 'object' ? body.payload : {},
+        status: willRunDirect ? 'running' : 'queued',
+        executor: willRunDirect ? probe.active_label : 'mcp_queue',
+      });
+      if (willRunDirect) {
+        store.updateAgentJob(job.id, { started_at: new Date().toISOString() });
+        // Fire async direct execution so UI never blocks, and auto-commit + broadcast SSE on completion!
+        executeDirectAgentJob({ job, directCfg, timeoutMs: 45000 })
+          .then((resExec) => {
+            const applied = applyAgentJobResult({
+              store,
+              clipproDir: CLIPPRO_DIR,
+              job,
+              resultText: resExec.text,
+              resultJson: resExec.parsed_json,
+              executor: resExec.executor,
+            });
+            store.updateAgentJob(job.id, {
+              status: 'completed',
+              executor: resExec.executor,
+              result_text: resExec.text,
+              result_json: resExec.parsed_json || {},
+              result_summary: applied.summary,
+              elapsed_ms: resExec.elapsed_ms,
+              completed_at: new Date().toISOString(),
+            });
+            broadcast('vault_updated', { reason: 'clippro_agent_job_completed', job_id: job.id, job_type: jobType, target_id: job.target_id });
+          })
+          .catch((err) => {
+            // Honestly surface direct-run error and keep job queued for MCP Agent pickup (zero lost work!)
+            store.updateAgentJob(job.id, {
+              status: 'queued',
+              executor: 'mcp_queue',
+              error_message: String(err?.message || err),
+            });
+            broadcast('vault_updated', { reason: 'clippro_agent_job_fallback', job_id: job.id, job_type: jobType });
+          });
+      }
+      broadcast('vault_updated', { reason: 'clippro_agent_job_created', job_id: job.id, status: willRunDirect ? 'running' : 'queued' });
+      sendJson(res, 200, {
+        ok: true,
+        mode: willRunDirect ? 'direct_running' : 'mcp_queued',
+        active_label: probe.active_label,
+        job: store.getAgentJobById(job.id),
+      });
+      return true;
+    }
+
+    const completeJobMatch = pathname.match(/^\/api\/clippro\/agent-jobs\/(\d+)\/complete$/);
+    if (method === 'POST' && completeJobMatch) {
+      const jobId = Number(completeJobMatch[1]);
+      const job = store.getAgentJobById(jobId);
+      if (!job) {
+        sendJson(res, 404, { ok: false, error: '任务不存在' });
+        return true;
+      }
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const executor = String(body.executor || 'mcp_agent').trim();
+      const applied = applyAgentJobResult({
+        store,
+        clipproDir: CLIPPRO_DIR,
+        job,
+        resultText: String(body.result_text || ''),
+        resultJson: body.result_json && typeof body.result_json === 'object' ? body.result_json : null,
+        executor,
+      });
+      const updated = store.updateAgentJob(jobId, {
+        status: 'completed',
+        executor,
+        result_text: String(body.result_text || ''),
+        result_json: body.result_json && typeof body.result_json === 'object' ? body.result_json : {},
+        result_summary: String(body.result_summary || applied.summary),
+        error_message: '',
+        completed_at: new Date().toISOString(),
+      });
+      broadcast('vault_updated', { reason: 'clippro_agent_job_completed', job_id: jobId, target_id: job.target_id });
+      sendJson(res, 200, { ok: true, job: updated, applied });
+      return true;
+    }
+
+    const delJobMatch = pathname.match(/^\/api\/clippro\/agent-jobs\/(\d+)$/);
+    if (method === 'DELETE' && delJobMatch) {
+      const ok = store.deleteAgentJob(Number(delJobMatch[1]));
+      broadcast('vault_updated', { reason: 'clippro_agent_job_deleted' });
+      sendJson(res, 200, { ok });
       return true;
     }
 

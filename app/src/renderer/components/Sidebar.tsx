@@ -2,6 +2,8 @@ import * as React from 'react';
 import { motion } from 'motion/react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Eye,
   EyeOff,
@@ -77,6 +79,22 @@ export const Sidebar = React.memo(function Sidebar({
     } catch {}
     return 'normal';
   });
+  const [showEmptyPlatforms, setShowEmptyPlatforms] = React.useState(false);
+  const [expandAllCategories, setExpandAllCategories] = React.useState(false);
+  const [expandAllAuthors, setExpandAllAuthors] = React.useState(false);
+  const [collapsedSections, setCollapsedSections] = React.useState<{
+    platforms: boolean;
+    categories: boolean;
+    authors: boolean;
+    tags: boolean;
+  }>({
+    platforms: false,
+    categories: false,
+    authors: false,
+    tags: true,
+  });
+  const toggleSection = (key: 'platforms' | 'categories' | 'authors' | 'tags') =>
+    setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const handleToggleSidebarMode = (next: 'normal' | 'all') => {
     setSidebarMode(next);
@@ -115,29 +133,34 @@ export const Sidebar = React.memo(function Sidebar({
     { id: 'youtube', label: PLATFORM_META.youtube.short, count: stats?.platforms?.youtube ?? 0 },
   ];
   const nonZeroPlatformsCount = allPlatforms.slice(1).filter((p) => p.count > 0).length;
+  const zeroPlatformsCount = allPlatforms.slice(1).filter((p) => p.count === 0).length;
+  const visiblePlatforms = React.useMemo(() => {
+    if (showEmptyPlatforms) return allPlatforms;
+    return allPlatforms.filter((p) => p.id === 'all' || p.count > 0 || filters.platform === p.id);
+  }, [allPlatforms, showEmptyPlatforms, filters.platform]);
   const showPlatformsSection = sidebarMode === 'all' || nonZeroPlatformsCount > 1 || filters.platform !== 'all';
 
   const allCategories = stats?.categories ?? [];
   const visibleCategories = React.useMemo(() => {
-    if (sidebarMode === 'all') return allCategories;
-    const top = allCategories.slice(0, 4);
+    const limit = sidebarMode === 'all' ? (expandAllCategories ? allCategories.length : 6) : 4;
+    const top = allCategories.slice(0, limit);
     if (filters.category !== 'all' && !top.some((cat) => cat.name === filters.category)) {
       const picked = allCategories.find((cat) => cat.name === filters.category);
       if (picked) return [...top, picked];
     }
     return top;
-  }, [sidebarMode, allCategories, filters.category]);
+  }, [sidebarMode, allCategories, filters.category, expandAllCategories]);
 
   const allAuthors = stats?.authors ?? [];
   const visibleAuthors = React.useMemo(() => {
-    if (sidebarMode === 'all') return allAuthors.slice(0, 8);
-    const top = allAuthors.slice(0, 3);
+    const limit = sidebarMode === 'all' ? (expandAllAuthors ? Math.min(allAuthors.length, 15) : 5) : 3;
+    const top = allAuthors.slice(0, limit);
     if (filters.author !== 'all' && !top.some((a) => a.name === filters.author)) {
       const picked = allAuthors.find((a) => a.name === filters.author);
       if (picked) return [...top, picked];
     }
     return top;
-  }, [sidebarMode, allAuthors, filters.author]);
+  }, [sidebarMode, allAuthors, filters.author, expandAllAuthors]);
 
   return (
     <aside
@@ -368,51 +391,89 @@ export const Sidebar = React.memo(function Sidebar({
           })}
         </nav>
 
-        {/* Video Platforms (Hidden in 平常 mode when only 1 platform has items) */}
+        {/* Video Platforms (Hides zero-count platforms by default so 全部 mode stays sleek & scannable) */}
         {showPlatformsSection && (
           <section aria-label="视频平台" className="space-y-1">
-            <div className="px-2.5 pb-1 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-              来源平台
+            <div className="px-2.5 pb-0.5 flex items-center justify-between text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
+              <button
+                type="button"
+                onClick={() => toggleSection('platforms')}
+                className="inline-flex items-center gap-1 hover:text-[var(--cv-ink)] cursor-pointer"
+              >
+                {collapsedSections.platforms ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                <span>来源平台</span>
+              </button>
+              {!collapsedSections.platforms && zeroPlatformsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowEmptyPlatforms((v) => !v)}
+                  className="text-[10px] font-medium tracking-normal normal-case text-[var(--cv-ink-muted)] hover:text-[var(--cv-accent)] cursor-pointer"
+                >
+                  {showEmptyPlatforms ? '收起空平台' : `+${zeroPlatformsCount} 空平台`}
+                </button>
+              )}
             </div>
-            <div className="grid grid-cols-2 gap-1 px-1">
-              {allPlatforms.map((p) => {
-                const active = filters.platform === p.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => onUpdateFilters({ platform: p.id })}
-                    className={cn(
-                      'flex items-center justify-between px-2.5 py-1.5 rounded-[8px] text-[12px] border transition-all cursor-pointer',
-                      active
-                        ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)] text-[var(--cv-accent)] font-semibold'
-                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
-                    )}
-                  >
-                    <span className="truncate">{p.label}</span>
-                    <span className="tabular-nums text-[11px] opacity-75">{p.count}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {!collapsedSections.platforms && (
+              <div className="grid grid-cols-2 gap-1 px-1">
+                {visiblePlatforms.map((p) => {
+                  const active = filters.platform === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onUpdateFilters({ platform: p.id })}
+                      className={cn(
+                        'flex items-center justify-between px-2.5 py-1.5 rounded-[8px] text-[12px] border transition-all cursor-pointer',
+                        active
+                          ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)] text-[var(--cv-accent)] font-semibold'
+                          : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
+                      )}
+                    >
+                      <span className="truncate">{p.label}</span>
+                      <span className="tabular-nums text-[11px] opacity-75">{p.count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </section>
         )}
 
         {/* Mineral Topic Domains */}
         <section aria-label="主题领域" className="space-y-0.5">
           <div className="px-2.5 pb-1 flex items-center justify-between text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-            <span>主题领域</span>
-            {sidebarMode === 'normal' && allCategories.length > visibleCategories.length && (
+            <button
+              type="button"
+              onClick={() => toggleSection('categories')}
+              className="inline-flex items-center gap-1 hover:text-[var(--cv-ink)] cursor-pointer"
+            >
+              {collapsedSections.categories ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              <span>主题领域</span>
+              <span className="tabular-nums text-[10px] font-normal opacity-75">({allCategories.length})</span>
+            </button>
+            {!collapsedSections.categories && sidebarMode === 'normal' && allCategories.length > visibleCategories.length && (
               <button
                 type="button"
-                onClick={() => handleToggleSidebarMode('all')}
+                onClick={() => {
+                  handleToggleSidebarMode('all');
+                  setExpandAllCategories(true);
+                }}
                 className="text-[10.5px] font-medium tracking-normal normal-case text-[var(--cv-accent)] hover:underline cursor-pointer"
               >
                 +{allCategories.length - visibleCategories.length} 项
               </button>
             )}
+            {!collapsedSections.categories && sidebarMode === 'all' && allCategories.length > 6 && (
+              <button
+                type="button"
+                onClick={() => setExpandAllCategories((v) => !v)}
+                className="text-[10px] font-medium tracking-normal normal-case text-[var(--cv-accent)] hover:underline cursor-pointer"
+              >
+                {expandAllCategories ? '精简' : `展开 +${allCategories.length - 6}`}
+              </button>
+            )}
           </div>
-          {!allCategories.length ? (
+          {!collapsedSections.categories && (!allCategories.length ? (
             <div className="px-2.5 py-1 text-[12px] text-[var(--cv-ink-muted)]">入库后自动归类</div>
           ) : (
             visibleCategories.map((cat) => {
@@ -495,14 +556,22 @@ export const Sidebar = React.memo(function Sidebar({
                 </div>
               );
             })
-          )}
+          ))}
         </section>
 
         {/* High-Signal Creators */}
         <section aria-label="宝藏博主" className="space-y-0.5">
           <div className="px-2.5 pb-1 flex items-center justify-between text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-            <span>宝藏博主</span>
-            {sidebarMode === 'normal' && allAuthors.length > visibleAuthors.length && (
+            <button
+              type="button"
+              onClick={() => toggleSection('authors')}
+              className="inline-flex items-center gap-1 hover:text-[var(--cv-ink)] cursor-pointer"
+            >
+              {collapsedSections.authors ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              <span>宝藏博主</span>
+              <span className="tabular-nums text-[10px] font-normal opacity-75">({allAuthors.length})</span>
+            </button>
+            {!collapsedSections.authors && sidebarMode === 'normal' && allAuthors.length > visibleAuthors.length && (
               <button
                 type="button"
                 onClick={() => handleToggleSidebarMode('all')}
@@ -511,8 +580,17 @@ export const Sidebar = React.memo(function Sidebar({
                 全部
               </button>
             )}
+            {!collapsedSections.authors && sidebarMode === 'all' && allAuthors.length > 5 && (
+              <button
+                type="button"
+                onClick={() => setExpandAllAuthors((v) => !v)}
+                className="text-[10px] font-medium tracking-normal normal-case text-[var(--cv-accent)] hover:underline cursor-pointer"
+              >
+                {expandAllAuthors ? '精简' : `展开 +${Math.min(allAuthors.length, 15) - 5}`}
+              </button>
+            )}
           </div>
-          {!allAuthors.length ? (
+          {!collapsedSections.authors && (!allAuthors.length ? (
             <div className="px-2.5 py-1 text-[12px] text-[var(--cv-ink-muted)]">暂无博主聚合</div>
           ) : (
             visibleAuthors.map((a) => {
@@ -592,35 +670,48 @@ export const Sidebar = React.memo(function Sidebar({
                 </div>
               );
             })
-          )}
+          ))}
         </section>
 
-        {/* Tags Cloud (Expanded in 全部 mode or when a tag filter is active) */}
+        {/* Tags Cloud (Collapsible by default so 全部 mode stays crisp; auto-expands if a tag filter is active) */}
         {(sidebarMode === 'all' || filters.tag !== 'all') && Boolean(stats?.tags?.length) && (
           <section aria-label="高频标签" className="space-y-1.5">
-            <div className="px-2.5 text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)]">
-              高频标签
-            </div>
-            <div className="flex flex-wrap gap-1.5 px-1.5">
-              {stats!.tags.slice(0, 14).map((t) => {
-                const active = filters.tag === t.name;
-                return (
-                  <button
-                    key={t.name}
-                    type="button"
-                    onClick={() => onUpdateFilters({ tag: active ? 'all' : t.name })}
-                    className={cn(
-                      'px-2 py-0.5 rounded-full text-[11.5px] border transition-colors cursor-pointer',
-                      active
-                        ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)] text-[var(--cv-accent)] font-semibold'
-                        : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
-                    )}
-                  >
-                    #{t.name}
-                  </button>
-                );
-              })}
-            </div>
+            <button
+              type="button"
+              onClick={() => toggleSection('tags')}
+              className="w-full px-2.5 flex items-center justify-between text-[10.5px] font-bold tracking-widest uppercase text-[var(--cv-ink-muted)] hover:text-[var(--cv-ink)] cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1">
+                {collapsedSections.tags && filters.tag === 'all' ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                <span>高频标签</span>
+                <span className="tabular-nums text-[10px] font-normal opacity-75">({Math.min(stats!.tags.length, 14)})</span>
+              </span>
+              <span className="text-[10px] font-normal tracking-normal normal-case">
+                {collapsedSections.tags && filters.tag === 'all' ? '展开' : '收起'}
+              </span>
+            </button>
+            {(!collapsedSections.tags || filters.tag !== 'all') && (
+              <div className="flex flex-wrap gap-1.5 px-1.5">
+                {stats!.tags.slice(0, 14).map((t) => {
+                  const active = filters.tag === t.name;
+                  return (
+                    <button
+                      key={t.name}
+                      type="button"
+                      onClick={() => onUpdateFilters({ tag: active ? 'all' : t.name })}
+                      className={cn(
+                        'px-2 py-0.5 rounded-full text-[11.5px] border transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[var(--cv-accent-soft)] border-[var(--cv-accent)] text-[var(--cv-accent)] font-semibold'
+                          : 'bg-[var(--cv-surface)] border-[var(--cv-border)] text-[var(--cv-ink-2)] hover:border-[var(--cv-border-strong)] hover:text-[var(--cv-ink)]'
+                      )}
+                    >
+                      #{t.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </section>
         )}
       </div>

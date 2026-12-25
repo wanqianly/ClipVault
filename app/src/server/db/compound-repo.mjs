@@ -103,8 +103,9 @@ export function createCompoundRepo({
     };
 
     const assignedVideoIds = new Set();
+    const proPoolVideos = allVideos.filter((v) => v.workspace_scope === 'benchmark' || v.pro_linked);
     const deepCreators = benchCreators.map((c) => {
-      const matched = allVideos
+      const matched = proPoolVideos
         .filter((v) => creatorMatchesVideo(c, v))
         .sort((a, b) => (b.published_at || b.collected_at || '').localeCompare(a.published_at || a.collected_at || '') || b.id - a.id);
       for (const m of matched) assignedVideoIds.add(m.id);
@@ -360,22 +361,83 @@ export function createCompoundRepo({
     return listFollowedCreators('all').find((c) => c.id === targetId) || null;
   }
 
+  function repatriateBenchmarkCreator(id, opts = {}) {
+    const existing = db.prepare('SELECT * FROM followed_creators WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+    const target = opts.target === 'vault_only' ? 'vault_only' : 'follow';
+    const now = new Date().toISOString();
+    const restoredZone = target === 'follow' ? 1 : 0;
+
+    // Collect all videos belonging to this creator before updating so we can clean queued tasks cleanly
+    const matchedIds = new Set();
+    if (existing.sec_uid) {
+      const rows = db
+        .prepare('SELECT id FROM videos WHERE platform = ? AND author_sec_uid = ?')
+        .all(existing.platform, existing.sec_uid);
+      for (const r of rows) matchedIds.add(Number(r.id));
+    }
+    if (existing.nickname) {
+      const rows = db
+        .prepare('SELECT id FROM videos WHERE platform = ? AND lower(author) = lower(?)')
+        .all(existing.platform, existing.nickname);
+      for (const r of rows) matchedIds.add(Number(r.id));
+    }
+
+    if (target === 'follow') {
+      db.prepare("UPDATE followed_creators SET role = 'follow', updated_at = ? WHERE id = ?").run(now, existing.id);
+    } else {
+      db.prepare('DELETE FROM followed_creators WHERE id = ?').run(existing.id);
+    }
+
+    let restoredCount = 0;
+    const restoreStmt = db.prepare(`
+      UPDATE videos
+      SET workspace_scope = 'vault',
+          pro_linked = 0,
+          creator_zone = ?,
+          deconstruct_status = CASE WHEN deconstruct_status IN ('queued_now', 'queued_next', 'running') THEN 'none' ELSE deconstruct_status END,
+          updated_at = ?
+      WHERE id = ?
+    `);
+    for (const vid of matchedIds) {
+      restoredCount += restoreStmt.run(restoredZone, now, vid).changes;
+    }
+
+    // Cancel pending/running compound tasks for this creator and their videos so no ghost worker resurrects them
+    try {
+      db.prepare("DELETE FROM compound_tasks WHERE target_type = 'creator' AND target_id = ? AND status IN ('queued', 'running')").run(existing.id);
+      if (existing.nickname) {
+        db.prepare("DELETE FROM compound_tasks WHERE lower(author) = lower(?) AND status IN ('queued', 'running')").run(existing.nickname);
+      }
+      for (const vid of matchedIds) {
+        db.prepare("DELETE FROM compound_tasks WHERE target_type = 'video' AND target_id = ? AND status IN ('queued', 'running')").run(vid);
+      }
+    } catch {}
+
+    reconcileCreatorZoneFlags();
+    syncCatalogIndex();
+    return {
+      ok: true,
+      target,
+      creator_id: existing.id,
+      nickname: existing.nickname || '',
+      platform: existing.platform || 'douyin',
+      restored_videos_count: restoredCount,
+    };
+  }
+
   function removeFollowedCreator(id, opts = {}) {
     const existing = db.prepare('SELECT * FROM followed_creators WHERE id = ?').get(Number(id));
     if (!existing) return false;
+    if (existing.role === 'benchmark' && opts.restoreVideosToVault) {
+      const res = repatriateBenchmarkCreator(existing.id, { target: 'vault_only' });
+      return Boolean(res?.ok);
+    }
     const deleted = db.prepare('DELETE FROM followed_creators WHERE id = ?').run(Number(id)).changes > 0;
     if (deleted) {
-      if (existing.role === 'benchmark' && opts.restoreVideosToVault) {
-        const now = new Date().toISOString();
-        if (existing.sec_uid) {
-          db.prepare("UPDATE videos SET workspace_scope = 'vault', updated_at = ? WHERE platform = ? AND author_sec_uid = ?")
-            .run(now, existing.platform, existing.sec_uid);
-        }
-        if (existing.nickname) {
-          db.prepare("UPDATE videos SET workspace_scope = 'vault', updated_at = ? WHERE platform = ? AND lower(author) = lower(?)")
-            .run(now, existing.platform, existing.nickname);
-        }
-      }
+      try {
+        db.prepare("DELETE FROM compound_tasks WHERE target_type = 'creator' AND target_id = ? AND status IN ('queued', 'running')").run(existing.id);
+      } catch {}
       reconcileCreatorZoneFlags();
       syncCatalogIndex();
     }
@@ -402,10 +464,13 @@ export function createCompoundRepo({
       const finalStatus =
         targetScope === 'benchmark'
           ? (cur.deconstruct_status === 'done' && !opts.force_requeue ? 'done' : decStatus)
-          : cur.deconstruct_status;
+          : ['queued_now', 'queued_next', 'running'].includes(cur.deconstruct_status)
+            ? 'none'
+            : cur.deconstruct_status;
       db.prepare(`
         UPDATE videos
         SET workspace_scope = ?,
+            pro_linked = CASE WHEN ? = 'vault' THEN 0 ELSE pro_linked END,
             creator_zone = CASE WHEN ? = 'benchmark' THEN 0 ELSE creator_zone END,
             deconstruct_status = ?,
             benchmark_niche = CASE WHEN ? != '' THEN ? ELSE benchmark_niche END,
@@ -413,6 +478,7 @@ export function createCompoundRepo({
             updated_at = ?
         WHERE id = ?
       `).run(
+        targetScope,
         targetScope,
         targetScope,
         finalStatus,
@@ -423,6 +489,11 @@ export function createCompoundRepo({
         now,
         id
       );
+      if (targetScope === 'vault') {
+        try {
+          db.prepare("DELETE FROM compound_tasks WHERE target_type = 'video' AND target_id = ? AND status IN ('queued', 'running')").run(id);
+        } catch {}
+      }
       const next = getItemById(id);
       if (next) updated.push(next);
     }
@@ -731,6 +802,7 @@ export function createCompoundRepo({
     getBenchmarkCreatorsDeepDive,
     upsertFollowedCreator,
     reconcileCreatorZoneFlags,
+    repatriateBenchmarkCreator,
     removeFollowedCreator,
     setVideoWorkspaceScope,
     saveVideoDeconstruct,

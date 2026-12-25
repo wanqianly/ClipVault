@@ -518,6 +518,97 @@ export function initDatabaseSchema(db) {
     ['idea_id', 'INTEGER DEFAULT 0'],
   ]);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS clippro_productions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      stage TEXT NOT NULL DEFAULT 'idea',
+      priority TEXT NOT NULL DEFAULT 'normal',
+      source_kind TEXT DEFAULT 'manual',
+      source_id TEXT DEFAULT '',
+      source_title TEXT DEFAULT '',
+      source_author TEXT DEFAULT '',
+      source_url TEXT DEFAULT '',
+      source_platform TEXT DEFAULT '',
+      source_transcript TEXT DEFAULT '',
+      deconstruct_skill_id TEXT DEFAULT '',
+      rewrite_skill_id TEXT DEFAULT '',
+      deconstruct_5d_json TEXT DEFAULT '{}',
+      draft_script TEXT DEFAULT '',
+      de_ai_enabled INTEGER NOT NULL DEFAULT 1,
+      last_feedback TEXT DEFAULT '',
+      script_history_json TEXT DEFAULT '[]',
+      linked_fx_json TEXT DEFAULT '[]',
+      linked_music_json TEXT DEFAULT '[]',
+      linked_fragments_json TEXT DEFAULT '[]',
+      dispatch_pack_dir TEXT DEFAULT '',
+      dispatch_pack_name TEXT DEFAULT '',
+      dispatch_platforms_json TEXT DEFAULT '{}',
+      markdown_path TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      published_at TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_clippro_productions_stage ON clippro_productions(stage, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS clippro_publish_metrics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      production_id INTEGER NOT NULL,
+      platform TEXT NOT NULL,
+      post_url TEXT DEFAULT '',
+      views INTEGER DEFAULT 0,
+      likes INTEGER DEFAULT 0,
+      saves INTEGER DEFAULT 0,
+      comments INTEGER DEFAULT 0,
+      shares INTEGER DEFAULT 0,
+      watch_rate REAL DEFAULT 0,
+      followers_gained INTEGER DEFAULT 0,
+      avg_watch_sec REAL DEFAULT 0,
+      diagnosis TEXT DEFAULT '',
+      raw_extra_json TEXT DEFAULT '{}',
+      snapshot_stage TEXT DEFAULT 'manual',
+      source_agent TEXT DEFAULT 'manual',
+      recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_clippro_metrics_prod ON clippro_publish_metrics(production_id, recorded_at DESC);
+  `);
+  ensureCols('clippro_publish_metrics', [
+    ['followers_gained', 'INTEGER DEFAULT 0'],
+    ['avg_watch_sec', 'REAL DEFAULT 0'],
+    ['diagnosis', "TEXT DEFAULT ''"],
+    ['raw_extra_json', "TEXT DEFAULT '{}'"],
+  ]);
+  ensureCols('clippro_productions', [
+    ['review_notes', "TEXT DEFAULT ''"],
+  ]);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS clippro_agent_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      job_type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      target_type TEXT DEFAULT '',
+      target_id INTEGER DEFAULT 0,
+      prompt TEXT NOT NULL,
+      payload_json TEXT DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'queued',
+      executor TEXT DEFAULT 'mcp_queue',
+      result_text TEXT DEFAULT '',
+      result_json TEXT DEFAULT '{}',
+      result_summary TEXT DEFAULT '',
+      error_message TEXT DEFAULT '',
+      elapsed_ms INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      started_at TEXT DEFAULT '',
+      completed_at TEXT DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_clippro_agent_jobs_status ON clippro_agent_jobs(status, created_at DESC);
+  `);
+
   const nowInit = new Date().toISOString();
   const seedPlat = db.prepare(`
     INSERT OR IGNORE INTO platform_accounts (platform, display_name, connected, account_label, schedule_cron, schedule_enabled, updated_at)

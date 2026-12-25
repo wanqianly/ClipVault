@@ -3,9 +3,11 @@
 > 专供外部 AI Agent（豆包、腾讯 WorkBuddy、Codex、Antigravity、Claude、DeepSeek、OpenClaw、Cursor 等）直接执行。
 > **核心分工**：主人只管刷精华、写个人沉淀、选对标、提需求；部署自检、依赖安装、6 大平台登录提醒、全量穿透、视频本地可播、历史热评补齐、整库 ZIP 备份、重点博主追更、复利视频工作站对标拆解、AI 剪辑工具联动与日常维护全部由你完成。
 
-## v4.3 × ClipPro v2.1 双仓一体：连 ClipVault 即同步联通 ClipPro（39 工具 · 后台全自动干重活 + AI 拼装出片）
+## v4.3 × ClipPro v2.1 双仓一体：连 ClipVault 即同步联通 ClipPro（52 工具 · 一键任务直连写回 + 后台全自动干重活）
 
-> **全知入口**：首次连接请先调用 MCP 工具 **`clip_ecosystem_manifest`**，一步掌握 ClipVault + ClipPro 双端完整目录、编号规则（剪辑台短码 `S1`/`M1`/`D1` 与仓库编号 `#V`/`#S`/`#B`/`#FX`/`#M`）、39 个工具与私有个人资产位置。
+> **全知入口**：首次连接请先调用 MCP 工具 **`clip_ecosystem_manifest`**，一步掌握 ClipVault + ClipPro 双端完整目录、编号规则（剪辑台短码 `S1`/`M1`/`D1` 与仓库编号 `#V`/`#S`/`#B`/`#FX`/`#M`/`#J`）、52 个工具与私有个人资产位置。
+> **一键任务队列自动接单（普通用户零门槛核心）**：当主人在 ClipPro 界面点下「一键五维拆解 / 一键写稿精修 / 爆改前3秒 / 单视频数据深度解读 / 1天7天数据回采 / 按 PPT 模板站做演示 / 定制中文 Skill」时，系统会实时生成待办任务（`#J1, #J2…`）。只要主人说「把我刚点的任务做了」或日常巡检时，先调 **`clippro_list_agent_jobs`** 领取 `queued` 任务，完成后直接调用 **`clippro_complete_agent_job`** 自动把结果写回对应作品的五维拆解、定稿区、数据复盘解读或本地 Skill，并实时刷新界面！
+> **7 平台分发包 + 1天/7天数据复盘闭环**：调 `clippro_list_productions` / `clippro_commit_production` / `clippro_get_dispatch_pack` / `clippro_update_dispatch_platform` 管理作品与直编 7 平台分发包；调 `clippro_list_pending_metrics_tasks` 巡检满 1 天 / 满 7 天到点作品，回采真实播放/点赞/收藏/评论/转发/完播/涨粉后调 `clippro_commit_publish_metrics` 批量写回！
 > **AI 拼装出片直连**：主人在 ClipPro「AI 拼装剪辑台」把视频段（`S1`）、已裁切音乐段（`M1`，含原曲/纯音乐）、动效转场（`D1`）拼装打包后，直接调用 **`clippro_get_studio_recipe`** 即可拿到全部真实裁切好的物理文件与配方单，零歧义出片。
 > **人机后台分工铁律**：音乐穿透 + **纯音乐版/人声版双轨分离（`clippro_separate_audio`）**、4 大做视频 BGM 榜与风向榜同步（`clippro_sync_hot_music` / `clippro_sync_video_trends`）、**爆款自动拆封 2–3 段精华入选择仓（`clippro_auto_unpack_fragments`）**、**对标博主深度剖析归档（`clippro_update_benchmark_creator`）**、**AI 5 题采访写回完整 4 维人设（`clippro_creator_persona`）**全部由你在后台自动完成；主人前端只负责看片感受、听感筛选、置顶收藏、手动截取心仪片段与一拖发 AI。
 > **静默待命守则**：只要主人把你接到 ClipVault，你就已经同步接通了 ClipPro。如果主人当前没打开/没用 ClipPro，请把 Pro 能力先放着待命、绝不打扰日常看片整理；一旦主人提到对标拆解、复刻视频、穿透音乐、高阶动效或 ClipPro，立刻无缝接手干活！

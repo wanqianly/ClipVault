@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { MUSIC_COMPLIANCE_NOTE } from '../parser.mjs';
 
@@ -1055,10 +1056,10 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     const existing = db.prepare('SELECT * FROM clippro_ideas WHERE slug = ?').get(slug);
     const title = String(input.title ?? existing?.title ?? '').trim().slice(0, 160) || '未命名创意';
     const content = String(input.content ?? existing?.content ?? '').trim().slice(0, 8000);
-    const validKinds = ['idea', 'script', 'hook', 'ppt_outline', 'brief'];
+    const validKinds = ['idea', 'voice', 'script', 'hook', 'ppt_outline', 'brief'];
     const rawKind = String(input.kind ?? existing?.kind ?? 'idea').trim().toLowerCase();
     const kind = validKinds.includes(rawKind) ? rawKind : 'idea';
-    const validStatuses = ['inbox', 'planned', 'in_progress', 'done'];
+    const validStatuses = ['inbox', 'active', 'planned', 'in_progress', 'promoted', 'done'];
     const rawStatus = String(input.status ?? existing?.status ?? 'inbox').trim().toLowerCase();
     const status = validStatuses.includes(rawStatus) ? rawStatus : 'inbox';
     const priority = String(input.priority ?? existing?.priority ?? 'normal').trim() === 'high' ? 'high' : 'normal';
@@ -1364,6 +1365,1010 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     return db.prepare('DELETE FROM clippro_fragments WHERE id = ?').run(Number(id)).changes > 0;
   }
 
+  // --- Compound Productions Pipeline (01 作品流水线 + 03 双栏脚本复刻台) ---
+  const VALID_PROD_STAGES = ['idea', 'scripting', 'producing', 'packaged', 'published'];
+  const productionsMdDir = path.join(clipproDir, 'personal_assets', 'productions');
+
+  const hydrateProduction = (row) => {
+    if (!row) return null;
+    const rawStage = String(row.stage || 'idea').trim().toLowerCase();
+    return {
+      id: row.id,
+      code: row.code,
+      slug: row.slug,
+      title: row.title,
+      stage: VALID_PROD_STAGES.includes(rawStage) ? rawStage : 'idea',
+      priority: row.priority === 'high' ? 'high' : 'normal',
+      source_kind: row.source_kind || 'manual',
+      source_id: row.source_id || '',
+      source_title: row.source_title || '',
+      source_author: row.source_author || '',
+      source_url: row.source_url || '',
+      source_platform: row.source_platform || '',
+      source_transcript: row.source_transcript || '',
+      deconstruct_skill_id: row.deconstruct_skill_id || '',
+      rewrite_skill_id: row.rewrite_skill_id || '',
+      deconstruct_5d: safeJsonParse(row.deconstruct_5d_json, {}),
+      draft_script: row.draft_script || '',
+      de_ai_enabled: row.de_ai_enabled !== undefined ? Boolean(row.de_ai_enabled) : true,
+      last_feedback: row.last_feedback || '',
+      script_history: safeJsonParse(row.script_history_json, []),
+      linked_fx: safeJsonParse(row.linked_fx_json, []),
+      linked_music: safeJsonParse(row.linked_music_json, []),
+      linked_fragments: safeJsonParse(row.linked_fragments_json, []),
+      dispatch_pack_dir: row.dispatch_pack_dir || '',
+      dispatch_pack_name: row.dispatch_pack_name || '',
+      dispatch_platforms: safeJsonParse(row.dispatch_platforms_json, {}),
+      markdown_path: row.markdown_path || '',
+      notes: row.notes || '',
+      review_notes: row.review_notes || '',
+      published_at: row.published_at || '',
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  };
+
+  function nextProductionCode() {
+    const bj = new Date(Date.now() + 8 * 3600 * 1000);
+    const yy = String(bj.getUTCFullYear()).slice(-2);
+    const mm = String(bj.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(bj.getUTCDate()).padStart(2, '0');
+    const prefix = `${yy}-${mm}-${dd}`;
+    const existing = db.prepare('SELECT code FROM clippro_productions WHERE code LIKE ?').all(`${prefix}-%`);
+    let maxSeq = 0;
+    for (const r of existing) {
+      const m = String(r.code || '').match(/-(\d+)$/);
+      if (m) maxSeq = Math.max(maxSeq, Number(m[1]) || 0);
+    }
+    return `${prefix}-${String(maxSeq + 1).padStart(2, '0')}`;
+  }
+
+  function writeProductionMarkdownMirror(prod) {
+    if (!prod || !prod.code) return '';
+    try {
+      fs.mkdirSync(productionsMdDir, { recursive: true });
+      const safeName = String(prod.title || prod.code)
+        .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+        .replace(/^[\s._-]+|[\s._-]+$/g, '')
+        .slice(0, 32) || 'production';
+      const mdPath = prod.markdown_path && prod.markdown_path.startsWith(productionsMdDir)
+        ? prod.markdown_path
+        : path.join(productionsMdDir, `${prod.code}_${safeName}.md`);
+      const dec = prod.deconstruct_5d || {};
+      const lines = [
+        `---`,
+        `code: ${prod.code}`,
+        `title: ${String(prod.title || '').replace(/\r?\n/g, ' ')}`,
+        `stage: ${prod.stage}`,
+        `source_kind: ${prod.source_kind}`,
+        `source_url: ${prod.source_url || ''}`,
+        `rewrite_skill: ${prod.rewrite_skill_id || ''}`,
+        `dispatch_pack: ${prod.dispatch_pack_name || ''}`,
+        `updated_at: ${prod.updated_at}`,
+        `---`,
+        ``,
+        `# ${prod.code} · ${prod.title}`,
+        ``,
+        prod.source_title ? `> 参考来源：${prod.source_title}${prod.source_author ? ` (@${prod.source_author})` : ''}${prod.source_url ? ` · ${prod.source_url}` : ''}` : '',
+        ``,
+        `## 1. 我的定稿 / 二创脚本`,
+        prod.draft_script ? prod.draft_script : '_（尚未撰写定稿）_',
+        ``,
+      ];
+      if (Object.values(dec).some((v) => v && (typeof v === 'string' ? v.trim() : Array.isArray(v) && v.length))) {
+        lines.push('## 2. 五维商业拆解');
+        if (dec.audience) lines.push(`- **人群洞察**：${dec.audience}`);
+        if (dec.trigger_scene) lines.push(`- **触发场景**：${dec.trigger_scene}`);
+        if (dec.narrative_structure) lines.push(`- **叙事结构**：${dec.narrative_structure}`);
+        if (dec.persuasion_path) lines.push(`- **情绪与传播诱因**：${dec.persuasion_path}`);
+        if (dec.conversion_hook) lines.push(`- **互动转化收口**：${dec.conversion_hook}`);
+        if (dec.one_line_skeleton) lines.push(`- **一句话可复刻骨架**：${dec.one_line_skeleton}`);
+        lines.push('');
+      }
+      if (prod.source_transcript) {
+        lines.push('## 3. 参考原文 / 爆款逐字稿', prod.source_transcript.slice(0, 6000), '');
+      }
+      if (prod.notes) {
+        lines.push('## 4. 制作备注', prod.notes, '');
+      }
+      fs.writeFileSync(mdPath, lines.filter((x) => x !== undefined).join('\n'), 'utf8');
+      return mdPath;
+    } catch {
+      return prod.markdown_path || '';
+    }
+  }
+
+  function listClipProProductions(filters = {}) {
+    const rows = db.prepare('SELECT * FROM clippro_productions ORDER BY CASE priority WHEN \'high\' THEN 0 ELSE 1 END ASC, updated_at DESC, id DESC').all();
+    const stage = String(filters.stage || 'all').trim().toLowerCase();
+    const q = String(filters.q || '').trim().toLowerCase();
+    return rows.map(hydrateProduction).filter((p) => {
+      if (stage && stage !== 'all' && p.stage !== stage) return false;
+      if (q) {
+        const hay = `${p.code} ${p.title} ${p.source_title} ${p.source_author} ${p.draft_script} ${p.dispatch_pack_name} ${p.notes}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function getClipProProductionById(id) {
+    return hydrateProduction(db.prepare('SELECT * FROM clippro_productions WHERE id = ?').get(Number(id)));
+  }
+
+  function upsertClipProProduction(input = {}) {
+    const now = new Date().toISOString();
+    const slug = String(input.slug || '').trim() || makeSlug('prod', input.dispatch_pack_name || input.source_url || input.title || Date.now());
+    const existing = input.id
+      ? db.prepare('SELECT * FROM clippro_productions WHERE id = ?').get(Number(input.id))
+      : db.prepare('SELECT * FROM clippro_productions WHERE slug = ?').get(slug);
+    const prev = existing ? hydrateProduction(existing) : null;
+
+    const code = String(input.code || prev?.code || '').trim() || nextProductionCode();
+    const title = String(input.title ?? prev?.title ?? '').trim().slice(0, 140) || '未命名视频作品';
+    const rawStage = String(input.stage ?? prev?.stage ?? 'idea').trim().toLowerCase();
+    const stage = VALID_PROD_STAGES.includes(rawStage) ? rawStage : 'idea';
+    const priority = String(input.priority ?? prev?.priority ?? 'normal') === 'high' ? 'high' : 'normal';
+    const sourceKind = String(input.source_kind ?? prev?.source_kind ?? 'manual').trim().slice(0, 32);
+    const sourceId = String(input.source_id ?? prev?.source_id ?? '').trim().slice(0, 120);
+    const sourceTitle = String(input.source_title ?? prev?.source_title ?? '').trim().slice(0, 180);
+    const sourceAuthor = String(input.source_author ?? prev?.source_author ?? '').trim().slice(0, 80);
+    const sourceUrl = String(input.source_url ?? prev?.source_url ?? '').trim().slice(0, 500);
+    const sourcePlatform = String(input.source_platform ?? prev?.source_platform ?? '').trim().slice(0, 32);
+    const sourceTranscript = String(input.source_transcript ?? prev?.source_transcript ?? '').slice(0, 30000);
+    const deconstructSkillId = String(input.deconstruct_skill_id ?? prev?.deconstruct_skill_id ?? 'deconstruct_5d_commercial').trim().slice(0, 64);
+    const rewriteSkillId = String(input.rewrite_skill_id ?? prev?.rewrite_skill_id ?? 'rewrite_clone_deai').trim().slice(0, 64);
+    const deconstruct5d = normJsonObject(input.deconstruct_5d !== undefined ? input.deconstruct_5d : prev?.deconstruct_5d);
+    const draftScript = String(input.draft_script ?? prev?.draft_script ?? '').slice(0, 30000);
+    const deAiEnabled = (input.de_ai_enabled !== undefined ? Boolean(input.de_ai_enabled) : (prev ? prev.de_ai_enabled : true)) ? 1 : 0;
+    const lastFeedback = String(input.last_feedback ?? prev?.last_feedback ?? '').slice(0, 1000);
+
+    // Maintain undo history whenever a non-empty previous draft is overwritten
+    let history = Array.isArray(input.script_history) ? input.script_history : (prev?.script_history || []);
+    if (
+      input.record_history !== false &&
+      prev &&
+      prev.draft_script &&
+      input.draft_script !== undefined &&
+      String(input.draft_script).trim() !== prev.draft_script.trim()
+    ) {
+      history = [
+        {
+          at: prev.updated_at || now,
+          label: String(input.history_label || '历史版本').slice(0, 40),
+          text: prev.draft_script,
+        },
+        ...history,
+      ].slice(0, 10);
+    }
+
+    const linkedFx = normStrList(input.linked_fx !== undefined ? input.linked_fx : prev?.linked_fx, 16);
+    const linkedMusic = normJsonArray(input.linked_music !== undefined ? input.linked_music : prev?.linked_music, 12);
+    const linkedFragments = normJsonArray(input.linked_fragments !== undefined ? input.linked_fragments : prev?.linked_fragments, 16);
+    const dispatchPackDir = String(input.dispatch_pack_dir ?? prev?.dispatch_pack_dir ?? '').trim().slice(0, 500);
+    const dispatchPackName = String(input.dispatch_pack_name ?? prev?.dispatch_pack_name ?? '').trim().slice(0, 140);
+    const dispatchPlatforms = normJsonObject(input.dispatch_platforms !== undefined ? input.dispatch_platforms : prev?.dispatch_platforms);
+    const notes = String(input.notes ?? prev?.notes ?? '').slice(0, 4000);
+    const reviewNotes = String(input.review_notes ?? prev?.review_notes ?? '').slice(0, 12000);
+    const publishedAt = stage === 'published'
+      ? (String(input.published_at || prev?.published_at || '') || now)
+      : String(input.published_at ?? prev?.published_at ?? '');
+
+    let id = existing ? existing.id : 0;
+    if (existing) {
+      db.prepare(`
+        UPDATE clippro_productions SET
+          title = ?, stage = ?, priority = ?, source_kind = ?, source_id = ?, source_title = ?,
+          source_author = ?, source_url = ?, source_platform = ?, source_transcript = ?,
+          deconstruct_skill_id = ?, rewrite_skill_id = ?, deconstruct_5d_json = ?,
+          draft_script = ?, de_ai_enabled = ?, last_feedback = ?, script_history_json = ?,
+          linked_fx_json = ?, linked_music_json = ?, linked_fragments_json = ?,
+          dispatch_pack_dir = ?, dispatch_pack_name = ?, dispatch_platforms_json = ?,
+          notes = ?, review_notes = ?, published_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        title, stage, priority, sourceKind, sourceId, sourceTitle,
+        sourceAuthor, sourceUrl, sourcePlatform, sourceTranscript,
+        deconstructSkillId, rewriteSkillId, JSON.stringify(deconstruct5d),
+        draftScript, deAiEnabled, lastFeedback, JSON.stringify(history),
+        JSON.stringify(linkedFx), JSON.stringify(linkedMusic), JSON.stringify(linkedFragments),
+        dispatchPackDir, dispatchPackName, JSON.stringify(dispatchPlatforms),
+        notes, reviewNotes, publishedAt, now, existing.id
+      );
+    } else {
+      const res = db.prepare(`
+        INSERT INTO clippro_productions (
+          code, slug, title, stage, priority, source_kind, source_id, source_title,
+          source_author, source_url, source_platform, source_transcript,
+          deconstruct_skill_id, rewrite_skill_id, deconstruct_5d_json,
+          draft_script, de_ai_enabled, last_feedback, script_history_json,
+          linked_fx_json, linked_music_json, linked_fragments_json,
+          dispatch_pack_dir, dispatch_pack_name, dispatch_platforms_json,
+          markdown_path, notes, review_notes, published_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+      `).run(
+        code, slug, title, stage, priority, sourceKind, sourceId, sourceTitle,
+        sourceAuthor, sourceUrl, sourcePlatform, sourceTranscript,
+        deconstructSkillId, rewriteSkillId, JSON.stringify(deconstruct5d),
+        draftScript, deAiEnabled, lastFeedback, JSON.stringify(history),
+        JSON.stringify(linkedFx), JSON.stringify(linkedMusic), JSON.stringify(linkedFragments),
+        dispatchPackDir, dispatchPackName, JSON.stringify(dispatchPlatforms),
+        notes, reviewNotes, publishedAt, now, now
+      );
+      id = Number(res.lastInsertRowid);
+    }
+
+    const fresh = getClipProProductionById(id);
+    if (fresh) {
+      const mdPath = writeProductionMarkdownMirror(fresh);
+      if (mdPath && mdPath !== fresh.markdown_path) {
+        db.prepare('UPDATE clippro_productions SET markdown_path = ? WHERE id = ?').run(mdPath, id);
+        return getClipProProductionById(id);
+      }
+    }
+    return fresh;
+  }
+
+  function updateClipProProduction(id, patch = {}) {
+    const existing = db.prepare('SELECT * FROM clippro_productions WHERE id = ?').get(Number(id));
+    if (!existing) return null;
+    return upsertClipProProduction({ ...patch, id: existing.id, slug: existing.slug });
+  }
+
+  function deleteClipProProduction(id) {
+    const existing = getClipProProductionById(id);
+    const ok = db.prepare('DELETE FROM clippro_productions WHERE id = ?').run(Number(id)).changes > 0;
+    if (ok && existing?.markdown_path && existing.markdown_path.startsWith(productionsMdDir) && fs.existsSync(existing.markdown_path)) {
+      try { fs.unlinkSync(existing.markdown_path); } catch {}
+    }
+    return ok;
+  }
+
+  function syncDispatchPackagesToProductions(packages = []) {
+    const synced = [];
+    for (const pk of Array.isArray(packages) ? packages : []) {
+      if (!pk || !pk.pack_name) continue;
+      const cleanNote =
+        pk.summary_note ||
+        `本地 7 平台分发包（含 ${pk.platform_count || 0} 平台文案与封面${pk.duration_sec ? ` · 成片 ${Math.round(pk.duration_sec)}s` : ''}）`;
+      const byPack = db.prepare('SELECT * FROM clippro_productions WHERE dispatch_pack_name = ?').get(String(pk.pack_name));
+      if (byPack) {
+        const cur = hydrateProduction(byPack);
+        const nextStage = cur.stage === 'published' ? 'published' : 'packaged';
+        // Clean legacy mis-mapped dispatch-pack backfill where highlights/captions were dumped into reference/rewrite script slots
+        const hasLegacyPollutedSource =
+          cur.source_kind === 'dispatch_pack' &&
+          (String(cur.source_transcript || '').includes('7 平台差异化标题矩阵：') ||
+            String(cur.source_transcript || '').startsWith('主题定位：') ||
+            String(cur.source_transcript || '').startsWith('成片核心亮点：'));
+        const hasLegacyPollutedDraft =
+          cur.source_kind === 'dispatch_pack' && String(cur.draft_script || '').startsWith('【主标题】');
+        const updated = upsertClipProProduction({
+          id: cur.id,
+          stage: nextStage,
+          dispatch_pack_dir: pk.pack_dir,
+          dispatch_pack_name: pk.pack_name,
+          dispatch_platforms: { ...(pk.platforms || {}), ...(cur.dispatch_platforms || {}) },
+          ...(hasLegacyPollutedSource ? { source_transcript: '' } : {}),
+          ...(hasLegacyPollutedDraft ? { draft_script: '' } : {}),
+          notes: cur.notes && !cur.notes.startsWith('自动关联本地') ? cur.notes : cleanNote,
+          record_history: false,
+        });
+        synced.push(updated);
+      } else {
+        const created = upsertClipProProduction({
+          slug: `dispatch_${pk.pack_name}`,
+          title: pk.title || pk.pack_name,
+          stage: 'packaged',
+          source_kind: 'dispatch_pack',
+          source_title: pk.pack_name,
+          source_transcript: '',
+          draft_script: '',
+          dispatch_pack_dir: pk.pack_dir,
+          dispatch_pack_name: pk.pack_name,
+          dispatch_platforms: pk.platforms || {},
+          notes: cleanNote,
+        });
+        synced.push(created);
+      }
+    }
+    return synced;
+  }
+
+  function getProductionPipelineStats() {
+    const all = listClipProProductions();
+    const byStage = { idea: 0, scripting: 0, producing: 0, packaged: 0, published: 0 };
+    for (const p of all) {
+      if (byStage[p.stage] !== undefined) byStage[p.stage] += 1;
+    }
+    return {
+      total: all.length,
+      ...byStage,
+      wip_count: byStage.scripting + byStage.producing,
+    };
+  }
+
+  // --- Publish Analytics & 1d / 7d Multi-Platform Review Engine ---
+  const SEVEN_PLAT_ORDER = [
+    { id: 'douyin', name: '抖音', short: '抖音' },
+    { id: 'bilibili', name: 'B站', short: 'B站' },
+    { id: 'xiaohongshu', name: '小红书', short: '小红书' },
+    { id: 'weixin_channels', name: '微信视频号', short: '视频号' },
+    { id: 'kuaishou', name: '快手', short: '快手' },
+    { id: 'zhihu', name: '知乎', short: '知乎' },
+    { id: 'xigua', name: '西瓜视频', short: '西瓜' },
+  ];
+  const SEVEN_PLAT_MAP = Object.fromEntries(SEVEN_PLAT_ORDER.map((p) => [p.id, p]));
+
+  function normalizeMetricPlatform(raw = '') {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'channels' || s === 'wechat_channels' || s === '视频号' || s === '微信视频号') return 'weixin_channels';
+    if (s === '抖音') return 'douyin';
+    if (s === 'b站' || s === '哔哩哔哩') return 'bilibili';
+    if (s === '小红书' || s === 'xhs') return 'xiaohongshu';
+    if (s === '快手') return 'kuaishou';
+    if (s === '知乎') return 'zhihu';
+    if (s === '西瓜' || s === '西瓜视频' || s === 'toutiao' || s === '今日头条') return 'xigua';
+    return s || 'douyin';
+  }
+
+  function normalizeSnapshotStage(raw = '') {
+    const s = String(raw || '').trim().toLowerCase();
+    if (['1d', '24h', 'day1', '1天', '首日'].includes(s)) return '1d';
+    if (['7d', '7day', 'week1', '7天', '一周', '长尾'].includes(s)) return '7d';
+    return 'latest';
+  }
+
+  function hydrateMetricRow(row) {
+    if (!row) return null;
+    const views = Math.max(0, Number(row.views || 0));
+    const likes = Math.max(0, Number(row.likes || 0));
+    const saves = Math.max(0, Number(row.saves || 0));
+    const comments = Math.max(0, Number(row.comments || 0));
+    const shares = Math.max(0, Number(row.shares || 0));
+    const watchRate = Math.max(0, Math.min(100, Number(row.watch_rate || 0)));
+    return {
+      id: Number(row.id),
+      production_id: Number(row.production_id),
+      platform: normalizeMetricPlatform(row.platform),
+      platform_name: SEVEN_PLAT_MAP[normalizeMetricPlatform(row.platform)]?.name || row.platform,
+      post_url: String(row.post_url || ''),
+      views,
+      likes,
+      saves,
+      comments,
+      shares,
+      watch_rate: Number(watchRate.toFixed(1)),
+      followers_gained: Math.max(0, Number(row.followers_gained || 0)),
+      avg_watch_sec: Math.max(0, Number(row.avg_watch_sec || 0)),
+      diagnosis: String(row.diagnosis || ''),
+      raw_extra: safeJsonParse(row.raw_extra_json, {}),
+      snapshot_stage: normalizeSnapshotStage(row.snapshot_stage),
+      source_agent: String(row.source_agent || 'manual'),
+      recorded_at: String(row.recorded_at || ''),
+      save_rate: views > 0 ? Number(((saves / views) * 100).toFixed(2)) : 0,
+      like_rate: views > 0 ? Number(((likes / views) * 100).toFixed(2)) : 0,
+      interact_rate: views > 0 ? Number((((likes + saves + comments + shares) / views) * 100).toFixed(2)) : 0,
+    };
+  }
+
+  function listPublishMetrics(filters = {}) {
+    const rows = db.prepare('SELECT * FROM clippro_publish_metrics ORDER BY recorded_at DESC, id DESC').all();
+    const pid = Number(filters.production_id || 0);
+    const plat = filters.platform ? normalizeMetricPlatform(filters.platform) : '';
+    const stage = filters.snapshot_stage ? normalizeSnapshotStage(filters.snapshot_stage) : '';
+    return rows.map(hydrateMetricRow).filter((m) => {
+      if (pid > 0 && m.production_id !== pid) return false;
+      if (plat && plat !== 'all' && m.platform !== plat) return false;
+      if (stage && stage !== 'all' && m.snapshot_stage !== stage) return false;
+      return true;
+    });
+  }
+
+  function upsertPublishMetric(input = {}) {
+    const productionId = Number(input.production_id || 0);
+    const prod = getClipProProductionById(productionId);
+    if (!prod) throw new Error(`作品 ID=${productionId} 不存在`);
+    const platform = normalizeMetricPlatform(input.platform);
+    const stage = normalizeSnapshotStage(input.snapshot_stage || '1d');
+    const now = String(input.recorded_at || new Date().toISOString());
+
+    const existing = db
+      .prepare('SELECT * FROM clippro_publish_metrics WHERE production_id = ? AND platform = ? AND snapshot_stage = ?')
+      .get(productionId, platform, stage);
+
+    const postUrl = String(input.post_url !== undefined ? input.post_url : existing?.post_url || '').trim();
+    const views = Math.max(0, Math.round(Number(input.views ?? existing?.views ?? 0) || 0));
+    const likes = Math.max(0, Math.round(Number(input.likes ?? existing?.likes ?? 0) || 0));
+    const saves = Math.max(0, Math.round(Number(input.saves ?? existing?.saves ?? 0) || 0));
+    const comments = Math.max(0, Math.round(Number(input.comments ?? existing?.comments ?? 0) || 0));
+    const shares = Math.max(0, Math.round(Number(input.shares ?? existing?.shares ?? 0) || 0));
+    const watchRate = Math.max(0, Math.min(100, Number(input.watch_rate ?? existing?.watch_rate ?? 0) || 0));
+    const followersGained = Math.max(0, Math.round(Number(input.followers_gained ?? existing?.followers_gained ?? 0) || 0));
+    const avgWatchSec = Math.max(0, Number(input.avg_watch_sec ?? existing?.avg_watch_sec ?? 0) || 0);
+    const diagnosis = String(input.diagnosis !== undefined ? input.diagnosis : existing?.diagnosis || '').trim().slice(0, 2000);
+    const rawExtra =
+      input.raw_extra && typeof input.raw_extra === 'object'
+        ? input.raw_extra
+        : safeJsonParse(existing?.raw_extra_json, {});
+    const sourceAgent = String(input.source_agent || existing?.source_agent || 'manual').trim().slice(0, 64);
+
+    let metricId = 0;
+    if (existing) {
+      db.prepare(`
+        UPDATE clippro_publish_metrics
+        SET post_url = ?, views = ?, likes = ?, saves = ?, comments = ?, shares = ?, watch_rate = ?,
+            followers_gained = ?, avg_watch_sec = ?, diagnosis = ?, raw_extra_json = ?, source_agent = ?, recorded_at = ?
+        WHERE id = ?
+      `).run(
+        postUrl, views, likes, saves, comments, shares, watchRate,
+        followersGained, avgWatchSec, diagnosis, JSON.stringify(rawExtra), sourceAgent, now,
+        existing.id
+      );
+      metricId = Number(existing.id);
+    } else {
+      const info = db.prepare(`
+        INSERT INTO clippro_publish_metrics (
+          production_id, platform, post_url, views, likes, saves, comments, shares, watch_rate,
+          followers_gained, avg_watch_sec, diagnosis, raw_extra_json, snapshot_stage, source_agent, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        productionId, platform, postUrl, views, likes, saves, comments, shares, watchRate,
+        followersGained, avgWatchSec, diagnosis, JSON.stringify(rawExtra), stage, sourceAgent, now
+      );
+      metricId = Number(info.lastInsertRowid);
+    }
+
+    // Keep production's dispatch_platforms & published stage consistent when real publish metrics arrive
+    const nextPlats = { ...(prod.dispatch_platforms || {}) };
+    const curPl = nextPlats[platform] || { name: SEVEN_PLAT_MAP[platform]?.name || platform, title: prod.title, ready: true };
+    nextPlats[platform] = {
+      ...curPl,
+      published: true,
+      post_url: postUrl || curPl.post_url || '',
+      published_at: curPl.published_at || prod.published_at || now,
+    };
+    const patchProd = { dispatch_platforms: nextPlats, record_history: false };
+    if (prod.stage !== 'published' && (views > 0 || likes > 0 || postUrl)) {
+      patchProd.stage = 'published';
+      if (!prod.published_at) patchProd.published_at = now;
+    }
+    updateClipProProduction(productionId, patchProd);
+
+    return hydrateMetricRow(db.prepare('SELECT * FROM clippro_publish_metrics WHERE id = ?').get(metricId));
+  }
+
+  function commitPublishMetricsBatch(entries = [], defaults = {}) {
+    const saved = [];
+    for (const raw of Array.isArray(entries) ? entries : []) {
+      if (!raw || !raw.production_id || !raw.platform) continue;
+      saved.push(
+        upsertPublishMetric({
+          ...raw,
+          source_agent: raw.source_agent || defaults.source_agent || 'agent',
+        })
+      );
+    }
+    return saved;
+  }
+
+  function deletePublishMetric(id) {
+    return db.prepare('DELETE FROM clippro_publish_metrics WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
+  function getPendingMetricsTasks(nowMs = Date.now()) {
+    const allProds = listClipProProductions();
+    const allMetrics = listPublishMetrics();
+    const metricIndex = new Map();
+    for (const m of allMetrics) {
+      metricIndex.set(`${m.production_id}:${m.platform}:${m.snapshot_stage}`, m);
+    }
+    const due1d = [];
+    const due7d = [];
+    const upcoming = [];
+
+    for (const prod of allProds) {
+      const dPlats = prod.dispatch_platforms && typeof prod.dispatch_platforms === 'object' ? prod.dispatch_platforms : {};
+      const explicitPublishedPlats = Object.entries(dPlats).filter(([, v]) => Boolean(v?.published));
+      if (prod.stage !== 'published' && explicitPublishedPlats.length === 0) continue;
+
+      // If marked published as a whole without per-platform toggles yet, monitor all platforms in its dispatch pack (or default core 7)
+      const targetEntries =
+        explicitPublishedPlats.length > 0
+          ? explicitPublishedPlats
+          : Object.keys(dPlats).length > 0
+            ? Object.entries(dPlats)
+            : SEVEN_PLAT_ORDER.map((p) => [p.id, { name: p.name, title: prod.title, published: true, published_at: prod.published_at }]);
+
+      for (const [rawPid, plObj] of targetEntries) {
+        const pid = normalizeMetricPlatform(rawPid);
+        const pubAtStr = String(plObj?.published_at || prod.published_at || prod.updated_at || '');
+        const pubMs = Date.parse(pubAtStr);
+        if (!Number.isFinite(pubMs)) continue;
+        const elapsedH = Math.max(0, (nowMs - pubMs) / 3600000);
+        const has1d = metricIndex.has(`${prod.id}:${pid}:1d`);
+        const has7d = metricIndex.has(`${prod.id}:${pid}:7d`);
+
+        const baseTask = {
+          production_id: prod.id,
+          production_code: prod.code,
+          production_title: prod.title,
+          platform: pid,
+          platform_name: SEVEN_PLAT_MAP[pid]?.name || plObj?.name || pid,
+          platform_title: String(plObj?.title || prod.title),
+          post_url: String(plObj?.post_url || ''),
+          published_at: pubAtStr,
+          elapsed_hours: Number(elapsedH.toFixed(1)),
+        };
+
+        if (elapsedH >= 24 && !has1d) {
+          due1d.push({ ...baseTask, due_stage: '1d', due_label: '满 1 天（24h 爆发期）' });
+        } else if (elapsedH < 24 && !has1d) {
+          upcoming.push({ ...baseTask, due_stage: '1d', remaining_hours: Number((24 - elapsedH).toFixed(1)) });
+        }
+
+        if (elapsedH >= 168 && !has7d) {
+          due7d.push({ ...baseTask, due_stage: '7d', due_label: '满 7 天（长尾定型期）' });
+        } else if (elapsedH >= 24 && elapsedH < 168 && !has7d) {
+          upcoming.push({ ...baseTask, due_stage: '7d', remaining_hours: Number((168 - elapsedH).toFixed(1)) });
+        }
+      }
+    }
+
+    upcoming.sort((a, b) => a.remaining_hours - b.remaining_hours);
+    return {
+      due_1d: due1d,
+      due_7d: due7d,
+      due_total: due1d.length + due7d.length,
+      upcoming: upcoming.slice(0, 30),
+    };
+  }
+
+  function getPublishAnalyticsDashboard() {
+    const allProds = listClipProProductions();
+    const allMetrics = listPublishMetrics();
+    const pending = getPendingMetricsTasks();
+    const prodById = new Map(allProds.map((p) => [p.id, p]));
+
+    // Pick best representative snapshot per (production_id, platform): prefer 7d > latest > 1d
+    const byProdPlat = new Map();
+    for (const m of allMetrics) {
+      const k = `${m.production_id}:${m.platform}`;
+      if (!byProdPlat.has(k)) byProdPlat.set(k, { '1d': null, '7d': null, latest: null });
+      byProdPlat.get(k)[m.snapshot_stage] = m;
+    }
+
+    const pickBest = (bundle) => bundle?.['7d'] || bundle?.latest || bundle?.['1d'] || null;
+
+    // 1. Perspective A: Per-Video -> 7 Platforms Matrix
+    const publishedOrMeasuredProds = allProds.filter((p) => {
+      if (p.stage === 'published') return true;
+      const dPlats = p.dispatch_platforms || {};
+      if (Object.values(dPlats).some((v) => Boolean(v?.published))) return true;
+      return allMetrics.some((m) => m.production_id === p.id);
+    });
+
+    const byVideo = publishedOrMeasuredProds.map((prod) => {
+      let totalViews = 0;
+      let totalLikes = 0;
+      let totalSaves = 0;
+      let totalComments = 0;
+      let totalShares = 0;
+      let totalFollowers = 0;
+      let watchSum = 0;
+      let watchCnt = 0;
+      let bestViewsPlat = null;
+      let bestSavePlat = null;
+      let lastCollectedAt = '';
+      const diagnoses = [];
+
+      // Safely read local dispatch pack dossier metadata (theme, highlights, duration, resolution) when bound
+      let packDossier = { theme: '', highlights: [], duration_sec: 0, resolution: '', target_audience: '' };
+      if (prod.dispatch_pack_dir) {
+        try {
+          const mp = path.join(prod.dispatch_pack_dir, 'dispatch_manifest.json');
+          if (fs.existsSync(mp)) {
+            const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+            const rawHl = Array.isArray(m?.assets?.video?.highlights)
+              ? m.assets.video.highlights
+              : Array.isArray(m?.project?.highlights)
+                ? m.project.highlights
+                : [];
+            packDossier = {
+              theme: String(m?.project?.theme || m?.project?.pipeline || '').trim(),
+              highlights: rawHl.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6),
+              duration_sec: Number(m?.assets?.video?.duration_sec || 0),
+              resolution: String(m?.assets?.video?.resolution || '').trim(),
+              target_audience: String(m?.project?.target_audience || '').trim(),
+            };
+          }
+        } catch {}
+      }
+
+      const pendingByPlat = new Map();
+      for (const t of [...(pending.due_1d || []), ...(pending.due_7d || [])]) {
+        if (t.production_id === prod.id && !pendingByPlat.has(t.platform)) {
+          pendingByPlat.set(t.platform, { due_stage: t.due_stage, is_overdue: true, remaining_hours: 0, elapsed_hours: t.elapsed_hours });
+        }
+      }
+      for (const u of pending.upcoming || []) {
+        if (u.production_id === prod.id && !pendingByPlat.has(u.platform)) {
+          pendingByPlat.set(u.platform, { due_stage: u.due_stage, is_overdue: false, remaining_hours: u.remaining_hours, elapsed_hours: u.elapsed_hours });
+        }
+      }
+
+      const hasExplicitPubPlats = Object.values(prod.dispatch_platforms || {}).some((v) => Boolean(v?.published));
+      const platforms = SEVEN_PLAT_ORDER.map((pm) => {
+        const bundle = byProdPlat.get(`${prod.id}:${pm.id}`) || { '1d': null, '7d': null, latest: null };
+        const best = pickBest(bundle);
+        const s1d = bundle['1d'];
+        const s7d = bundle['7d'];
+        const dMeta = (prod.dispatch_platforms || {})[pm.id] || {};
+        const inPack = Boolean((prod.dispatch_platforms || {})[pm.id]);
+        const inferredPublished = Boolean(
+          dMeta.published || best || (prod.stage === 'published' && (!hasExplicitPubPlats ? (inPack || Object.keys(prod.dispatch_platforms || {}).length === 0) : false))
+        );
+        const tailRatio = s1d && s7d && s1d.views > 0 ? Number((s7d.views / s1d.views).toFixed(2)) : null;
+        const pSched = pendingByPlat.get(pm.id) || null;
+        const platCollectedAt = String(s7d?.recorded_at || bundle.latest?.recorded_at || s1d?.recorded_at || '');
+        if (platCollectedAt && (!lastCollectedAt || platCollectedAt > lastCollectedAt)) {
+          lastCollectedAt = platCollectedAt;
+        }
+
+        if (best) {
+          totalViews += best.views;
+          totalLikes += best.likes;
+          totalSaves += best.saves;
+          totalComments += best.comments;
+          totalShares += best.shares;
+          totalFollowers += best.followers_gained;
+          if (best.watch_rate > 0) {
+            watchSum += best.watch_rate;
+            watchCnt += 1;
+          }
+          if (!bestViewsPlat || best.views > bestViewsPlat.views) {
+            bestViewsPlat = { platform: pm.id, name: pm.name, views: best.views };
+          }
+          if (best.views > 0 && (!bestSavePlat || best.save_rate > bestSavePlat.save_rate)) {
+            bestSavePlat = { platform: pm.id, name: pm.name, save_rate: best.save_rate };
+          }
+          if (best.diagnosis) {
+            diagnoses.push({ platform: pm.id, name: pm.name, stage: best.snapshot_stage, text: best.diagnosis, recorded_at: best.recorded_at });
+          }
+        }
+
+        return {
+          platform: pm.id,
+          name: pm.name,
+          short: pm.short,
+          published: inferredPublished,
+          platform_title: String(dMeta.title || ''),
+          post_url: String(best?.post_url || dMeta.post_url || ''),
+          published_at: String(dMeta.published_at || prod.published_at || ''),
+          collected_1d_at: String(s1d?.recorded_at || ''),
+          collected_7d_at: String(s7d?.recorded_at || ''),
+          last_collected_at: platCollectedAt,
+          due_stage: pSched?.due_stage || '',
+          is_overdue: Boolean(pSched?.is_overdue),
+          remaining_hours: pSched ? pSched.remaining_hours : null,
+          snapshot_1d: s1d,
+          snapshot_7d: s7d,
+          snapshot_latest: bundle.latest,
+          best,
+          tail_ratio: tailRatio,
+        };
+      });
+
+      const overduePlats = platforms.filter((p) => p.is_overdue);
+      const upcomingPlats = platforms.filter((p) => !p.is_overdue && p.due_stage).sort((a, b) => Number(a.remaining_hours ?? 999) - Number(b.remaining_hours ?? 999));
+      const nextDue = overduePlats[0]
+        ? { stage: overduePlats[0].due_stage, is_overdue: true, remaining_hours: 0, overdue_count: overduePlats.length, platform_name: overduePlats[0].name }
+        : upcomingPlats[0]
+          ? { stage: upcomingPlats[0].due_stage, is_overdue: false, remaining_hours: upcomingPlats[0].remaining_hours, overdue_count: 0, platform_name: upcomingPlats[0].name }
+          : null;
+
+      return {
+        production_id: prod.id,
+        code: prod.code,
+        title: prod.title,
+        stage: prod.stage,
+        production_mode: prod.dispatch_pack_dir && !String(prod.source_transcript || '').trim()
+          ? 'dispatch_pack'
+          : String(prod.source_transcript || '').trim()
+            ? 'remix'
+            : 'original',
+        rewrite_skill_id: prod.rewrite_skill_id || '',
+        source_author: prod.source_author || '',
+        source_title: prod.source_title || '',
+        created_at: prod.created_at || '',
+        published_at: prod.published_at || prod.updated_at,
+        last_collected_at: lastCollectedAt,
+        next_due: nextDue,
+        dispatch_pack_name: prod.dispatch_pack_name || '',
+        notes: prod.notes || '',
+        review_notes: prod.review_notes || '',
+        draft_script_excerpt: String(prod.draft_script || '').trim().slice(0, 260),
+        deconstruct_5d: prod.deconstruct_5d || {},
+        linked_fx: prod.linked_fx || [],
+        linked_music: prod.linked_music || [],
+        linked_fragments: prod.linked_fragments || [],
+        dossier: packDossier,
+        totals: {
+          views: totalViews,
+          likes: totalLikes,
+          saves: totalSaves,
+          comments: totalComments,
+          shares: totalShares,
+          followers_gained: totalFollowers,
+          save_rate: totalViews > 0 ? Number(((totalSaves / totalViews) * 100).toFixed(2)) : 0,
+          like_rate: totalViews > 0 ? Number(((totalLikes / totalViews) * 100).toFixed(2)) : 0,
+          avg_watch_rate: watchCnt > 0 ? Number((watchSum / watchCnt).toFixed(1)) : 0,
+          measured_platforms: platforms.filter((x) => Boolean(x.best)).length,
+        },
+        best_views_platform: bestViewsPlat,
+        best_save_platform: bestSavePlat,
+        diagnoses,
+        platforms,
+      };
+    });
+
+    // 2. Perspective B: Per-Platform -> All Videos Leaderboard
+    const byPlatform = SEVEN_PLAT_ORDER.map((pm) => {
+      const videoRows = [];
+      let totalViews = 0;
+      let totalLikes = 0;
+      let totalSaves = 0;
+      let totalFollowers = 0;
+      let watchSum = 0;
+      let watchCnt = 0;
+      const skillPerf = new Map();
+
+      for (const v of byVideo) {
+        const pl = v.platforms.find((x) => x.platform === pm.id);
+        if (!pl || (!pl.best && !pl.published)) continue;
+        const best = pl.best;
+        if (best) {
+          totalViews += best.views;
+          totalLikes += best.likes;
+          totalSaves += best.saves;
+          totalFollowers += best.followers_gained;
+          if (best.watch_rate > 0) {
+            watchSum += best.watch_rate;
+            watchCnt += 1;
+          }
+          if (v.rewrite_skill_id) {
+            const cur = skillPerf.get(v.rewrite_skill_id) || { views: 0, count: 0 };
+            cur.views += best.views;
+            cur.count += 1;
+            skillPerf.set(v.rewrite_skill_id, cur);
+          }
+        }
+        videoRows.push({
+          production_id: v.production_id,
+          code: v.code,
+          title: v.title,
+          rewrite_skill_id: v.rewrite_skill_id,
+          post_url: pl.post_url,
+          published_at: pl.published_at,
+          snapshot_1d: pl.snapshot_1d,
+          snapshot_7d: pl.snapshot_7d,
+          best,
+          tail_ratio: pl.tail_ratio,
+        });
+      }
+
+      videoRows.sort((a, b) => Number(b.best?.views || 0) - Number(a.best?.views || 0));
+      const measuredCount = videoRows.filter((r) => Boolean(r.best)).length;
+      const topSkillEntry = Array.from(skillPerf.entries())
+        .map(([skillId, st]) => ({ skill_id: skillId, avg_views: Math.round(st.views / Math.max(1, st.count)), count: st.count }))
+        .sort((a, b) => b.avg_views - a.avg_views)[0] || null;
+
+      return {
+        platform: pm.id,
+        name: pm.name,
+        short: pm.short,
+        video_count: videoRows.length,
+        measured_count: measuredCount,
+        total_views: totalViews,
+        avg_views: measuredCount > 0 ? Math.round(totalViews / measuredCount) : 0,
+        total_likes: totalLikes,
+        total_saves: totalSaves,
+        total_followers: totalFollowers,
+        avg_save_rate: totalViews > 0 ? Number(((totalSaves / totalViews) * 100).toFixed(2)) : 0,
+        avg_watch_rate: watchCnt > 0 ? Number((watchSum / watchCnt).toFixed(1)) : 0,
+        top_skill: topSkillEntry,
+        videos: videoRows,
+      };
+    });
+
+    // 3. Perspective C: Skill Win-Rate & Compounding Attribution
+    const skillBuckets = new Map();
+    for (const v of byVideo) {
+      if (v.totals.measured_platforms === 0) continue;
+      const key = v.rewrite_skill_id || 'untagged_manual';
+      const cur = skillBuckets.get(key) || {
+        skill_id: key,
+        video_count: 0,
+        total_views: 0,
+        total_likes: 0,
+        total_saves: 0,
+        watch_sum: 0,
+        watch_cnt: 0,
+        top_video: null,
+      };
+      cur.video_count += 1;
+      cur.total_views += v.totals.views;
+      cur.total_likes += v.totals.likes;
+      cur.total_saves += v.totals.saves;
+      if (v.totals.avg_watch_rate > 0) {
+        cur.watch_sum += v.totals.avg_watch_rate;
+        cur.watch_cnt += 1;
+      }
+      if (!cur.top_video || v.totals.views > cur.top_video.views) {
+        cur.top_video = { code: v.code, title: v.title, views: v.totals.views };
+      }
+      skillBuckets.set(key, cur);
+    }
+    const bySkill = Array.from(skillBuckets.values())
+      .map((s) => ({
+        skill_id: s.skill_id,
+        video_count: s.video_count,
+        total_views: s.total_views,
+        avg_views: Math.round(s.total_views / Math.max(1, s.video_count)),
+        avg_save_rate: s.total_views > 0 ? Number(((s.total_saves / s.total_views) * 100).toFixed(2)) : 0,
+        avg_like_rate: s.total_views > 0 ? Number(((s.total_likes / s.total_views) * 100).toFixed(2)) : 0,
+        avg_watch_rate: s.watch_cnt > 0 ? Number((s.watch_sum / s.watch_cnt).toFixed(1)) : 0,
+        top_video: s.top_video,
+      }))
+      .sort((a, b) => b.avg_views - a.avg_views);
+
+    // Overall summary KPIs
+    let sumViews = 0;
+    let sumLikes = 0;
+    let sumSaves = 0;
+    let sumFollowers = 0;
+    let sumWatch = 0;
+    let cntWatch = 0;
+    for (const v of byVideo) {
+      sumViews += v.totals.views;
+      sumLikes += v.totals.likes;
+      sumSaves += v.totals.saves;
+      sumFollowers += v.totals.followers_gained;
+      if (v.totals.avg_watch_rate > 0) {
+        sumWatch += v.totals.avg_watch_rate;
+        cntWatch += 1;
+      }
+    }
+
+    // Pure-code honest insights (only emitted from real data!)
+    const insights = [];
+    const rankedPlatforms = byPlatform.filter((p) => p.measured_count > 0).sort((a, b) => b.avg_views - a.avg_views);
+    if (rankedPlatforms.length >= 2) {
+      const topP = rankedPlatforms[0];
+      const bestSaveP = [...rankedPlatforms].sort((a, b) => b.avg_save_rate - a.avg_save_rate)[0];
+      insights.push(`目前均播最强平台是「${topP.name}」（均播 ${topP.avg_views.toLocaleString()}，共 ${topP.measured_count} 条已回采）；干货收藏率最高的是「${bestSaveP.name}」（${bestSaveP.avg_save_rate}%）。`);
+    }
+    if (bySkill.length >= 1) {
+      const winSk = bySkill[0];
+      insights.push(`表现领跑的创作策略「${winSk.skill_id}」单片全平台均播 ${winSk.avg_views.toLocaleString()}、收藏率 ${winSk.avg_save_rate}%，建议将其共性反哺固化进对应 Skill。`);
+    }
+    if (pending.due_total > 0) {
+      insights.push(`当前有 ${pending.due_1d.length} 条满 1 天爆发数据、${pending.due_7d.length} 条满 7 天长尾数据到点待回采，可直接一键派单给接入的 Agent 自动完成。`);
+    }
+
+    return {
+      summary: {
+        published_videos: byVideo.length,
+        measured_videos: byVideo.filter((v) => v.totals.measured_platforms > 0).length,
+        total_snapshots: allMetrics.length,
+        total_views: sumViews,
+        total_likes: sumLikes,
+        total_saves: sumSaves,
+        total_followers: sumFollowers,
+        avg_save_rate: sumViews > 0 ? Number(((sumSaves / sumViews) * 100).toFixed(2)) : 0,
+        avg_watch_rate: cntWatch > 0 ? Number((sumWatch / cntWatch).toFixed(1)) : 0,
+        due_1d_count: pending.due_1d.length,
+        due_7d_count: pending.due_7d.length,
+        due_total: pending.due_total,
+      },
+      pending_tasks: pending,
+      by_video: byVideo,
+      by_platform: byPlatform,
+      by_skill: bySkill,
+      auto_insights: insights,
+      all_productions: allProds.map((p) => ({ id: p.id, code: p.code, title: p.title, stage: p.stage })),
+    };
+  }
+
+  // --- Unified Agent Live Task Queue (clippro_agent_jobs) ---
+  const hydrateAgentJob = (row) => {
+    if (!row) return null;
+    return {
+      id: row.id,
+      code: row.code,
+      job_type: row.job_type,
+      title: row.title,
+      target_type: row.target_type || '',
+      target_id: Number(row.target_id || 0),
+      prompt: row.prompt || '',
+      payload: safeJsonParse(row.payload_json, {}),
+      status: row.status || 'queued',
+      executor: row.executor || 'mcp_queue',
+      result_text: row.result_text || '',
+      result_json: safeJsonParse(row.result_json, {}),
+      result_summary: row.result_summary || '',
+      error_message: row.error_message || '',
+      elapsed_ms: Number(row.elapsed_ms || 0),
+      created_at: row.created_at,
+      started_at: row.started_at || '',
+      completed_at: row.completed_at || '',
+    };
+  };
+
+  function createAgentJob(input = {}) {
+    const now = new Date().toISOString();
+    const maxId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM clippro_agent_jobs').get()?.m || 0);
+    const code = `#J${maxId + 1}`;
+    const res = db.prepare(`
+      INSERT INTO clippro_agent_jobs (
+        code, job_type, title, target_type, target_id, prompt, payload_json,
+        status, executor, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      code,
+      String(input.job_type || 'general').trim().slice(0, 48),
+      String(input.title || 'Agent 任务').trim().slice(0, 140),
+      String(input.target_type || '').trim().slice(0, 32),
+      Number(input.target_id || 0),
+      String(input.prompt || '').slice(0, 40000),
+      JSON.stringify(input.payload && typeof input.payload === 'object' ? input.payload : {}),
+      String(input.status || 'queued'),
+      String(input.executor || 'mcp_queue').slice(0, 64),
+      now
+    );
+    return hydrateAgentJob(db.prepare('SELECT * FROM clippro_agent_jobs WHERE id = ?').get(Number(res.lastInsertRowid)));
+  }
+
+  function listAgentJobs(filters = {}) {
+    const st = String(filters.status || 'all').trim().toLowerCase();
+    const limit = Math.max(1, Math.min(80, Number(filters.limit || 30)));
+    const rows = st && st !== 'all'
+      ? db.prepare('SELECT * FROM clippro_agent_jobs WHERE status = ? ORDER BY id DESC LIMIT ?').all(st, limit)
+      : db.prepare('SELECT * FROM clippro_agent_jobs ORDER BY id DESC LIMIT ?').all(limit);
+    return rows.map(hydrateAgentJob);
+  }
+
+  function getAgentJobById(id) {
+    return hydrateAgentJob(db.prepare('SELECT * FROM clippro_agent_jobs WHERE id = ?').get(Number(id)));
+  }
+
+  function updateAgentJob(id, patch = {}) {
+    const cur = db.prepare('SELECT * FROM clippro_agent_jobs WHERE id = ?').get(Number(id));
+    if (!cur) return null;
+    const status = String(patch.status ?? cur.status);
+    const executor = String(patch.executor ?? cur.executor ?? 'mcp_queue').slice(0, 64);
+    const resultText = patch.result_text !== undefined ? String(patch.result_text || '').slice(0, 40000) : cur.result_text;
+    const resultJson = patch.result_json !== undefined
+      ? JSON.stringify(patch.result_json && typeof patch.result_json === 'object' ? patch.result_json : {})
+      : cur.result_json;
+    const resultSummary = patch.result_summary !== undefined ? String(patch.result_summary || '').slice(0, 400) : cur.result_summary;
+    const errorMessage = patch.error_message !== undefined ? String(patch.error_message || '').slice(0, 800) : cur.error_message;
+    const elapsedMs = patch.elapsed_ms !== undefined ? Math.max(0, Number(patch.elapsed_ms || 0)) : cur.elapsed_ms;
+    const startedAt = patch.started_at !== undefined ? String(patch.started_at || '') : cur.started_at;
+    const completedAt = patch.completed_at !== undefined ? String(patch.completed_at || '') : cur.completed_at;
+    db.prepare(`
+      UPDATE clippro_agent_jobs SET
+        status = ?, executor = ?, result_text = ?, result_json = ?, result_summary = ?,
+        error_message = ?, elapsed_ms = ?, started_at = ?, completed_at = ?
+      WHERE id = ?
+    `).run(status, executor, resultText, resultJson, resultSummary, errorMessage, elapsedMs, startedAt, completedAt, cur.id);
+    return getAgentJobById(cur.id);
+  }
+
+  function deleteAgentJob(id) {
+    return db.prepare('DELETE FROM clippro_agent_jobs WHERE id = ?').run(Number(id)).changes > 0;
+  }
+
   function getClipProAssetsStats() {
     const countOf = (table) => Number(db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get()?.c || 0);
     const pptTemplatesCount = Number(
@@ -1377,6 +2382,7 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
       music_assets_count: countOf('clippro_music_assets'),
       projects_count: countOf('clippro_projects'),
       ideas_count: countOf('clippro_ideas'),
+      productions_count: countOf('clippro_productions'),
     };
   }
 
@@ -1405,6 +2411,24 @@ export function createClipProAssetsRepo({ db, dataDir, safeJsonParse, getItemByI
     upsertClipProFragment,
     updateClipProFragment,
     deleteClipProFragment,
+    listClipProProductions,
+    getClipProProductionById,
+    upsertClipProProduction,
+    updateClipProProduction,
+    deleteClipProProduction,
+    syncDispatchPackagesToProductions,
+    getProductionPipelineStats,
+    listPublishMetrics,
+    upsertPublishMetric,
+    commitPublishMetricsBatch,
+    deletePublishMetric,
+    getPendingMetricsTasks,
+    getPublishAnalyticsDashboard,
+    createAgentJob,
+    listAgentJobs,
+    getAgentJobById,
+    updateAgentJob,
+    deleteAgentJob,
     listClipProFormats,
     getClipProFormatById,
     upsertClipProFormat,
